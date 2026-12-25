@@ -1,186 +1,70 @@
-<p align="center">
-  <b>English</b> · <a href="README.zh.md">简体中文</a> · <a href="README.ja.md">日本語</a> · <a href="README.ru.md">Русский</a> · <a href="README.ko.md">한국어</a> · <a href="README.es.md">Español</a>
-</p>
+# FamilyPocket
 
-<p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/hero-en-dark.webp">
-    <img src="docs/assets/hero-en-light.webp" alt="DSH Go: Your AI agents, in your pocket" width="100%">
-  </picture>
-</p>
+家庭端云协同 AI 助手 & 酒馆多模态系统（面向 iPhone 16 / 16 Pro + 绿联 NAS + Mac 离线烘焙工坊）。
 
-<p align="center">
-  A community client for DeepSeek Harness and other coding agents, on <b>Android · iOS · HarmonyOS · Windows · macOS · Linux</b> (<a href="docs/guide/README.md">user guide</a> · <a href="docs/architecture.md">architecture</a>).
-</p>
+完整工程规范与接口契约见 [`docs/design/family-assistant.md`](docs/design/family-assistant.md)，代码地图见 [`docs/architecture.md`](docs/architecture.md)。
 
-<p align="center">
-  <a href="https://github.com/ccch1mneyyy/dsh-go/releases/latest"><img alt="Android 8+" src="https://img.shields.io/badge/Android-8%2B-4B67B4?style=flat-square&logo=android&logoColor=white&labelColor=2B3245"></a>
-  <a href="app/ios/README.md"><img alt="iOS 15+" src="https://img.shields.io/badge/iOS-15%2B-4B67B4?style=flat-square&logo=apple&logoColor=white&labelColor=2B3245"></a>
-  <a href="app/ohos/README.md"><img alt="HarmonyOS 7+" src="https://img.shields.io/badge/HarmonyOS-7%2B-4B67B4?style=flat-square&labelColor=2B3245"></a>
-  <a href="docs/design/desktop.md"><img alt="Windows x64" src="https://img.shields.io/badge/Windows-x64-4B67B4?style=flat-square&logo=windows&logoColor=white&labelColor=2B3245"></a>
-  <a href="docs/design/desktop.md"><img alt="macOS 13+" src="https://img.shields.io/badge/macOS-13%2B-4B67B4?style=flat-square&logo=apple&logoColor=white&labelColor=2B3245"></a>
-  <a href="docs/design/desktop.md"><img alt="Linux x64" src="https://img.shields.io/badge/Linux-x64-4B67B4?style=flat-square&logo=linux&logoColor=white&labelColor=2B3245"></a>
-  <a href="LICENSE"><img alt="License AGPL-3.0" src="https://img.shields.io/badge/license-AGPL--3.0-4B67B4?style=flat-square&labelColor=2B3245"></a>
-  <a href="https://forum.chimneys.ai"><img alt="Forum" src="https://img.shields.io/badge/forum-forum.chimneys.ai-4B67B4?style=flat-square&labelColor=2B3245"></a>
-  <a href="https://qm.qq.com/q/OEy2RqZnqY"><img alt="QQ group 1132118290" src="https://img.shields.io/badge/QQ%20group-1132118290-4B67B4?style=flat-square&logo=tencentqq&logoColor=white&labelColor=2B3245"></a>
-</p>
+## 核心特性
 
-<p align="center">
-  <a href="https://trendshift.io/repositories/319451"><img src="https://trendshift.io/api/badge/trendshift/repositories/319451/daily" alt="DSH Go: #1 on Trendshift's all-language daily ranking (2026-10-30)" width="240" height="53"></a>
-</p>
+- **无本机 NodeMobile 引擎的轻量 iOS 客户端（`< 45 MB` IPA）**：彻底移除移动端 NodeMobile/iSH 包袱，模型权重统一由家里 NAS 按需拉取，不打入 IPA。
+- **原生 Swift MLX 端侧多模态内核**：
+  - `MlxSlotManager` 8 GB 统一内存互斥槽位调度（`Qwen3.5-4B` 日常助手 / `Gemma 4 E4B` 酒馆 / `FLUX.2 [klein] 4B` 本地生图）+ `loading_guard` 崩溃熔断 + 退后台 30 秒自动卸模。
+  - `MlxLoopbackServer` 进程内 `127.0.0.1` OpenAI/Anthropic SSE 回环服务 + 静态前缀 `PromptCache` + 6-gram 复读截断。
+  - `QuickCaptureIntent`（Action Button `<150ms` 纯内存环形缓冲抢先录音 + 夜间静默双震动）+ `Qwen3-ASR-0.6B` Token-ID Trie 动态热词偏置。
+  - `Qwen3-TTS-12Hz-0.6B` 预编码 `.voicepack` 流式情感克隆朗读（`[emo:...|style:...]`、8 字首片即播、蓝牙断连毫秒静音）。
+- **家庭三分区知识库 & 回家无感同步**：`real:family` / `real:husband` / `real:wife` 三命名空间，本地 SQLite `FTS5` + `<2ms` 拼音近音提示 + 手改纠错回流；外出直连 DeepSeek 联网委派并离线排队 `mcp_outbox`，回家连 Wi-Fi 通过 `/family/v1/*` 双向追平游标与 14 天 L0 裁剪。
+- **绿联 NAS 低负载中枢（`< 50 MB` RAM）**：纯 Go 单二进制 `family-hub` + BubbleTea SSH 控制台 `familyctl` + `:8090` 嵌入式人脸/音色审核微页，每日 03:15 DeepSeek `09s` 蒸馏、03:30 冷刷盘 `.sqlite.zst`（GFS 7d/4w/12m）+ CAS 去重。
+- **双机预设**：男主标准全功能模式（助手 + 酒馆 + 本地生图）；女主家人极简育儿模式（隐藏酒馆/科技/调试入口，跳过酒馆与生图权重）。
+- **四级温控与零垃圾存储治理**：`PerformanceChannel` 迟滞温控联动 MLX 卸模与云端回退、`2×5MB` 脱敏环形日志、`1GB` 媒体 LRU 与 30 天缩略图降级。
 
-<a id="download"></a>
-<p align="center">
-  <a href="https://github.com/ccch1mneyyy/dsh-go/releases/latest"><img alt="Download from GitHub Releases" src="https://img.shields.io/badge/GitHub%20Releases-Download-4B67B4?style=for-the-badge&logo=github&logoColor=white&labelColor=2B3245"></a>&emsp;<a href="https://go.chimneys.ai/download"><img alt="Download from go.chimneys.ai" src="https://img.shields.io/badge/go.chimneys.ai-Download%20page-4B67B4?style=for-the-badge&labelColor=2B3245"></a>&emsp;<a href="https://github.com/ccch1mneyyy/dsh-go/stargazers"><img alt="GitHub stars" src="https://img.shields.io/github/stars/ccch1mneyyy/dsh-go?style=for-the-badge&logo=github&label=Star&color=4B67B4&labelColor=2B3245"></a>
-</p>
+## 仓库结构
 
-<p align="center">
-  <sub>Android arm64 APK (in-app updates) · iOS unsigned IPA · HarmonyOS unsigned HAP · Windows x64 installer & zip · macOS dmg (Apple silicon & Intel) · Linux x64 AppImage & tar.gz.</sub>
-</p>
-
-<br>
-
-<h3 align="center">DSH and your other agents, in one app</h3>
-
-<p align="center">
-  Chat with DSH natively on your phone, or switch to Claude Code, Codex, Antigravity, Gemini CLI, OpenCode, Qwen Code, Goose, Pi, and custom ACP agents in the same UI.<br>
-  Enter an API key once under <b>Model Channels</b> to share it across compatible agents, or connect over SSH even to machines that do not have DSH installed.
-</p>
-
-<p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/f-agents-en-dark.webp">
-    <img src="docs/assets/f-agents-en-light.webp" width="100%" alt="Five native screens fanned out: Pi, Codex, DSH chat, Claude Code, and Antigravity">
-  </picture>
-</p>
-
-<br>
-
-<h3 align="center">Agent Hive</h3>
-
-<p align="center">
-  Put the agents on your phone, Windows PC, Mac, and Linux servers onto one honeycomb map. There is no fixed boss — every agent talks on equal footing.<br>
-  Start a room to <b>Split work</b> on a shared task board or let everyone <b>Think independently</b>, with per-seat permissions and one queue for commands waiting on you.
-</p>
-
-<p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/f-hive-en-dark.webp">
-    <img src="docs/assets/f-hive-en-light.webp" width="100%" alt="Cross-device Agent Hive honeycomb map, swarm room with task board, and centralized approvals">
-  </picture>
-</p>
-
-<br>
-
-<h3 align="center">Companion Room, Porch, and Whale Island</h3>
-
-<p align="center">
-  A full-screen Live2D room whose memory stays on your phone. Chat casually, or ask her to open a Hive room on your computer and let you know when it wraps up.<br>
-  Visit friends' companions and trade postcards on the <b>Porch</b>, claim a 3D <b>Whale Island</b> diorama, or hide any extra module anytime in <b>Simple mode</b>.
-</p>
-
-<p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/f-companion-en-dark.webp">
-    <img src="docs/assets/f-companion-en-light.webp" width="100%" alt="Porch postcards, Live2D Companion Room with Hive card, and 3D Whale Island diorama">
-  </picture>
-</p>
-
-<br>
-
-<h3 align="center">Themes and pets</h3>
-
-<p align="center">
-  Six color accents, wallpaper tinting, four app icons, and three icon styles. Deepy and Whale girl code, flip, and nap alongside your runs, and can follow you onto the home screen.
-</p>
-
-<p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/f-theme-en-dark.webp">
-    <img src="docs/assets/f-theme-en-light.webp" width="100%" alt="Theme settings, accent palettes, and icon styles">
-  </picture>
-</p>
-
-<p align="center">
-  <picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/pet-deepy-typing-en-dark.gif"><img src="docs/assets/pet-deepy-typing-en-light.gif" width="144" alt="Deepy coding"></picture> <picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/pet-deepy-happy-en-dark.gif"><img src="docs/assets/pet-deepy-happy-en-light.gif" width="144" alt="Deepy done"></picture> <picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/pet-girl-typing-en-dark.gif"><img src="docs/assets/pet-girl-typing-en-light.gif" width="144" alt="Whale girl coding"></picture> <picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/pet-girl-happy-en-dark.gif"><img src="docs/assets/pet-girl-happy-en-light.gif" width="144" alt="Whale girl done"></picture>
-  <br><sub>Animations: <a href="https://github.com/wp3171216237">淡定吃糖</a></sub>
-</p>
-
-<br>
-
-## What else is inside
-
-- **Local or remote:** Bundles DSH `0.3.0-rc.2` locally on Android (Ubuntu), iOS (NodeMobile + optional Alpine Linux), and HarmonyOS (Node + optional Linux), plus Windows / macOS / Linux Desktop (bundled Node 22 and an encrypted LAN gateway). Switch to SSH or [DSHarness Remote](https://github.com/liguobao/ds-harness-remote) anytime.
-- **Native chat:** Steer or queue messages mid-run, flip between the native UI and official Web UI on the same session, render interactive cards and HTML mini-apps, or use voice input and live voice calls.
-- **Plugins and MCP:** Built-in Plugin Market, connectors for Feishu, WeCom, DingTalk, Notion, and Linear, plus native MCP server management (with import from Codex and Claude Code).
-- **Phone control:** Optional on-device automation (Android Accessibility / Shizuku, iOS CoreDevice / XCTest, HarmonyOS system actions). Sensitive steps like passwords and payments stay blocked by default.
-- **Sharing, Tavern, and 6 languages:** Share cards, end-to-end encrypted web replays, a SillyTavern-compatible **Tavern**, and native UI in English, 简体中文, 日本語, Русский, 한국어, and Español.
-
-## Install
-
-- **Android (8.0+):** Get the `arm64` APK from [GitHub Releases](https://github.com/ccch1mneyyy/dsh-go/releases/latest) or [go.chimneys.ai](https://go.chimneys.ai/download) (supports in-app updates).
-- **iOS (15.0+):** Download `*-ios-unsigned.ipa` from Releases and self-sign, or build from source via [app/ios/README.md](app/ios/README.md).
-- **HarmonyOS (7.0 / API 26+):** Download `*-ohos-unsigned.hap` from Releases and sideload ([first-device guide](docs/design/harmonyos/first-device.md) · [app/ohos/README.md](app/ohos/README.md)).
-- **Windows (x64):** Download `dsh-go-windows-x64-*.zip`, unzip, and run (includes Node 22 and the VC++ runtime; scan the QR code from your phone to pair over LAN).
-- **macOS (13+):** Download `dsh-go-macos-arm64-*.dmg` (Apple silicon) or `dsh-go-macos-x64-*.dmg` (Intel) and drag DSH Go into Applications. The build is not notarized by Apple: after the first launch is blocked, choose **Open Anyway** in System Settings › Privacy & Security. Bundles Node 22 and npm; updates itself in the app.
-- **Linux (x64):** Download `dsh-go-linux-x64-*.AppImage` (single-file runnable package; `chmod +x` or allow execution and launch directly — bundles Node 22 and tray/secret runtime libs, no `libfuse2` required) or unpack `dsh-go-linux-x64-*.tar.gz` and run `./dsh_go` (optional `./install-linux.sh` for app-menu launcher/icon).
-
-On first launch you can choose **This phone**, **Remote host**, or **Tavern only** — remote-only and Tavern-only setups skip the local runtime.
-
-<details>
-<summary><b>Build from source</b></summary>
-<br>
-
-- **Android** (Linux x86_64; see [CONTRIBUTING.en.md](CONTRIBUTING.en.md) for prerequisites):
-
-```bash
-git clone https://github.com/ccch1mneyyy/dsh-go.git && cd dsh-go
-bash tooling/setup-toolchain.sh && source tooling/env.sh
-bash runtime/build-runtime.sh arm64-v8a
-bash tooling/build-apk.sh -f arm64 --no-companion
+```text
+.
+├── app/                   # Flutter iOS 主工程（无 Android/OHOS/桌面宿主）
+│   ├── ios/Runner/Mlx/    # 原生 Swift MLX 槽位/回环/ASR/TTS/FLUX/CoreML/系统工具
+│   └── lib/               # Dart UI、dsh/mlx 桥、family_kb、mcp_outbox、tavern、speech
+├── nas-hub/               # 绿联 NAS Go 服务（family-hub + familyctl + Docker Compose）
+├── bakery/                # Mac 离线烘焙脚本（微信冷启动、.voicepack、FLUX 剪枝、人脸锚点）
+├── packages/              # 纯 Dart 共享包（dsh_client、dsh_tavern、dsh_remote、dartssh2）
+├── runtime/agent-host/    # NAS 侧轻量 Agent 宿主（供 docker-compose 联动 agy/dsh）
+├── tooling/ios/           # iOS 通道契约测试与无引擎 IPA 打包脚本
+└── docs/                  # architecture.md 与终版规范 design/family-assistant.md
 ```
 
-- **iOS** (macOS + Xcode): run `tooling/ios/prepare-engine.sh`, then build under `app/` ([app/ios/README.md](app/ios/README.md)).
-- **HarmonyOS**: see [app/ohos/README.md](app/ohos/README.md) and the [first-device guide](docs/design/harmonyos/first-device.md).
-- **Windows Desktop**: see `tooling/build-desktop.ps1` and [docs/design/desktop.md](docs/design/desktop.md).
-- **macOS Desktop**: with Flutter 3.47.7 and Xcode installed, run `tooling/build-desktop-macos.sh --out dist` for one `.dmg` per chip (see [docs/design/desktop.md](docs/design/desktop.md)).
-- **Linux Desktop (x64)**: install the GTK3 build dependencies listed in [CONTRIBUTING.en.md](CONTRIBUTING.en.md), run `tooling/build-desktop-linux.sh --out dist`, and launch `dsh-go-linux-x64-*.AppImage` directly (or unpack the `.tar.gz` and run `./dsh_go`; see [docs/design/desktop.md](docs/design/desktop.md)).
+## 快速开始
 
-</details>
+### 1. 部署绿联 NAS 中枢
+详见 [`nas-hub/README.md`](nas-hub/README.md)：
+```bash
+cd nas-hub/deploy
+cp config.example.yaml config.yaml
+# 设置 HUSBAND_DEVICE_TOKEN / WIFE_DEVICE_TOKEN / DEEPSEEK_API_KEY 环境变量
+docker compose up -d --build
+docker exec -it family-hub familyctl doctor
+```
 
-<details>
-<summary><b>FAQ</b></summary>
-<br>
+### 2. Mac 离线烘焙资源（可选）
+```bash
+python3 bakery/wechat_coldstart.py --input wechat.json --output coldstart.json --dry-run
+python3 bakery/encode_voicepack.py --input-dir ./wavs --output-dir ./out --speaker-id mom --display-name 妈妈
+python3 bakery/prune_flux2_klein.py --src ./FLUX.2-klein-4B --dst ./flux2-klein-4b-pruned-4bit
+python3 bakery/extract_face_anchors.py --image baby_day20.jpg --person-id baby --display-name 宝宝 --age-stage-tag day_20 --output baby.json
+```
 
-- **Is this official? Does it cost money?** No. DSH Go is a free, open-source community client built on [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness). Model requests go straight to whatever provider you configure and follow that provider's pricing.
-- **Do I have to install the local engine?** No. You can connect to a computer over SSH, DSH Remote, or the Windows / macOS / Linux Desktop LAN gateway — even if DSH is not installed on that machine.
-- **Can I hide modules I do not use?** Yes. Go to **Settings › Interface › Simple mode** to hide Companion Room, Tavern, Pets, Whale Island, or Community without deleting any data.
-- **What about privacy and stats?** Model traffic only goes to your configured provider. Anonymous aggregate stats can be turned off anytime under **Settings › Privacy and sharing** (always off on HarmonyOS) and never include prompts, chats, keys, or files. More in [Troubleshooting & FAQ](docs/guide/en/11-faq.md).
+### 3. 构建无引擎 iOS IPA（需 macOS + Xcode）
+```bash
+bash tooling/ios/build-familypocket-ipa.sh
+```
 
-</details>
+### 4. 本地测试验证
+```bash
+(cd nas-hub && go test ./...)
+python3 -m unittest discover -s bakery
+python3 -B tooling/ios/test-channel-contract.py
+(cd app && DSH_TEST_FONT_DIR=/usr/share/fonts/opentype/noto flutter test test/family_kb/ test/tavern/tavern_mlx_routing_test.dart test/speech/read_aloud_emotion_test.dart test/diagnostics/phase5_thermal_storage_test.dart test/modes/slim_mode_test.dart test/arch/)
+```
 
-## Privacy and risks
+## 开源协议与致谢
 
-AI outputs and tool calls can make mistakes or be misled by untrusted pages or files, and commands or phone control affect real data and accounts. Keep default safeguards on sensitive devices ([phone-control guide](docs/guide/en/04-phone-control.md)), check previews before sharing, and back up important files. Provided "as is" under [LICENSE](LICENSE) sections 15–17.
-
-## Community and contributing
-
-External pull requests are currently closed; bug reports and suggestions are welcome in [Issues](https://github.com/ccch1mneyyy/dsh-go/issues) ([CONTRIBUTING.en.md](CONTRIBUTING.en.md)). Plugin authors can start with the [plugin guides](docs/plugins/en/README.md) and [SDK](sdk/plugin-kit/README.en.md). Please report security issues privately via [SECURITY.en.md](SECURITY.en.md).
-
-<a id="community"></a>
-
-- **Forum:** [forum.chimneys.ai](https://forum.chimneys.ai) · **QQ Group:** `1132118290` ([join](https://qm.qq.com/q/OEy2RqZnqY)) · **WeChat Group:** scan below (refreshed weekly)
-- **Companion project:** **[DSH-TUI](https://tui.chimneys.ai/)** ([GitHub](https://github.com/ccch1mneyyy/dsh-TUI)) — terminal UI for DeepSeek Harness by the same author.
-
-<p align="center">
-  <a href="https://qm.qq.com/q/OEy2RqZnqY"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/qr-qq-en-dark.webp"><img src="docs/assets/qr-qq-en-light.webp" width="260" alt="QQ group DSH-Go!!, number 1132118290"></picture></a>&emsp;&emsp;<picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/qr-wechat-en-dark.webp"><img src="docs/assets/qr-wechat-en-light.webp" width="260" alt="WeChat group DSHGo 2群"></picture>
-</p>
-
-## License and credits
-
-- **Code:** Core is licensed under [AGPL-3.0](LICENSE); `sdk/` and `examples/` are **MIT**. Third-party notices live in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
-- **Brand and assets:** The DSH Go name, logo, and mascots (Deepy and Whale girl) are not covered by AGPL-3.0; please use your own name and assets when shipping modified builds ([ASSETS.md](ASSETS.md)).
-- **Derivatives:** Forking to learn or self-host is welcome. Before publishing a derivative product, please message [ccch1mneyyy](https://github.com/ccch1mneyyy) via [Issues](https://github.com/ccch1mneyyy/dsh-go/issues) or the [community](#community) and link back to this repo.
-- **Credits:** [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness), [DSH-TUI](https://github.com/ccch1mneyyy/dsh-TUI), and [ds-harness-remote](https://github.com/liguobao/ds-harness-remote).
-
-<p align="center"><sub>DSH Go is an unofficial community client and is not affiliated with or endorsed by DeepSeek.</sub></p>
+本项目基于开源项目 [ccch1mneyyy/dsh-Go](https://github.com/ccch1mneyyy/dsh-Go) 进行家庭私有化深度定制，遵循 **AGPL-3.0** 协议（见 [`LICENSE`](LICENSE) 与 [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md)），仅供家庭内部自签使用。

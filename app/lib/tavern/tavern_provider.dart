@@ -19,6 +19,9 @@ import 'tavern_settings.dart';
 
 const tavernLocalGemma4Model = 'gemma4_e4b';
 
+/// Live iOS MLX runtime snapshot; null on non-iOS platforms or in unit tests without `dsh/mlx`.
+final mlxStatusProvider = FutureProvider<MlxStatus?>((ref) => MlxChannel.getStatus());
+
 /// Invalidated after a global regex library edit. Cached floors follow it
 /// without reading the editor's list of scripts and large replacement texts.
 final tavernDisplayRulesProvider = Provider<Object>((ref) => Object());
@@ -48,10 +51,19 @@ final tavernProvider = Provider<Tavern>((ref) {
   }());
   ref.onDispose(tavern.close);
   final keys = ref.read(tavernChannelKeysProvider);
-  void configure(TavernSettings settings) =>
-      tavern.configure(tavernModelConfig(settings, appKey: () => ref.read(settingsProvider).apiKey, keys: keys));
+  void configure(TavernSettings settings, {MlxStatus? localMlx}) => tavern.configure(
+    tavernModelConfig(
+      settings,
+      appKey: () => ref.read(settingsProvider).apiKey,
+      keys: keys,
+      localMlx: localMlx ?? ref.read(mlxStatusProvider).asData?.value,
+    ),
+  );
   configure(ref.read(tavernSettingsProvider));
   ref.listen(tavernSettingsProvider, (_, next) => configure(next));
+  ref.listen(mlxStatusProvider, (_, next) {
+    if (next.hasValue) configure(ref.read(tavernSettingsProvider), localMlx: next.value);
+  });
   return tavern;
 });
 

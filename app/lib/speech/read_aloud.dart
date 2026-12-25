@@ -8,6 +8,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../companion/companion_voice.dart';
 import '../companion/companion_voice_source.dart';
+import '../mlx/mlx_channel.dart';
 import 'deepseek_speech.dart';
 import 'speech_audio.dart';
 import 'speech_out.dart';
@@ -121,6 +122,25 @@ class ReadAloudController extends Notifier<ReadAloudState> {
     }
     state = ReadAloudState(id: messageId, phase: ReadAloudPhase.loading);
     final run = ++_run;
+    final mlx = await MlxChannel.getStatus();
+    if (run != _run || !ref.mounted) return;
+    if (mlx != null && mlx.ttsLoaded) {
+      final preferSystem = mlx.thermalLevel == 'serious' || mlx.thermalLevel == 'critical';
+      final chunks = chunkForStreamingTts(text);
+      state = ReadAloudState(id: messageId, phase: ReadAloudPhase.playing);
+      for (var i = 0; i < chunks.length; i++) {
+        if (run != _run || !ref.mounted) return;
+        await MlxChannel.speakTtsChunk(
+          utteranceId: '${messageId}_$i',
+          text: chunks[i],
+          emotion: directive.emotion,
+          styleInstruction: directive.styleInstruction,
+          preferSystemFallback: preferSystem,
+        );
+      }
+      if (run == _run && ref.mounted) state = const ReadAloudState();
+      return;
+    }
     // The chosen voice, once the settings have been read (never a guess).
     final settings = await ref.read(speechVoiceSettingsProvider.notifier).ready();
     if (run != _run || !ref.mounted) return;
@@ -183,6 +203,7 @@ class ReadAloudController extends Notifier<ReadAloudState> {
     unawaited(_sub?.cancel());
     _sub = null;
     out?.stop();
+    unawaited(MlxChannel.stopTts());
     if (state.id != null) state = const ReadAloudState();
   }
 }

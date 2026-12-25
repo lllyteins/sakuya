@@ -108,27 +108,56 @@ final class MlxAsrEngine {
   }
 
   private func startMicIntoRingBuffer() {
+    let session = AVAudioSession.sharedInstance()
+    try? session.setCategory(.playAndRecord, mode: .measurement, options: [.defaultToSpeaker, .allowBluetooth])
+    try? session.setActive(true)
+
     let engine = AVAudioEngine()
     let input = engine.inputNode
-    let format = input.outputFormat(forBus: 0)
-    input.installTap(onBus: 0, bufferSize: 1024, format: format) { [weak self] buf, _ in
-      guard let self, let ch = buf.floatChannelData?[0] else { return }
-      let frameCount = Int(buf.frameLength)
-      var pcm = [Int16]()
-      pcm.reserveCapacity(frameCount)
-      for i in 0..<frameCount {
-        let clamped = max(-1.0, min(1.0, ch[i]))
-        pcm.append(Int16(clamped * Float(Int16.max)))
-      }
-      self.ringBuffer.append(pcm)
+    let hwFormat = input.outputFormat(forBus: 0)
+    guard hwFormat.sampleRate > 0, hwFormat.channelCount > 0,
+          let targetFormat = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: Double(RingAudioBuffer.sampleRate), channels: 1, interleaved: true),
+          let converter = AVAudioConverter(from: hwFormat, to: targetFormat) else {
+      return
     }
-    try? engine.start()
-    audioEngine = engine
+
+    var installErr: NSError?
+    let installed = DshAudioTryInstallTap(input, 0, 1024, hwFormat, { [weak self] buf, _ in
+      guard let self else { return }
+      let ratio = Double(RingAudioBuffer.sampleRate) / hwFormat.sampleRate
+      let outCap = AVAudioFrameCount(max(1, Int(ceil(Double(buf.frameLength) * ratio))))
+      guard let outBuf = AVAudioPCMBuffer(pcmFormat: targetFormat, frameCapacity: outCap) else { return }
+      var consumed = false
+      var convErr: NSError?
+      converter.convert(to: outBuf, error: &convErr) { _, outStatus in
+        if consumed {
+          outStatus.pointee = .noDataNow
+          return nil
+        }
+        consumed = true
+        outStatus.pointee = .haveData
+        return buf
+      }
+      if convErr == nil, let ptr = outBuf.int16ChannelData?[0], outBuf.frameLength > 0 {
+        let samples = Array(UnsafeBufferPointer(start: ptr, count: Int(outBuf.frameLength)))
+        self.ringBuffer.append(samples)
+      }
+    }, &installErr)
+
+    guard installed else { return }
+    var startErr: NSError?
+    if DshAudioTryEngineStart(engine, &startErr) {
+      audioEngine = engine
+    } else {
+      DshAudioTryRemoveTap(input, 0, nil)
+    }
   }
 
   private func stopMicEngine() {
-    audioEngine?.inputNode.removeTap(onBus: 0)
-    audioEngine?.stop()
+    guard let engine = audioEngine else { return }
+    DshAudioTryRemoveTap(engine.inputNode, 0, nil)
+    DshAudioTryEngineStop(engine, nil)
     audioEngine = nil
+    try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
   }
 }

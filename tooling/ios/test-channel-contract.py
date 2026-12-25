@@ -89,6 +89,7 @@ class SpeechChannelContract(unittest.TestCase):
         expected = {
             'getStatus', 'switchBrainSlot', 'startQuickVoiceCapture', 'stopQuickVoiceCapture',
             'speakTtsChunk', 'stopTts', 'encodeCustomVoicepack', 'generateImage', 'embedAndDetectFaces',
+            'runNativeTool',
         }
         self.assertEqual(dart_methods, expected)
         self.assertFalse(dart_methods - ios_methods, sorted(dart_methods - ios_methods))

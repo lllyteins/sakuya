@@ -1,9 +1,11 @@
 package httpapi
 
 import (
+	"context"
 	"crypto/subtle"
 	"database/sql"
 	"embed"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -11,11 +13,16 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/familypocket/nas-hub/internal/config"
 	"github.com/familypocket/nas-hub/internal/storage"
 	"github.com/familypocket/nas-hub/internal/syncfeed"
 )
+
+type ctxKey int
+
+const ctxDeviceIDKey ctxKey = 1
 
 //go:embed web/index.html
 var reviewWebFS embed.FS
@@ -49,24 +56,25 @@ func (s *Server) registerRoutes() {
 		writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 	})
 
-	// Sync protocol endpoints (/family/v1/*) protected by device Bearer token.
+	// Sync protocol endpoints (/family/v1/*) protected by device-bound Bearer token.
 	s.mux.Handle("POST /family/v1/sync/handshake", s.requireAuth(http.HandlerFunc(s.handleHandshake)))
 	s.mux.Handle("POST /family/v1/sync/push", s.requireAuth(http.HandlerFunc(s.handlePush)))
 	s.mux.Handle("GET /family/v1/sync/pull", s.requireAuth(http.HandlerFunc(s.handlePull)))
 	s.mux.Handle("PUT /family/v1/assets/{sha256}", s.requireAuth(http.HandlerFunc(s.handleAssetPut)))
 	s.mux.Handle("GET /family/v1/assets/{sha256}", s.requireAuth(http.HandlerFunc(s.handleAssetGet)))
+	s.mux.Handle("POST /family/v1/admin/import", s.requireAuth(http.HandlerFunc(s.handleAdminImport)))
 
 	modelsFS := http.StripPrefix("/family/v1/static/models/", http.FileServer(http.Dir(s.cfg.Storage.ModelsStaticDir)))
 	vpFS := http.StripPrefix("/family/v1/static/voicepacks/", http.FileServer(http.Dir(s.cfg.VoicepacksStaticDir())))
 	s.mux.Handle("GET /family/v1/static/models/", s.requireAuth(modelsFS))
 	s.mux.Handle("GET /family/v1/static/voicepacks/", s.requireAuth(vpFS))
 
-	// LAN-local embedded review micro-page (:8090).
+	// LAN-local embedded review micro-page (:8090); APIs require Bearer or ?token= auth.
 	s.mux.HandleFunc("GET /", s.handleReviewPage)
 	s.mux.HandleFunc("GET /review", s.handleReviewPage)
-	s.mux.HandleFunc("GET /api/review/faces", s.handleReviewFaces)
-	s.mux.HandleFunc("POST /api/review/faces/{id}/toggle", s.handleReviewFaceToggle)
-	s.mux.HandleFunc("GET /api/review/voicepacks", s.handleReviewVoicepacks)
+	s.mux.Handle("GET /api/review/faces", s.requireAuth(http.HandlerFunc(s.handleReviewFaces)))
+	s.mux.Handle("POST /api/review/faces/{id}/toggle", s.requireAuth(http.HandlerFunc(s.handleReviewFaceToggle)))
+	s.mux.Handle("GET /api/review/voicepacks", s.requireAuth(http.HandlerFunc(s.handleReviewVoicepacks)))
 }
 
 func (s *Server) requireAuth(next http.Handler) http.Handler {
@@ -75,24 +83,30 @@ func (s *Server) requireAuth(next http.Handler) http.Handler {
 			next.ServeHTTP(w, r)
 			return
 		}
-		hdr := r.Header.Get("Authorization")
-		if !strings.HasPrefix(hdr, "Bearer ") {
+		var token string
+		if hdr := r.Header.Get("Authorization"); strings.HasPrefix(hdr, "Bearer ") {
+			token = strings.TrimPrefix(hdr, "Bearer ")
+		} else if qtok := r.URL.Query().Get("token"); qtok != "" {
+			// Allows browser <audio> tags on LAN :8090 review page to authenticate.
+			token = qtok
+		}
+		if token == "" {
 			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "missing bearer token"})
 			return
 		}
-		token := strings.TrimPrefix(hdr, "Bearer ")
-		matched := false
-		for _, expected := range s.cfg.Server.AuthTokens {
+		var matchedDevice string
+		for devID, expected := range s.cfg.Server.AuthTokens {
 			if expected != "" && subtle.ConstantTimeCompare([]byte(token), []byte(expected)) == 1 {
-				matched = true
+				matchedDevice = devID
 				break
 			}
 		}
-		if !matched {
+		if matchedDevice == "" {
 			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "invalid token"})
 			return
 		}
-		next.ServeHTTP(w, r)
+		ctx := context.WithValue(r.Context(), ctxDeviceIDKey, matchedDevice)
+		next.ServeHTTP(w, r.WithContext(ctx))
 	})
 }
 
@@ -100,6 +114,10 @@ func (s *Server) handleHandshake(w http.ResponseWriter, r *http.Request) {
 	var req syncfeed.HandshakeRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json"})
+		return
+	}
+	if authed, _ := r.Context().Value(ctxDeviceIDKey).(string); authed != "" && req.DeviceID != authed {
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": "device_id does not match token"})
 		return
 	}
 	resp, err := s.feed.Handshake(r.Context(), req)
@@ -114,6 +132,10 @@ func (s *Server) handlePush(w http.ResponseWriter, r *http.Request) {
 	var req syncfeed.PushRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json"})
+		return
+	}
+	if authed, _ := r.Context().Value(ctxDeviceIDKey).(string); authed != "" && req.DeviceID != authed {
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": "device_id does not match token"})
 		return
 	}
 	resp, err := s.feed.Push(r.Context(), req)
@@ -232,10 +254,112 @@ func (s *Server) handleReviewFaces(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, out)
 }
 
+func (s *Server) handleAdminImport(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Cards       []syncfeed.MemoryCard   `json:"cards"`
+		Lexicon     []syncfeed.LexiconEntry `json:"lexicon"`
+		FaceAnchors []struct {
+			AnchorID       string  `json:"anchor_id"`
+			PersonID       string  `json:"person_id"`
+			DisplayName    string  `json:"display_name"`
+			AgeStageTag    *string `json:"age_stage_tag,omitempty"`
+			EmbeddingF32B64 string `json:"embedding_f32_b64"`
+			CreatedAtMs    int64   `json:"created_at_ms"`
+			Active         int     `json:"active"`
+		} `json:"face_anchors"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json"})
+		return
+	}
+	nowMs := time.Now().UnixMilli()
+	cardsImported := 0
+	for _, c := range req.Cards {
+		if ok, err := s.feed.UpsertMemoryCard(r.Context(), c); err == nil && ok {
+			cardsImported++
+		}
+	}
+	lexImported, facesImported := 0, 0
+	err := s.store.WithWriteTx(r.Context(), func(tx *sql.Tx) error {
+		for _, l := range req.Lexicon {
+			if l.Term == "" || l.PinyinNorm == "" {
+				continue
+			}
+			scope := l.Scope
+			if scope == "" {
+				scope = "real:family"
+			}
+			cat := l.Category
+			if cat == "" {
+				cat = "custom"
+			}
+			aliases := l.WrongAliases
+			if aliases == "" {
+				aliases = "[]"
+			}
+			boost := l.LogitBoost
+			if boost <= 0 {
+				boost = 2.0
+			}
+			if _, err := tx.ExecContext(r.Context(), `
+				INSERT INTO lexicon_entries(term, scope, category, pinyin_norm, wrong_aliases, logit_boost, hit_count, updated_at_ms)
+				VALUES (?, ?, ?, ?, ?, ?, 1, ?)
+				ON CONFLICT(term) DO UPDATE SET
+					wrong_aliases = excluded.wrong_aliases,
+					logit_boost = MAX(lexicon_entries.logit_boost, excluded.logit_boost),
+					hit_count = lexicon_entries.hit_count + 1,
+					updated_at_ms = excluded.updated_at_ms`,
+				l.Term, scope, cat, l.PinyinNorm, aliases, boost, nowMs); err != nil {
+				return err
+			}
+			lexImported++
+		}
+		for _, f := range req.FaceAnchors {
+			raw, err := base64.StdEncoding.DecodeString(f.EmbeddingF32B64)
+			if err != nil || len(raw) != 512*4 {
+				continue
+			}
+			ts := f.CreatedAtMs
+			if ts == 0 {
+				ts = nowMs
+			}
+			if _, err := tx.ExecContext(r.Context(), `
+				INSERT INTO face_anchors(anchor_id, person_id, display_name, age_stage_tag, embedding_f32, created_at_ms, active)
+				VALUES (?, ?, ?, ?, ?, ?, ?)
+				ON CONFLICT(anchor_id) DO UPDATE SET
+					display_name = excluded.display_name,
+					age_stage_tag = excluded.age_stage_tag,
+					embedding_f32 = excluded.embedding_f32,
+					active = excluded.active`,
+				f.AnchorID, f.PersonID, f.DisplayName, f.AgeStageTag, raw, ts, f.Active); err != nil {
+				return err
+			}
+			facesImported++
+		}
+		if lexImported > 0 || facesImported > 0 {
+			_, err := s.store.BumpKBRevisionTx(r.Context(), tx)
+			return err
+		}
+		return nil
+	})
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"cards_imported":   cardsImported,
+		"lexicon_imported": lexImported,
+		"faces_imported":   facesImported,
+	})
+}
+
 func (s *Server) handleReviewFaceToggle(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	err := s.store.WithWriteTx(r.Context(), func(tx *sql.Tx) error {
-		_, err := tx.ExecContext(r.Context(), `UPDATE face_anchors SET active = CASE WHEN active = 1 THEN 0 ELSE 1 END WHERE anchor_id = ?`, id)
+		if _, err := tx.ExecContext(r.Context(), `UPDATE face_anchors SET active = CASE WHEN active = 1 THEN 0 ELSE 1 END WHERE anchor_id = ?`, id); err != nil {
+			return err
+		}
+		_, err := s.store.BumpKBRevisionTx(r.Context(), tx)
 		return err
 	})
 	if err != nil {
@@ -259,6 +383,7 @@ func (s *Server) handleReviewVoicepacks(w http.ResponseWriter, r *http.Request) 
 		writeJSON(w, http.StatusOK, out)
 		return
 	}
+	qtok := r.URL.Query().Get("token")
 	for _, e := range entries {
 		if !e.IsDir() || !strings.HasSuffix(e.Name(), ".voicepack") {
 			continue
@@ -276,7 +401,11 @@ func (s *Server) handleReviewVoicepacks(w http.ResponseWriter, r *http.Request) 
 		if json.Unmarshal(raw, &m) == nil {
 			info := vpInfo{SpeakerID: m.SpeakerID, DisplayName: m.DisplayName, Emotions: m.Emotions}
 			if _, err := os.Stat(filepath.Join(vpDir, e.Name(), "preview.wav")); err == nil {
-				info.PreviewWav = "/family/v1/static/voicepacks/" + e.Name() + "/preview.wav"
+				url := "/family/v1/static/voicepacks/" + e.Name() + "/preview.wav"
+				if qtok != "" {
+					url += "?token=" + qtok
+				}
+				info.PreviewWav = url
 			}
 			out = append(out, info)
 		}

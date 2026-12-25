@@ -138,6 +138,36 @@ class FamilySyncClient {
       pulledLexicon++;
     }
 
+    for (final raw in (pullJson['face_anchors'] as List<Object?>? ?? const [])) {
+      final map = Map<String, Object?>.from(raw! as Map);
+      final embRaw = map['embedding_f32'];
+      final embBytes = embRaw is String ? base64Decode(embRaw) : (embRaw is List ? embRaw.cast<int>() : <int>[]);
+      store.upsertFaceAnchor(
+        anchorId: map['anchor_id']! as String,
+        personId: map['person_id']! as String,
+        displayName: map['display_name']! as String,
+        ageStageTag: map['age_stage_tag'] as String?,
+        embeddingF32: embBytes,
+        createdAtMs: (map['created_at_ms'] as num?)?.toInt() ?? 0,
+        active: (map['active'] as num?)?.toInt() ?? 1,
+      );
+    }
+
+    for (final raw in (pullJson['mcp_tools_catalog'] as List<Object?>? ?? const [])) {
+      final map = Map<String, Object?>.from(raw! as Map);
+      final embRaw = map['embedding_f32'];
+      final embBytes = embRaw is String ? base64Decode(embRaw) : (embRaw is List ? embRaw.cast<int>() : <int>[]);
+      store.upsertMcpTool(
+        toolName: map['tool_name']! as String,
+        serverId: map['server_id']! as String,
+        deliveryMode: (map['delivery_mode'] as String?) ?? 'nas_queueable',
+        description: (map['description'] as String?) ?? '',
+        inputSchemaJson: (map['input_schema_json'] as String?) ?? '{}',
+        embeddingF32: embBytes,
+        enabled: (map['enabled'] as num?)?.toInt() ?? 1,
+      );
+    }
+
     for (final raw in (pullJson['mcp_outbox'] as List<Object?>? ?? const [])) {
       final map = Map<String, Object?>.from(raw! as Map);
       store.updateMcpOutboxState(

@@ -3,6 +3,7 @@ package syncfeed
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -178,6 +179,9 @@ func (s *Service) Push(ctx context.Context, req PushRequest) (PushResponse, erro
 			}
 			if n, _ := res.RowsAffected(); n > 0 {
 				resp.AcceptedCount++
+				if ev.Kind == "lexicon_fix" {
+					_ = applyLexiconFixTx(ctx, tx, ev.Scope, ev.PayloadJSON, nowMs)
+				}
 			}
 		}
 
@@ -352,10 +356,10 @@ func (s *Service) Pull(ctx context.Context, sinceRev int64, scopes []string) (Pu
 	}
 	lexRows.Close()
 
-	// Face anchors
+	// Face anchors (including active=0 tombstones so phones deactivate disabled anchors)
 	faceRows, err := s.store.DB.QueryContext(ctx, `
 		SELECT anchor_id, person_id, display_name, age_stage_tag, embedding_f32, created_at_ms, active
-		FROM face_anchors WHERE active = 1 ORDER BY created_at_ms DESC`)
+		FROM face_anchors ORDER BY created_at_ms DESC`)
 	if err != nil {
 		return PullResponse{}, err
 	}
@@ -369,10 +373,10 @@ func (s *Service) Pull(ctx context.Context, sinceRev int64, scopes []string) (Pu
 	}
 	faceRows.Close()
 
-	// MCP tools catalog
+	// MCP tools catalog (including enabled=0 tombstones so phones drop disabled tools)
 	toolRows, err := s.store.DB.QueryContext(ctx, `
 		SELECT tool_name, server_id, delivery_mode, description, input_schema_json, embedding_f32, enabled
-		FROM mcp_tools_catalog WHERE enabled = 1 ORDER BY tool_name`)
+		FROM mcp_tools_catalog ORDER BY tool_name`)
 	if err != nil {
 		return PullResponse{}, err
 	}
@@ -418,4 +422,47 @@ func (s *Service) TrimAckedRawEvents(ctx context.Context, cutoffMs int64) (int64
 		return err
 	})
 	return deleted, err
+}
+
+// applyLexiconFixTx merges Layer 3 manual ASR corrections into shared lexicon_entries.
+func applyLexiconFixTx(ctx context.Context, tx *sql.Tx, scope, payloadJSON string, nowMs int64) error {
+	var p struct {
+		WrongTerm   string `json:"wrong_term"`
+		CorrectTerm string `json:"correct_term"`
+		PinyinNorm  string `json:"pinyin_norm"`
+	}
+	if err := json.Unmarshal([]byte(payloadJSON), &p); err != nil || p.CorrectTerm == "" || p.PinyinNorm == "" {
+		return nil
+	}
+	if scope == "" {
+		scope = "real:family"
+	}
+	aliases := []string{}
+	var existingAliases string
+	if err := tx.QueryRowContext(ctx, `SELECT wrong_aliases FROM lexicon_entries WHERE term = ?`, p.CorrectTerm).Scan(&existingAliases); err == nil {
+		_ = json.Unmarshal([]byte(existingAliases), &aliases)
+	}
+	if p.WrongTerm != "" && p.WrongTerm != p.CorrectTerm {
+		found := false
+		for _, a := range aliases {
+			if a == p.WrongTerm {
+				found = true
+				break
+			}
+		}
+		if !found {
+			aliases = append(aliases, p.WrongTerm)
+		}
+	}
+	aliasesBytes, _ := json.Marshal(aliases)
+	_, err := tx.ExecContext(ctx, `
+		INSERT INTO lexicon_entries(term, scope, category, pinyin_norm, wrong_aliases, logit_boost, hit_count, updated_at_ms)
+		VALUES (?, ?, 'custom', ?, ?, 2.2, 1, ?)
+		ON CONFLICT(term) DO UPDATE SET
+			wrong_aliases = excluded.wrong_aliases,
+			logit_boost = MIN(3.5, lexicon_entries.logit_boost + 0.25),
+			hit_count = lexicon_entries.hit_count + 1,
+			updated_at_ms = excluded.updated_at_ms`,
+		p.CorrectTerm, scope, p.PinyinNorm, string(aliasesBytes), nowMs)
+	return err
 }

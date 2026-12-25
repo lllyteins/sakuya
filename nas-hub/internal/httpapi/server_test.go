@@ -92,4 +92,44 @@ func TestHTTPAPISyncCASAndRange(t *testing.T) {
 	if res3.StatusCode != http.StatusPartialContent || buf.String() != "4567" {
 		t.Fatalf("expected 206 '4567', got %d %q", res3.StatusCode, buf.String())
 	}
+
+	// Device spoofing: dev_husband token pushing as dev_wife -> 403 Forbidden
+	spoofReq, _ := http.NewRequest(http.MethodPost, srv.URL+"/family/v1/sync/handshake",
+		bytes.NewReader([]byte(`{"device_id":"dev_wife","local_head_seq":0}`)))
+	spoofReq.Header.Set("Authorization", "Bearer tok-h")
+	res4, err := http.DefaultClient.Do(spoofReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res4.Body.Close()
+	if res4.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 Forbidden on spoofed device_id, got %d", res4.StatusCode)
+	}
+
+	// Review API requires auth (401 without token, 200 with ?token=)
+	res5, _ := http.Get(srv.URL + "/api/review/faces")
+	res5.Body.Close()
+	if res5.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 on unauthenticated /api/review/faces, got %d", res5.StatusCode)
+	}
+	res6, _ := http.Get(srv.URL + "/api/review/faces?token=tok-h")
+	res6.Body.Close()
+	if res6.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on ?token= /api/review/faces, got %d", res6.StatusCode)
+	}
+
+	// Admin import endpoint
+	impReq, _ := http.NewRequest(http.MethodPost, srv.URL+"/family/v1/admin/import",
+		bytes.NewReader([]byte(`{"lexicon":[{"term":"伊可新","pinyin_norm":"yikexin","wrong_aliases":"[\"一棵心\"]"}]}`)))
+	impReq.Header.Set("Authorization", "Bearer tok-h")
+	res7, err := http.DefaultClient.Do(impReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var impResp map[string]any
+	_ = json.NewDecoder(res7.Body).Decode(&impResp)
+	res7.Body.Close()
+	if res7.StatusCode != http.StatusOK || impResp["lexicon_imported"] != float64(1) {
+		t.Fatalf("expected admin import ok, got %d %v", res7.StatusCode, impResp)
+	}
 }

@@ -69,13 +69,48 @@ final class MlxLoopbackServer {
 
   private func handleConnection(_ conn: NWConnection) {
     conn.start(queue: queue)
-    conn.receive(minimumIncompleteLength: 1, maximumLength: 262_144) { [weak self] data, _, _, _ in
-      guard let self, let data, let raw = String(data: data, encoding: .utf8) else {
-        conn.cancel()
+    receiveFullRequest(conn, buffer: Data())
+  }
+
+  /// Accumulates TCP segments until `\r\n\r\n` + full `Content-Length` payload is received.
+  private func receiveFullRequest(_ conn: NWConnection, buffer: Data) {
+    conn.receive(minimumIncompleteLength: 1, maximumLength: 65_536) { [weak self] data, _, isComplete, error in
+      guard let self else { conn.cancel(); return }
+      var acc = buffer
+      if let data, !data.isEmpty { acc.append(data) }
+      if let sep = acc.range(of: Data("\r\n\r\n".utf8)) {
+        let headerStr = String(data: acc[..<sep.lowerBound], encoding: .utf8) ?? ""
+        let expectedLen = Self.parseContentLength(headerStr)
+        let bodyBytes = acc.count - sep.upperBound
+        if bodyBytes >= expectedLen || isComplete {
+          if let raw = String(data: acc, encoding: .utf8) {
+            self.routeRequest(raw, on: conn)
+          } else {
+            conn.cancel()
+          }
+          return
+        }
+      }
+      if isComplete || error != nil || acc.count > 4 * 1024 * 1024 {
+        if let raw = String(data: acc, encoding: .utf8), !raw.isEmpty {
+          self.routeRequest(raw, on: conn)
+        } else {
+          conn.cancel()
+        }
         return
       }
-      self.routeRequest(raw, on: conn)
+      self.receiveFullRequest(conn, buffer: acc)
     }
+  }
+
+  private static func parseContentLength(_ headers: String) -> Int {
+    for line in headers.components(separatedBy: "\r\n") {
+      let lower = line.lowercased()
+      if lower.hasPrefix("content-length:") {
+        return Int(lower.dropFirst("content-length:".count).trimmingCharacters(in: .whitespaces)) ?? 0
+      }
+    }
+    return 0
   }
 
   private func routeRequest(_ raw: String, on conn: NWConnection) {

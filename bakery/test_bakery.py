@@ -92,6 +92,20 @@ class BakeryTests(unittest.TestCase):
         self.assertAlmostEqual(second, 0.8, places=5)
 
     def test_convert_kokoro_zh_mlx(self) -> None:
+        from convert_kokoro_zh_mlx import flatten_state_dict
+
+        class _FakeTensor:
+            shape = (2, 2)
+
+        nested = {
+            "bert": {"module.embeddings.weight": _FakeTensor()},
+            "decoder": {"conv.weight": _FakeTensor()},
+        }
+        flat = flatten_state_dict(nested)
+        self.assertIn("bert.embeddings.weight", flat)
+        self.assertIn("decoder.conv.weight", flat)
+        self.assertEqual(len(flat), 2)
+
         with tempfile.TemporaryDirectory() as tmp:
             src = Path(tmp) / "src"
             dst = Path(tmp) / "dst"

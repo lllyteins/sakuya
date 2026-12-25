@@ -219,7 +219,7 @@ final class MlxSlotManager {
       inFlightGeneration?.cancel()
       inFlightGeneration = nil
       #if canImport(MLX)
-      Stream.gpu.synchronize()
+      MLX.Stream.gpu.synchronize()
       #endif
     }
   }

@@ -29,6 +29,20 @@ def build_manifest(model_dir: Path, dtype: str = "bf16") -> dict:
     }
 
 
+def flatten_state_dict(state: dict, prefix: str = "") -> dict:
+    """Recursively flatten nested Kokoro PyTorch checkpoints (bert/predictor/decoder/text_encoder)."""
+    out: dict = {}
+    root = state.get("net", state) if (prefix == "" and isinstance(state.get("net"), dict)) else state
+    for k, v in root.items():
+        clean_k = k[len("module."):] if k.startswith("module.") else k
+        full_k = f"{prefix}.{clean_k}" if prefix else clean_k
+        if isinstance(v, dict):
+            out.update(flatten_state_dict(v, prefix=full_k))
+        elif hasattr(v, "detach") or hasattr(v, "shape"):
+            out[full_k] = v
+    return out
+
+
 def convert_kokoro_zh(src_dir: Path, dst_dir: Path, dtype: str = "bf16", dry_run: bool = False) -> Path:
     dst_dir.mkdir(parents=True, exist_ok=True)
     cfg_src = src_dir / "config.json"
@@ -46,12 +60,16 @@ def convert_kokoro_zh(src_dir: Path, dst_dir: Path, dtype: str = "bf16", dry_run
         target_dtype = mx.bfloat16 if dtype == "bf16" else mx.float16
         for pt_file in sorted(src_dir.glob("*.pth")) + sorted(src_dir.glob("*.pt")):
             state = torch.load(str(pt_file), map_location="cpu", weights_only=True)
-            flat = state.get("net", state) if isinstance(state, dict) else state
+            if not isinstance(state, dict):
+                raise RuntimeError(f"Unexpected checkpoint format in {pt_file}")
+            flat = flatten_state_dict(state)
             mlx_weights = {}
             for k, v in flat.items():
-                if hasattr(v, "detach"):
-                    arr = mx.array(v.detach().cpu().numpy())
-                    mlx_weights[k] = arr.astype(target_dtype) if arr.dtype == mx.float32 else arr
+                np_arr = v.detach().cpu().numpy() if hasattr(v, "detach") else v
+                arr = mx.array(np_arr)
+                mlx_weights[k] = arr.astype(target_dtype) if arr.dtype == mx.float32 else arr
+            if not mlx_weights:
+                raise RuntimeError(f"No tensor weights extracted from {pt_file}")
             mx.save_safetensors(str(dst_dir / f"{pt_file.stem}.safetensors"), mlx_weights)
 
     manifest = build_manifest(dst_dir, dtype=dtype)

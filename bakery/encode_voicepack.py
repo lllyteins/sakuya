@@ -70,11 +70,47 @@ def build_voicepack(input_dir: Path, output_dir: Path, speaker_id: str, display_
     return vp_dir
 
 
+def read_wav_mono_f32(path: Path) -> list[float]:
+    with wave.open(str(path), "rb") as wf:
+        raw = wf.readframes(wf.getnframes())
+    count = len(raw) // 2
+    samples = struct.unpack(f"<{count}h", raw)
+    return [s / 32768.0 for s in samples]
+
+
 def _encode_with_mlx_qwen3_tts(model: object, wav_path: Path, out_safetensors: Path) -> None:
     import mlx.core as mx  # type: ignore
 
-    cond = model.encode_reference_audio(str(wav_path))  # type: ignore[attr-defined]
-    mx.save_safetensors(str(out_safetensors), cond)
+    audio = mx.array(read_wav_mono_f32(wav_path), dtype=mx.float32)
+    tensors: dict[str, object] = {"ref_audio": audio}
+    # mlx_audio Qwen3TTSModel exposes speaker_encoder / extract_speaker_embedding depending on version.
+    if hasattr(model, "extract_speaker_embedding"):
+        tensors["speaker_embedding"] = model.extract_speaker_embedding(audio)  # type: ignore[attr-defined]
+    elif hasattr(model, "speaker_encoder") and callable(getattr(model, "speaker_encoder")):
+        tensors["speaker_embedding"] = model.speaker_encoder(audio[None, :])  # type: ignore[attr-defined]
+    if hasattr(model, "speech_tokenizer") and hasattr(model.speech_tokenizer, "encode"):  # type: ignore[attr-defined]
+        tensors["ref_codes"] = model.speech_tokenizer.encode(audio[None, :])  # type: ignore[attr-defined]
+    mx.save_safetensors(str(out_safetensors), tensors)
+
+
+def upload_voicepack_to_nas(vp_dir: Path, nas_url: str, token: str) -> None:
+    import hashlib
+    import urllib.request
+
+    for p in sorted(vp_dir.iterdir()):
+        if not p.is_file():
+            continue
+        data = p.read_bytes()
+        sha = hashlib.sha256(data).hexdigest()
+        req = urllib.request.Request(
+            f"{nas_url.rstrip('/')}/family/v1/assets/{sha}",
+            data=data,
+            headers={"Authorization": f"Bearer {token}", "Content-Type": "application/octet-stream"},
+            method="PUT",
+        )
+        with urllib.request.urlopen(req, timeout=60) as resp:
+            if resp.status >= 300:
+                raise RuntimeError(f"Failed uploading {p.name}: HTTP {resp.status}")
 
 
 def main() -> None:
@@ -83,10 +119,14 @@ def main() -> None:
     parser.add_argument("--output-dir", required=True, type=Path)
     parser.add_argument("--speaker-id", required=True)
     parser.add_argument("--display-name", required=True)
+    parser.add_argument("--nas-url", default=None, help="Optional NAS hub URL to upload .voicepack assets via CAS")
+    parser.add_argument("--token", default="", help="Device Bearer token for NAS upload")
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args()
 
     vp = build_voicepack(args.input_dir, args.output_dir, args.speaker_id, args.display_name, dry_run=args.dry_run)
+    if args.nas_url:
+        upload_voicepack_to_nas(vp, args.nas_url, args.token)
     print(f"Created voicepack: {vp}")
 
 

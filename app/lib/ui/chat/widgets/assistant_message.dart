@@ -260,7 +260,9 @@ class _AssistantMessageState extends State<AssistantMessage> {
                 selected: selected,
                 clearSelection: clearSelection,
               ),
-              child: textAfterThinking ? _FirstTextIn(child: _markdown(text, streaming)) : _markdown(text, streaming),
+              child: textAfterThinking
+                  ? _FirstTextIn(child: _markdown(stripEmotionDirective(text), streaming))
+                  : _markdown(stripEmotionDirective(text), streaming),
             ),
           ),
         if (item.interrupted) const _InterruptedMark(),

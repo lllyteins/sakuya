@@ -9,6 +9,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../feel/feel.dart';
 import '../../l10n/l10n.dart';
 import '../../pets/overlay_channel.dart';
+import '../../state/slim_mode_state.dart';
 import '../common/list_page_row.dart';
 import '../pets/pet_settings_page.dart';
 import '../theme/app_icons.dart';
@@ -40,6 +41,9 @@ class IosPetPipSection extends ConsumerWidget {
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
+    if (!ref.watch(slimModeProvider.select((s) => s.shows(SlimFeature.pets)))) {
+      return const SizedBox.shrink();
+    }
     final l10n = context.l10n;
     final s = ref.watch(petOverlayProvider);
     if (!s.native || !s.ios) return const SizedBox.shrink();

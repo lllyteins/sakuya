@@ -31768,6 +31768,24 @@ class L10nRu extends L10n {
   String get slimPickConfirm => 'Скрыть выбранное';
 
   @override
+  String get slimPorch => 'Веранда';
+
+  @override
+  String get slimPorchDetail => 'Слепой почтовый ящик и синхронизация пульса океана';
+
+  @override
+  String get slimWorkshop => 'Мастерская';
+
+  @override
+  String get slimWorkshopDetail => 'Онлайн-мастерская тем и питомцев';
+
+  @override
+  String get slimFamilySimple => 'Семейный простой режим';
+
+  @override
+  String get slimFamilySimpleDetail => 'Скрывает Таверну, техно-ленты, отладку моделей и генерацию изображений';
+
+  @override
   String get porchTab => 'Веранда';
 
   @override

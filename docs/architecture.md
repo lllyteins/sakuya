@@ -337,3 +337,4 @@ OpenAI 官方登录（`openai-siwc`）由 `app/assets/engine/auth/siwc/provider.
   - [`docs/design/workshop.md`](design/workshop.md) — 创意工坊客户端与 Worker 接口设计
   - [`docs/design/delta-update.md`](design/delta-update.md) — Android 增量更新包与自更新安装校验
   - [`docs/design/usage-metrics.md`](design/usage-metrics.md) — 匿名使用统计日账本与 Worker 上报报表
+  - [`docs/design/family-assistant.md`](design/family-assistant.md) — 家庭端云协同 AI 助手 & 酒馆多模态系统（MLX 端侧推理、绿联 NAS 同步中枢与温控/存储治理）

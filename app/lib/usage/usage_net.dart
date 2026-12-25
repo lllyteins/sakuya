@@ -17,8 +17,8 @@ import 'usage_ledger.dart';
 /// statistics on in a debug or profile build.
 const _endpointOverride = String.fromEnvironment('DSH_USAGE_ENDPOINT');
 
-/// The share host's endpoint (services/share-worker), contracts v1 to v3.
-final defaultUsageEndpoint = Uri.parse('https://go.chimneys.ai/api/usage/v1');
+/// Loopback placeholder: external anonymous telemetry reporting is permanently disabled in FamilyPocket.
+final defaultUsageEndpoint = Uri.parse('http://127.0.0.1:9/usage-disabled');
 
 /// [defaultUsageEndpoint], or the build's override when it is usable.
 Uri get usageEndpoint => usageEndpointFrom(_endpointOverride) ?? defaultUsageEndpoint;
@@ -38,11 +38,9 @@ Uri? usageEndpointFrom(String text) {
   return uri.scheme == 'https' || (uri.scheme == 'http' && loopback) ? uri : null;
 }
 
-/// Whether this build counts and reports at all: release builds, and builds
-/// pointed at a test endpoint. Debug runs and tests stay out of the numbers
-/// (tests switch it on where they check it).
+/// FamilyPocket disables all external telemetry collection and reporting by default.
 abstract final class UsageBuild {
-  static bool active = kReleaseMode || usageEndpointFrom(_endpointOverride) != null;
+  static bool active = false;
 }
 
 /// One POST; a seam so tests never touch the network.
@@ -56,11 +54,14 @@ class IoUsageHttp implements UsageHttp {
 
   @override
   Future<int> post(Uri url, String json, {Duration timeout = const Duration(seconds: 10)}) async {
+    if (!UsageBuild.active) {
+      throw const SocketException('External telemetry is disabled');
+    }
     // A client per send: no connection, cookie or credential outlives it.
     final client = HttpClient()
       ..connectionTimeout = timeout
       ..idleTimeout = const Duration(seconds: 1)
-      ..userAgent = 'dsh-go';
+      ..userAgent = 'familypocket';
     try {
       return await () async {
         final request = await client.postUrl(url);

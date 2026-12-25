@@ -3,7 +3,7 @@
 <plist version="1.0">
 <dict>
 	<key>DSHCompanionAccessGroup</key>
-	<string>$(AppIdentifierPrefix)io.github.ccch1mneyyy.dshgo.companion-widget</string>
+	<string>$(AppIdentifierPrefix)app.familypocket.assistant.companion-widget</string>
 	<key>NSSupportsLiveActivities</key>
 	<true/>
 	<key>NSSupportsLiveActivitiesFrequentUpdates</key>
@@ -11,11 +11,13 @@
 	<key>BGTaskSchedulerPermittedIdentifiers</key>
 	<array>
 		<string>$(PRODUCT_BUNDLE_IDENTIFIER).continued.*</string>
+		<string>$(PRODUCT_BUNDLE_IDENTIFIER).nightly-sync</string>
 	</array>
 	<key>UIBackgroundModes</key>
 	<array>
 		<string>audio</string>
 		<string>location</string>
+		<string>processing</string>
 	</array>
 	<key>CADisableMinimumFrameDurationOnPhone</key>
 	<true/>
@@ -31,7 +33,7 @@
 		<string>ko</string>
 	</array>
 	<key>CFBundleDisplayName</key>
-	<string>DSH Go</string>
+	<string>FamilyPocket</string>
 	<key>CFBundleExecutable</key>
 	<string>$(EXECUTABLE_NAME)</string>
 	<key>CFBundleIdentifier</key>
@@ -39,7 +41,7 @@
 	<key>CFBundleInfoDictionaryVersion</key>
 	<string>6.0</string>
 	<key>CFBundleName</key>
-	<string>dsh_app</string>
+	<string>FamilyPocket</string>
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
@@ -79,7 +81,7 @@
 			<key>UIApplicationShortcutItemTitle</key>
 			<string>New chat</string>
 			<key>UIApplicationShortcutItemType</key>
-			<string>io.github.ccch1mneyyy.dshgo.new</string>
+			<string>app.familypocket.assistant.new</string>
 		</dict>
 		<dict>
 			<key>UIApplicationShortcutItemIconSymbolName</key>
@@ -87,7 +89,7 @@
 			<key>UIApplicationShortcutItemTitle</key>
 			<string>Voice input</string>
 			<key>UIApplicationShortcutItemType</key>
-			<string>io.github.ccch1mneyyy.dshgo.voice</string>
+			<string>app.familypocket.assistant.voice</string>
 		</dict>
 	</array>
 	<key>UIApplicationSupportsIndirectInputEvents</key>
@@ -113,9 +115,10 @@
 	<array>
 		<dict>
 			<key>CFBundleURLName</key>
-			<string>io.github.ccch1mneyyy.dshgo</string>
+			<string>app.familypocket.assistant</string>
 			<key>CFBundleURLSchemes</key>
 			<array>
+				<string>familypocket</string>
 				<string>dshgo</string>
 			</array>
 		</dict>
@@ -124,14 +127,14 @@
 	<array>
 		<dict>
 			<key>CFBundleTypeName</key>
-			<string>DSH Go share</string>
+			<string>FamilyPocket share</string>
 			<key>CFBundleTypeRole</key>
 			<string>Viewer</string>
 			<key>LSHandlerRank</key>
 			<string>Owner</string>
 			<key>LSItemContentTypes</key>
 			<array>
-				<string>io.github.ccch1mneyyy.dshgo.share</string>
+				<string>app.familypocket.assistant.share</string>
 			</array>
 		</dict>
 	</array>
@@ -143,18 +146,19 @@
 				<string>public.json</string>
 			</array>
 			<key>UTTypeDescription</key>
-			<string>DSH Go share</string>
+			<string>FamilyPocket share</string>
 			<key>UTTypeIdentifier</key>
-			<string>io.github.ccch1mneyyy.dshgo.share</string>
+			<string>app.familypocket.assistant.share</string>
 			<key>UTTypeTagSpecification</key>
 			<dict>
 				<key>public.filename-extension</key>
 				<array>
+					<string>familypocket</string>
 					<string>dshgo</string>
 				</array>
 				<key>public.mime-type</key>
 				<array>
-					<string>application/vnd.dshgo+json</string>
+					<string>application/vnd.familypocket+json</string>
 				</array>
 			</dict>
 		</dict>
@@ -170,18 +174,23 @@
 	</dict>
 	<key>NSBonjourServices</key>
 	<array>
+		<string>_familyai._tcp</string>
 		<string>_remotepairing._tcp</string>
 	</array>
+	<key>NSAlarmKitUsageDescription</key>
+	<string>Schedules reliable alarms that ring through Silent Mode when you ask FamilyPocket.</string>
+	<key>NSCalendarsFullAccessUsageDescription</key>
+	<string>Reads and manages family calendar events when you ask FamilyPocket.</string>
 	<key>NSLocalNetworkUsageDescription</key>
-	<string>Connects to DSH hosts you choose and, when enabled, this iPhone's local developer service for phone control.</string>
+	<string>Discovers and syncs with your home Family AI Hub on local Wi-Fi and, when enabled, this iPhone's local developer service for phone control.</string>
 	<key>NSCameraUsageDescription</key>
-	<string>Takes photos to send to DSH as attachments.</string>
+	<string>Takes photos to send to FamilyPocket as attachments.</string>
 	<key>NSRemindersFullAccessUsageDescription</key>
-	<string>Reads or changes reminders when you approve a request from the on-device engine.</string>
+	<string>Reads and manages family reminders when you ask FamilyPocket.</string>
 	<key>NSRemindersUsageDescription</key>
-	<string>Reads or changes reminders when you approve a request from the on-device engine.</string>
+	<string>Reads and manages family reminders when you ask FamilyPocket.</string>
 	<key>NSContactsUsageDescription</key>
-	<string>Looks up or adds contacts when you approve a request from the on-device engine.</string>
+	<string>Looks up or adds contacts when you approve a request in FamilyPocket.</string>
 	<key>NSLocationWhenInUseUsageDescription</key>
 	<string>Reads your location for requests you approve. If you enable background location protection, location updates support active on-device tasks; the protection feature does not store or send coordinates.</string>
 	<key>NSLocationAlwaysAndWhenInUseUsageDescription</key>
@@ -189,11 +198,11 @@
 	<key>NSCalendarsUsageDescription</key>
 	<string>Opens the calendar editor when you approve adding an event.</string>
 	<key>NSMicrophoneUsageDescription</key>
-	<string>Used for voice input.</string>
+	<string>Used for on-device voice input and voicepack recording.</string>
 	<key>NSSpeechRecognitionUsageDescription</key>
-	<string>Turns voice input into text. Where the phone can't do it by itself, the audio goes to Apple's speech service.</string>
+	<string>Turns voice input into text. Where on-device MLX ASR falls back under thermal protection, system dictation is used.</string>
 	<key>NSPhotoLibraryUsageDescription</key>
-	<string>Picks images to send to DSH as attachments.</string>
+	<string>Picks images for family album Q&amp;A and attachments.</string>
 	<key>NSPhotoLibraryAddUsageDescription</key>
 	<string>Saves generated images to your photo library.</string>
 </dict>

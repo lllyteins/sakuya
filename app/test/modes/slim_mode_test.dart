@@ -63,11 +63,29 @@ void main() {
   setUp(() => SharedPreferences.setMockInitialValues({}));
 
   group('the choice', () {
-    test('nothing is put away until the person says so', () async {
+    test('social and gamified modules default off on fresh install', () async {
       final slim = (await _loaded()).read(slimModeProvider);
       expect(slim.loaded, isTrue);
-      expect(slim.on, isFalse);
+      expect(slim.on, isTrue);
+      expect(slim.familySimpleMode, isFalse);
+      expect(slim.hidden, SlimModeState.defaultHidden);
       expect(slim.modes, AppMode.values);
+    });
+
+    test('family simple mode hides tavern and advanced views in one tap', () async {
+      final container = await _loaded();
+      await container.read(slimModeProvider.notifier).setFamilySimpleMode(true);
+      final slim = container.read(slimModeProvider);
+      expect(slim.familySimpleMode, isTrue);
+      expect(slim.shows(SlimFeature.tavern), isFalse);
+      expect(slim.hidesTechFeed, isTrue);
+      expect(slim.hidesModelDebug, isTrue);
+      expect(slim.hidesImageWorkshop, isTrue);
+
+      await container.read(slimModeProvider.notifier).setFamilySimpleMode(false);
+      final restored = container.read(slimModeProvider);
+      expect(restored.familySimpleMode, isFalse);
+      expect(restored.shows(SlimFeature.tavern), isTrue);
     });
 
     test('kept across launches, in the order it lists them; an unknown name is let go', () async {
@@ -87,6 +105,7 @@ void main() {
     test('one switch at a time leaves the rest as they are', () async {
       final container = await _loaded();
       final notifier = container.read(slimModeProvider.notifier);
+      await notifier.set(const {});
       await notifier.show(SlimFeature.companion, false);
       await notifier.show(SlimFeature.pets, false);
       await notifier.show(SlimFeature.companion, true);
@@ -175,18 +194,19 @@ void main() {
     await tester.pumpAndSettle();
     final container = ProviderScope.containerOf(tester.element(find.byType(SlimModeSection)));
     expect(find.text('精简模式'), findsOneWidget);
+    expect(find.byKey(const ValueKey('slim-family-simple')), findsOneWidget);
     for (final feature in SlimFeature.values) {
       expect(find.byKey(ValueKey('slim-${feature.name}')), findsOneWidget);
     }
 
     await tester.tap(find.byKey(const ValueKey('slim-tavern')));
     await tester.pumpAndSettle();
-    expect(container.read(slimModeProvider).hidden, {SlimFeature.tavern});
+    expect(container.read(slimModeProvider).hidden, {...SlimModeState.defaultHidden, SlimFeature.tavern});
     final prefs = await SharedPreferences.getInstance();
-    expect(prefs.getStringList(SlimModeController.key), ['tavern']);
+    expect(prefs.getStringList(SlimModeController.key), contains('tavern'));
 
     await tester.tap(find.byKey(const ValueKey('slim-tavern')));
     await tester.pumpAndSettle();
-    expect(container.read(slimModeProvider).on, isFalse);
+    expect(container.read(slimModeProvider).shows(SlimFeature.tavern), isTrue);
   });
 }

@@ -29217,6 +29217,24 @@ class L10nKo extends L10n {
   String get slimPickConfirm => '선택 항목 숨기기';
 
   @override
+  String get slimPorch => '포치 소셜';
+
+  @override
+  String get slimPorchDetail => '블라인드 우편함과 오션 펄스 동기화';
+
+  @override
+  String get slimWorkshop => '창작 공방';
+
+  @override
+  String get slimWorkshopDetail => '온라인 테마 및 펫 패키지 공방';
+
+  @override
+  String get slimFamilySimple => '가족 심플 모드';
+
+  @override
+  String get slimFamilySimpleDetail => '주점, 테크 피드, 모델 디버그, 이미지 공방을 숨기고 깔끔한 가족 대화만 표시';
+
+  @override
   String get porchTab => '현관';
 
   @override

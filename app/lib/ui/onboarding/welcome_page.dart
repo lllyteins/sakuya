@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 
 import '../../l10n/l10n.dart';
 import '../../state/app_info.dart';
+import '../../usage/usage_net.dart' show UsageBuild;
 import '../common/fade_in.dart';
 import '../fx/metal/metal_text.dart';
 import '../shell/brand_mark.dart';
@@ -10,9 +11,7 @@ import 'onboarding_scaffold.dart';
 import 'usage_notice_row.dart';
 
 /// First screen on a fresh install: mostly empty space, the brand mark easing
-/// in, one sentence and one button. Over the button, the one thing everyone
-/// is told on first run: anonymous usage statistics, with their switch. The
-/// slogan sits quietly at the bottom.
+/// in, one sentence and one button.
 class WelcomePage extends StatelessWidget {
   const WelcomePage({super.key, required this.onStart});
 
@@ -52,8 +51,10 @@ class WelcomePage extends StatelessWidget {
           ),
         ),
         const Spacer(flex: 6),
-        const FadeSlideIn(delay: Duration(milliseconds: 280), child: UsageNoticeRow()),
-        const SizedBox(height: 20),
+        if (UsageBuild.active) ...[
+          const FadeSlideIn(delay: Duration(milliseconds: 280), child: UsageNoticeRow()),
+          const SizedBox(height: 20),
+        ],
         FadeSlideIn(
           delay: const Duration(milliseconds: 320),
           child: FilledButton(onPressed: onStart, child: Text(l10n.shellGetStarted)),

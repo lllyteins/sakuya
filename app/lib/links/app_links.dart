@@ -85,9 +85,12 @@ class _LinkHostState extends ConsumerState<LinkHost> {
     _offSocial = registerSocialInviteLinks(_router, ref.read(pendingSocialInviteProvider.notifier));
     unawaited(resumeExistingSocial(ref));
     // Her room back from 精简模式: the porch syncs again without a restart.
-    ref.listenManual(slimModeProvider.select((s) => s.shows(SlimFeature.companion)), (was, shown) {
-      if (was == false && shown) unawaited(resumeExistingSocial(ref));
-    });
+    ref.listenManual(
+      slimModeProvider.select((s) => s.shows(SlimFeature.companion) && s.shows(SlimFeature.porch)),
+      (was, shown) {
+        if (was == false && shown) unawaited(resumeExistingSocial(ref));
+      },
+    );
     // Hosted conversation links: no feature page owns them, the replay opens.
     _offHosted = registerHostedLinks(_router);
     // A plugin's page in the official market: its detail sheet.

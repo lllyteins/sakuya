@@ -23,5 +23,11 @@
   "slimStepSlimDetail": "挑掉用不上的功能",
   "slimPickTitle": "哪些用不上？",
   "slimPickMessage": "勾上的会先收起来，数据都留着，随时能在 设置 › 界面 里打开。",
-  "slimPickConfirm": "收起所选"
+  "slimPickConfirm": "收起所选",
+  "slimPorch": "门廊串门",
+  "slimPorchDetail": "盲信箱与海洋脉冲社交同步",
+  "slimWorkshop": "创意工坊",
+  "slimWorkshopDetail": "在线主题与桌宠素材工坊",
+  "slimFamilySimple": "家人极简模式",
+  "slimFamilySimpleDetail": "一键隐藏酒馆、科技资讯、参数调试与生图工坊，仅保留清爽家庭对话与知识检索"
 }

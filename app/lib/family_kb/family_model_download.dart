@@ -160,6 +160,9 @@ class FamilyModelDownloadController extends Notifier<Map<String, FamilyModelDown
       if (modelId == familyQwen35ModelId) {
         ref.invalidate(familyQwen35ModelReadyProvider);
       }
+      if (modelId == familyGemma4ModelId) {
+        ref.invalidate(familyGemma4ModelReadyProvider);
+      }
     } catch (error) {
       _set(modelId, status: FamilyModelDownloadStatus.failed, error: '$error');
     }

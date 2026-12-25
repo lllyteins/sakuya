@@ -99,3 +99,29 @@ func TestServiceEnumerationAndValidation(t *testing.T) {
 		t.Fatal("port 0 must be rejected")
 	}
 }
+
+func TestLANAdvertisableIPFiltersVPNAndCGNAT(t *testing.T) {
+	cases := []struct {
+		iface string
+		ip    string
+		ok    bool
+	}{
+		{"eth0", "192.168.1.20", true},
+		{"eth0", "100.128.0.1", true},
+		{"eth0", "100.64.0.1", false},
+		{"eth0", "100.127.255.254", false},
+		{"tailscale0", "100.100.1.2", false},
+		{"wg0", "10.0.0.2", false},
+		{"tun0", "10.8.0.2", false},
+		{"docker0", "172.17.0.1", false},
+		{"eth0", "127.0.0.1", false},
+		{"eth0", "169.254.1.2", false},
+		{"eth0", "fd00::1", false},
+	}
+	for _, tc := range cases {
+		ip := net.ParseIP(tc.ip)
+		if got := isLANAdvertisableIP(tc.iface, ip); got != tc.ok {
+			t.Errorf("isLANAdvertisableIP(%q, %s) = %v, want %v", tc.iface, tc.ip, got, tc.ok)
+		}
+	}
+}

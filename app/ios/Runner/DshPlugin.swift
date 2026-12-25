@@ -1340,6 +1340,7 @@ private final class FamilyDiscoveryChannel {
   private let channel: FlutterMethodChannel
   private let queue = DispatchQueue(label: "app.familypocket.family.discovery")
   private var browser: NWBrowser?
+  private var connection: NWConnection?
   private var pendingResult: FlutterResult?
   private var generation = 0
 
@@ -1381,7 +1382,9 @@ private final class FamilyDiscoveryChannel {
   }
 
   private func resolve(_ endpoint: NWEndpoint, gen: Int) {
+    connection?.cancel()
     let connection = NWConnection(to: endpoint, using: .tcp)
+    self.connection = connection
     connection.stateUpdateHandler = { [weak self] state in
       guard let self, gen == self.generation else {
         connection.cancel()
@@ -1398,6 +1401,7 @@ private final class FamilyDiscoveryChannel {
         self.complete(gen, value: payload)
       case .failed, .cancelled:
         connection.cancel()
+        if self.connection === connection { self.connection = nil }
       default:
         break
       }
@@ -1424,6 +1428,8 @@ private final class FamilyDiscoveryChannel {
     pendingResult = nil
     browser?.cancel()
     browser = nil
+    connection?.cancel()
+    connection = nil
     onMain { result(value) }
   }
 
@@ -1431,6 +1437,8 @@ private final class FamilyDiscoveryChannel {
     if let result = pendingResult {
       browser?.cancel()
       browser = nil
+      connection?.cancel()
+      connection = nil
       onMain { result(nil) }
     }
     pendingResult = nil

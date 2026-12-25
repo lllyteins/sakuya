@@ -122,8 +122,7 @@ final class MlxAsrEngine {
       return
     }
 
-    var installErr: NSError?
-    let installed = DshAudioTryInstallTap(input, 0, 1024, hwFormat, { [weak self] buf, _ in
+    let installErr = DshAudioTryInstallTap(input, 0, 1024, hwFormat) { [weak self] buf, _ in
       guard let self else { return }
       let ratio = Double(RingAudioBuffer.sampleRate) / hwFormat.sampleRate
       let outCap = AVAudioFrameCount(max(1, Int(ceil(Double(buf.frameLength) * ratio))))
@@ -143,21 +142,20 @@ final class MlxAsrEngine {
         let samples = Array(UnsafeBufferPointer(start: ptr, count: Int(outBuf.frameLength)))
         self.ringBuffer.append(samples)
       }
-    }, &installErr)
+    }
 
-    guard installed else { return }
-    var startErr: NSError?
-    if DshAudioTryEngineStart(engine, &startErr) {
+    guard installErr == nil else { return }
+    if DshAudioTryEngineStart(engine) == nil {
       audioEngine = engine
     } else {
-      DshAudioTryRemoveTap(input, 0, nil)
+      _ = DshAudioTryRemoveTap(input, 0)
     }
   }
 
   private func stopMicEngine() {
     guard let engine = audioEngine else { return }
-    DshAudioTryRemoveTap(engine.inputNode, 0, nil)
-    DshAudioTryEngineStop(engine, nil)
+    _ = DshAudioTryRemoveTap(engine.inputNode, 0)
+    _ = DshAudioTryEngineStop(engine)
     audioEngine = nil
     try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
   }

@@ -34,7 +34,19 @@ class EndpointResolver {
 
   Future<Uri?> resolve() async {
     await _ensureMdns();
-    for (final uri in candidates) {
+    final discovered = mdnsDiscoveredUri;
+    if (discovered != null) {
+      if (await _probe(discovered)) return discovered;
+      // A stale lease (e.g. NAS changed IP) invalidates the cached Bonjour
+      // endpoint; re-run discovery once before falling back to static hosts.
+      mdnsDiscoveredUri = null;
+      _lastMdnsAttempt = null;
+      await _ensureMdns();
+      final retry = mdnsDiscoveredUri;
+      if (retry != null && await _probe(retry)) return retry;
+      mdnsDiscoveredUri = null;
+    }
+    for (final uri in [?staticLanUri, ?tailscaleUri]) {
       if (await _probe(uri)) return uri;
     }
     return null;

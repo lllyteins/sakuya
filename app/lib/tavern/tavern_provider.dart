@@ -9,7 +9,9 @@ import 'package:dsh_tavern/dsh_tavern.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:path_provider/path_provider.dart';
 
+import '../family_kb/family_providers.dart' show familyGemma4ModelReadyProvider;
 import '../mlx/mlx_channel.dart';
+import '../mlx/mlx_providers.dart';
 import '../state/settings_state.dart';
 import '../usage/usage_stats.dart';
 import 'deferred_tavern.dart';
@@ -17,10 +19,9 @@ import 'tavern_channels.dart';
 import 'tavern_script_host.dart';
 import 'tavern_settings.dart';
 
-const tavernLocalGemma4Model = 'gemma4_e2b';
+export '../mlx/mlx_providers.dart' show mlxStatusProvider;
 
-/// Live iOS MLX runtime snapshot; null on non-iOS platforms or in unit tests without `dsh/mlx`.
-final mlxStatusProvider = FutureProvider<MlxStatus?>((ref) => MlxChannel.getStatus());
+const tavernLocalGemma4Model = 'gemma4_e2b';
 
 /// Invalidated after a global regex library edit. Cached floors follow it
 /// without reading the editor's list of scripts and large replacement texts.
@@ -57,6 +58,7 @@ final tavernProvider = Provider<Tavern>((ref) {
       appKey: () => ref.read(settingsProvider).apiKey,
       keys: keys,
       localMlx: localMlx ?? ref.read(mlxStatusProvider).asData?.value,
+      localGemmaReady: ref.read(familyGemma4ModelReadyProvider),
     ),
   );
   configure(ref.read(tavernSettingsProvider));
@@ -64,18 +66,21 @@ final tavernProvider = Provider<Tavern>((ref) {
   ref.listen(mlxStatusProvider, (_, next) {
     if (next.hasValue) configure(ref.read(tavernSettingsProvider), localMlx: next.value);
   });
+  ref.listen(familyGemma4ModelReadyProvider, (_, _) => configure(ref.read(tavernSettingsProvider)));
   return tavern;
 });
 
 /// What the engine talks to under [settings]: the channel in use, and the
-/// 辅助模型 when one is chosen. When [localMlx] has an active loopback server
-/// and no custom channel is selected, main replies run on local Gemma 4 E2B
-/// while auxiliary tasks offload to cloud `deepseek-flash` (or defer when offline).
+/// 辅助模型 when one is chosen. When [settings] explicitly opts into local
+/// Gemma 4 E2B and [localMlx] has that active slot, verified weights and no
+/// custom channel, main replies run on the loopback while auxiliary tasks
+/// offload to cloud `deepseek-flash` (or defer when offline).
 TavernModelConfig tavernModelConfig(
   TavernSettings settings, {
   required String Function() appKey,
   required TavernChannelKeys keys,
   MlxStatus? localMlx,
+  bool localGemmaReady = false,
   bool online = true,
 }) {
   // DeepSeek's own (null) or an added channel.
@@ -98,9 +103,12 @@ TavernModelConfig tavernModelConfig(
   );
 
   final canUseLocalGemma =
+      settings.preferLocalGemma &&
       settings.activeChannel == null &&
+      localGemmaReady &&
       localMlx != null &&
       localMlx.loopbackPort > 0 &&
+      localMlx.activeBrainSlot == tavernLocalGemma4Model &&
       localMlx.safeModeTripped != tavernLocalGemma4Model &&
       localMlx.thermalLevel != 'critical';
 

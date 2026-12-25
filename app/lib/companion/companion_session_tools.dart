@@ -50,6 +50,10 @@ class CompanionSessionTools {
     'find_draft',
     'compare_drafts',
     'receipts_to_sheet',
+    'family_kb_search',
+    'family_kb_record',
+    'family_queue_mcp',
+    'family_web_lookup',
     ...companionHiveTools,
   };
   static const _handshakeTimeout = Duration(seconds: 8);

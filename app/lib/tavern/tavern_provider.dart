@@ -17,7 +17,7 @@ import 'tavern_channels.dart';
 import 'tavern_script_host.dart';
 import 'tavern_settings.dart';
 
-const tavernLocalGemma4Model = 'gemma4_e4b';
+const tavernLocalGemma4Model = 'gemma4_e2b';
 
 /// Live iOS MLX runtime snapshot; null on non-iOS platforms or in unit tests without `dsh/mlx`.
 final mlxStatusProvider = FutureProvider<MlxStatus?>((ref) => MlxChannel.getStatus());
@@ -69,7 +69,7 @@ final tavernProvider = Provider<Tavern>((ref) {
 
 /// What the engine talks to under [settings]: the channel in use, and the
 /// 辅助模型 when one is chosen. When [localMlx] has an active loopback server
-/// and no custom channel is selected, main replies run on local Gemma 4 E4B
+/// and no custom channel is selected, main replies run on local Gemma 4 E2B
 /// while auxiliary tasks offload to cloud `deepseek-flash` (or defer when offline).
 TavernModelConfig tavernModelConfig(
   TavernSettings settings, {

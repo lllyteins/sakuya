@@ -22,6 +22,6 @@
 
 ## 2. 核心数据与控制流
 
-- **端侧推理与回环**：`dsh/mlx` 管理 `MlxSlotManager` 槽位与 `127.0.0.1` 回环服务，使 `CompanionMind`（`Qwen3.5-4B`）与 `dsh_tavern`（`Gemma 4 E4B` + 云端 `deepseek-flash` 辅助）零侵入直连本地模型。
+- **端侧推理与回环**：`dsh/mlx` 管理 `MlxSlotManager` 槽位与 `127.0.0.1` 回环服务，使 `CompanionMind`（`Qwen3.5-4B`）与 `dsh_tavern`（`Gemma 4 E2B` + 云端 `deepseek-flash` 辅助）零侵入直连本地模型。
 - **温控与自愈**：`PerformanceChannel.swift` 四级温控迟滞状态机在 `.critical` 时直接触发 `MlxSlotManager.evictAll(reason: "thermal_critical")`，`CompanionMind.effectiveForThermal` 在 `.serious`/`.critical` 自动切云端 `deepseek-flash`。
 - **端云双向同步**：手机写入单写者 `raw_events` 与离线 `mcp_outbox` → 回家连 Wi-Fi 经 `EndpointResolver` 访问 NAS `/family/v1/sync/{handshake,push,pull}` → NAS 凌晨 03:15 DeepSeek `09s` 蒸馏并 03:30 压缩归档至冷盘 → 手机拉取增量并裁剪满 14 天已确认 L0 与 `wal_checkpoint(TRUNCATE)`。

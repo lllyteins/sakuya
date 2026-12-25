@@ -348,10 +348,20 @@ func (s *Service) Pull(ctx context.Context, sinceRev int64, scopes []string) (Pu
 		rows.Close()
 	}
 
-	// Lexicon
-	lexRows, err := s.store.DB.QueryContext(ctx, `
-		SELECT term, scope, category, pinyin_norm, wrong_aliases, logit_boost, hit_count, updated_at_ms
-		FROM lexicon_entries ORDER BY hit_count DESC`)
+	// Lexicon (scoped like memory cards so private couple terms never leak)
+	lexQuery := `SELECT term, scope, category, pinyin_norm, wrong_aliases, logit_boost, hit_count, updated_at_ms
+		FROM lexicon_entries`
+	var lexArgs []any
+	if len(scopes) > 0 {
+		placeholders := make([]string, len(scopes))
+		for i, sc := range scopes {
+			placeholders[i] = "?"
+			lexArgs = append(lexArgs, sc)
+		}
+		lexQuery += " WHERE scope IN (" + strings.Join(placeholders, ",") + ")"
+	}
+	lexQuery += " ORDER BY hit_count DESC"
+	lexRows, err := s.store.DB.QueryContext(ctx, lexQuery, lexArgs...)
 	if err != nil {
 		return PullResponse{}, err
 	}

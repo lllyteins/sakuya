@@ -2,6 +2,7 @@ package syncfeed_test
 
 import (
 	"context"
+	"database/sql"
 	"fmt"
 	"path/filepath"
 	"sync"
@@ -116,6 +117,47 @@ func TestOldBasisSeqAntiOverwrite(t *testing.T) {
 	}
 	if len(pull.MemoryCards) != 1 || pull.MemoryCards[0].BodyText != "Switched to S size" || pull.MemoryCards[0].RowRev != 1 {
 		t.Fatalf("card was unexpectedly modified: %+v", pull.MemoryCards)
+	}
+}
+
+func TestPullLexiconRespectsScopes(t *testing.T) {
+	store, svc := openTestService(t)
+	ctx := context.Background()
+
+	err := store.WithWriteTx(ctx, func(tx *sql.Tx) error {
+		for _, row := range []struct {
+			term, scope string
+		}{
+			{"伊可新", "real:family"},
+			{"私人暗号", "real:wife"},
+			{"工作术语", "real:husband"},
+		} {
+			if _, err := tx.ExecContext(ctx, `
+				INSERT INTO lexicon_entries(term, scope, category, pinyin_norm, wrong_aliases, logit_boost, hit_count, updated_at_ms)
+				VALUES (?, ?, 'custom', ?, '[]', 2.0, 1, 1)`,
+				row.term, row.scope, row.term); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	pull, err := svc.Pull(ctx, 0, []string{"real:family", "real:husband"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	terms := map[string]bool{}
+	for _, l := range pull.LexiconEntries {
+		terms[l.Term] = true
+	}
+	if !terms["伊可新"] || !terms["工作术语"] {
+		t.Fatalf("expected allowed lexicon entries, got %+v", pull.LexiconEntries)
+	}
+	if terms["私人暗号"] {
+		t.Fatalf("pull leaked real:wife lexicon entry: %+v", pull.LexiconEntries)
 	}
 }
 

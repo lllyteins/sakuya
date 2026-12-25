@@ -66,6 +66,7 @@ import 'appearance/appearance_page.dart';
 import 'background_guide_page.dart';
 import 'chat_text_size_tile.dart';
 import 'diagnostics_page.dart';
+import 'family_pocket_page.dart';
 import 'interface_page.dart';
 import 'language_tile.dart';
 import 'linux_environment_page.dart';
@@ -216,6 +217,13 @@ class SettingsScreen extends ConsumerWidget {
               spot: SettingsIndex.entry(SettingsPageId.personalization),
               value: text(prefs),
               onTap: () => _push(context, const PersonalizationPage()),
+            ),
+            SettingsTile(
+              key: const ValueKey('settings-family-pocket'),
+              icon: AppIcons.home,
+              tint: SettingsHues.ai,
+              spot: SettingsIndex.entry(SettingsPageId.familyPocket),
+              onTap: () => _push(context, const FamilyPocketPage()),
             ),
             ...nativeSettingsItems(context, ref, groups: const ['ai'], tint: SettingsHues.ai),
           ],

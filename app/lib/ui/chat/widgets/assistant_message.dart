@@ -213,7 +213,9 @@ class _AssistantMessageState extends State<AssistantMessage> {
   Widget _buildContent(BuildContext context, {required bool hideReasoning}) {
     final l10n = context.l10n;
     final item = widget.item;
-    final text = item.text.trimRight();
+    // Strip the hidden [emo:...|style:...] directive once so rendering, copy,
+    // quote, share, selection and menus all operate on the same visible text.
+    final text = stripEmotionDirective(item.text.trimRight());
     final reasoning = hideReasoning ? '' : item.reasoning.trim();
     final streaming = item.streaming;
 
@@ -261,8 +263,8 @@ class _AssistantMessageState extends State<AssistantMessage> {
                 clearSelection: clearSelection,
               ),
               child: textAfterThinking
-                  ? _FirstTextIn(child: _markdown(stripEmotionDirective(text), streaming))
-                  : _markdown(stripEmotionDirective(text), streaming),
+                  ? _FirstTextIn(child: _markdown(text, streaming))
+                  : _markdown(text, streaming),
             ),
           ),
         if (item.interrupted) const _InterruptedMark(),

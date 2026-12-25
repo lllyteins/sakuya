@@ -11,6 +11,7 @@ services:
       - HUSBAND_DEVICE_TOKEN=${HUSBAND_DEVICE_TOKEN}
       - WIFE_DEVICE_TOKEN=${WIFE_DEVICE_TOKEN}
       - DEEPSEEK_API_KEY=${DEEPSEEK_API_KEY}
+      - DSH_AGENT_HOST_MCP_TOKEN=${DSH_AGENT_HOST_MCP_TOKEN}
     volumes:
       - ./config.yaml:/etc/family-hub/config.yaml:ro
       - ${HOT_SSD_DIR:-/volume_ssd/family_ai/hot}:/volume_ssd/family_ai/hot
@@ -28,6 +29,9 @@ services:
     container_name: dsh-agent-host
     restart: unless-stopped
     working_dir: /opt/dsh-agent-host
+    environment:
+      - DSH_AGENT_HOST_MCP_TOKEN=${DSH_AGENT_HOST_MCP_TOKEN}
+      - DSH_AGENT_HOST_MCP_WAIT_MS=${DSH_AGENT_HOST_MCP_WAIT_MS:-20000}
     command: ["node", "bin/dsh-go-agents.js", "serve", "--host", "0.0.0.0", "--port", "7890"]
     ports:
       - "127.0.0.1:7890:7890"

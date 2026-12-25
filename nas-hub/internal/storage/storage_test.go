@@ -4,14 +4,74 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/hex"
 	"os"
 	"path/filepath"
 	"testing"
 	"time"
 
+	_ "modernc.org/sqlite"
+
 	"github.com/familypocket/nas-hub/internal/storage"
 )
+
+func TestLegacyDatabaseWithoutHubSeqMigrates(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "legacy.sqlite")
+	legacy, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = legacy.Exec(`
+		CREATE TABLE raw_events (
+			device_id       TEXT NOT NULL,
+			seq             INTEGER NOT NULL,
+			event_id        TEXT NOT NULL UNIQUE,
+			scope           TEXT NOT NULL,
+			kind            TEXT NOT NULL,
+			payload_json    TEXT NOT NULL,
+			created_at_ms   INTEGER NOT NULL,
+			nas_acked       INTEGER NOT NULL DEFAULT 0,
+			PRIMARY KEY (device_id, seq)
+		);
+		INSERT INTO raw_events(device_id, seq, event_id, scope, kind, payload_json, created_at_ms)
+		VALUES ('dev_husband', 1, 'old-ev', 'real:family', 'voice_note', '{}', 1);`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := legacy.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	store, err := storage.Open(dbPath)
+	if err != nil {
+		t.Fatalf("opening legacy db failed: %v", err)
+	}
+	var hubSeq int64
+	if err := store.DB.QueryRow(`SELECT hub_seq FROM raw_events WHERE event_id = 'old-ev'`).Scan(&hubSeq); err != nil {
+		t.Fatalf("query migrated hub_seq: %v", err)
+	}
+	if hubSeq != 0 {
+		t.Fatalf("expected legacy hub_seq default 0, got %d", hubSeq)
+	}
+	var indexCount int
+	if err := store.DB.QueryRow(`SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name='idx_raw_events_hub_seq'`).Scan(&indexCount); err != nil {
+		t.Fatal(err)
+	}
+	if indexCount != 1 {
+		t.Fatalf("expected idx_raw_events_hub_seq to exist, count=%d", indexCount)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Re-opening an already migrated database must stay idempotent.
+	again, err := storage.Open(dbPath)
+	if err != nil {
+		t.Fatalf("reopening migrated db failed: %v", err)
+	}
+	_ = again.Close()
+}
 
 func TestCASDedupeAndHashVerification(t *testing.T) {
 	cas, err := storage.NewCASStore(filepath.Join(t.TempDir(), "cas"))

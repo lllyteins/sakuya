@@ -15,6 +15,7 @@ import { AgentHub } from './agents/hub.js';
 import { CliEnvironmentManager } from './agents/cli-env.js';
 import { dshMcpServers } from './agents/dsh-ask.js';
 import { AGENTS_CHANNEL_PATH, createAgentRoutes } from './agents/routes.js';
+import { invokeMcpTool } from './agents/mcp-invoke.js';
 
 export const VERSION = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version;
 const SERVICE_PATH = '/dsh-go/v1/agent-host';
@@ -46,12 +47,17 @@ async function readJson(req, maxBytes = 4096) {
 
 function error(res, status, code, message) { send(res, status, { error: { code, message } }); }
 
+function defaultMcpWaitMs() {
+  const configured = Number(process.env.DSH_AGENT_HOST_MCP_WAIT_MS);
+  return Number.isFinite(configured) && configured > 0 ? Math.min(configured, 300_000) : 20_000;
+}
+
 /**
  * [build]: the installed version this is, when the runner (service/run.mjs) started it; [onRestart]
  * is then called once it has closed to let the installed version take over. [gateway] and [dsh] are for tests:
  * options of the Gateway (gateway/gateway.js) and of createDsh (dsh.js).
  */
-export async function startAgentHost({ host = '127.0.0.1', port = 0, dataRoot = DEFAULT_DATA_ROOT, logger, build, onRestart, gateway: gatewayOptions, dsh: dshOptions, remote: remoteOptions, hub: hubOptions, mcpToken = process.env.DSH_AGENT_HOST_MCP_TOKEN ?? '' } = {}) {
+export async function startAgentHost({ host = '127.0.0.1', port = 0, dataRoot = DEFAULT_DATA_ROOT, logger, build, onRestart, gateway: gatewayOptions, dsh: dshOptions, remote: remoteOptions, hub: hubOptions, mcpToken = process.env.DSH_AGENT_HOST_MCP_TOKEN ?? '', mcpWaitMs = defaultMcpWaitMs(), mcpInvoke = invokeMcpTool } = {}) {
   await mkdir(dataRoot, { recursive: true });
   const last = await lastHost(dataRoot), lastPort = Number(last?.url?.split(':').at(-1));
   const token = last?.token ?? randomBytes(32).toString('base64url');
@@ -93,13 +99,30 @@ export async function startAgentHost({ host = '127.0.0.1', port = 0, dataRoot = 
     const body = await readJson(req, 65536);
     const tool = typeof body.tool === 'string' ? body.tool.trim() : '';
     if (!tool) return error(res, 400, 'bad-request', 'tool is required');
-    const args = body.args && typeof body.args === 'object' ? body.args : {};
-    const prompt = typeof args.prompt === 'string' ? args.prompt : JSON.stringify(args);
+    const args = body.args && typeof body.args === 'object' && !Array.isArray(body.args) ? body.args : {};
+    let outcome;
+    try {
+      outcome = await mcpInvoke({
+        hub,
+        backend,
+        tool,
+        args,
+        waitMs: mcpWaitMs,
+        logger: diagnosticLog,
+      });
+    } catch (failure) {
+      outcome = { state: 'failed', backend, summary: String(failure?.message ?? failure) };
+    }
+    const state = typeof outcome?.state === 'string' && outcome.state ? outcome.state : 'failed';
+    const summary = typeof outcome?.summary === 'string' && outcome.summary
+      ? outcome.summary
+      : 'agent invocation returned no summary';
     send(res, 200, {
-      state: 'done',
-      backend,
+      ...outcome,
+      state,
+      backend: typeof outcome?.backend === 'string' ? outcome.backend : backend,
       tool,
-      summary: `Dispatched ${tool} to ${backend}: ${prompt.slice(0, 160)}`,
+      summary,
     });
   }
 

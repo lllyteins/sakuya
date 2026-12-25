@@ -73,6 +73,7 @@ enum SettingsPageId {
   agentChannels,
   permission,
   personalization,
+  familyPocket,
   replyPrefs,
   agentPresets,
   phone,
@@ -420,6 +421,14 @@ final _pages = <SettingsPageMeta>[
     group: _ai,
     keywords: (l) => l.searchKwPersonalization,
     links: const ['personalization'],
+  ),
+  SettingsPageMeta(
+    SettingsPageId.familyPocket,
+    title: (l) => AppLocale.isChinese ? '家庭协同' : 'Family Sync',
+    group: _ai,
+    keywords: (l) => AppLocale.isChinese ? '家庭,NAS,同步,语音包,模型下载,预设' : 'family,NAS,sync,voicepack,models,preset',
+    freq: Freq.medium,
+    links: const ['family-pocket'],
   ),
   SettingsPageMeta(
     SettingsPageId.replyPrefs,

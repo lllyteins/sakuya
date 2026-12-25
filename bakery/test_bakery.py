@@ -1,19 +1,102 @@
 #!/usr/bin/env python3
 """Unit tests for Mac bakery offline preparation scripts."""
 
+import io
 import json
 import math
 import struct
+import sys
+import tarfile
 import tempfile
+import threading
+import types
 import unittest
 import wave
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from unittest import mock
 
-from convert_kokoro_zh_mlx import UPSTREAM_REPO, convert_kokoro_zh
-from encode_voicepack import REQUIRED_EMOTIONS, build_voicepack, validate_wav
+from convert_kokoro_zh_mlx import (
+    UPSTREAM_REPO,
+    build_manifest,
+    convert_kokoro_zh,
+    flatten_state_dict,
+    mlx_key_and_layout,
+)
+from encode_voicepack import (
+    REQUIRED_EMOTIONS,
+    _encode_with_mlx_qwen3_tts,
+    build_voicepack,
+    encode_voice_tensors,
+    upload_voicepack_to_nas,
+    validate_wav,
+)
 from extract_face_anchors import EMBEDDING_DIM, l2_normalize, pack_embedding_f32
 from prune_flux2_klein import filter_weight_keys, prune_config
 from wechat_coldstart import is_noise_message, segment_messages
+
+
+class _FakeArray:
+    def __init__(self, shape):
+        self.shape = tuple(shape)
+
+    @property
+    def ndim(self):
+        return len(self.shape)
+
+    def __getitem__(self, index):
+        if isinstance(index, tuple):
+            dims = []
+            for item in index:
+                if item is None:
+                    dims.append(1)
+                elif isinstance(item, slice):
+                    dims.append(self.shape[0])
+                else:
+                    dims.append(1)
+            return _FakeArray(dims)
+        return _FakeArray((1,))
+
+
+class _FakeMx:
+    float32 = "float32"
+
+    def array(self, values, dtype=None):
+        return _FakeArray((len(values),))
+
+
+class _FakeTokenizer:
+    def __init__(self):
+        self.inputs = []
+
+    def encode(self, audio):
+        self.inputs.append(audio)
+        return _FakeArray((1, 16, 4))
+
+
+class _ExtractTtsModel:
+    def __init__(self):
+        self.speech_tokenizer = _FakeTokenizer()
+        self.extract_calls = []
+
+    def extract_speaker_embedding(self, audio, sr=24000):
+        self.extract_calls.append((audio, sr))
+        return _FakeArray((1, 256))
+
+
+class _SpeakerOnlyTtsModel:
+    def __init__(self):
+        self.speech_tokenizer = _FakeTokenizer()
+        self.speaker_inputs = []
+
+    def speaker_encoder(self, mels):
+        self.speaker_inputs.append(mels)
+        return _FakeArray((1, 256))
+
+
+class _NoEncoderTtsModel:
+    def __init__(self):
+        self.speech_tokenizer = _FakeTokenizer()
 
 
 def _write_silence_wav(path: Path, duration_sec: float, sr: int = 24000) -> None:
@@ -92,8 +175,6 @@ class BakeryTests(unittest.TestCase):
         self.assertAlmostEqual(second, 0.8, places=5)
 
     def test_convert_kokoro_zh_mlx(self) -> None:
-        from convert_kokoro_zh_mlx import flatten_state_dict
-
         class _FakeTensor:
             shape = (2, 2)
 
@@ -116,6 +197,145 @@ class BakeryTests(unittest.TestCase):
             self.assertEqual(manifest["upstreamRepo"], UPSTREAM_REPO)
             self.assertEqual(manifest["sampleRate"], 24000)
             self.assertEqual(manifest["dtype"], "bf16")
+
+    def test_kokoro_weight_key_and_layout_conversion(self) -> None:
+        self.assertEqual(
+            mlx_key_and_layout("text_encoder.lstm.weight_ih_l0_reverse", 2),
+            ("text_encoder.lstm.Wx_backward", "keep"),
+        )
+        self.assertEqual(
+            mlx_key_and_layout("text_encoder.lstm.weight_hh_l0", 2),
+            ("text_encoder.lstm.Wh_forward", "keep"),
+        )
+        self.assertEqual(
+            mlx_key_and_layout("predictor.lstm.bias_ih_l0_reverse", 1),
+            ("predictor.lstm.bias_ih_backward", "keep"),
+        )
+        self.assertEqual(
+            mlx_key_and_layout("text_encoder.cnn.0.0.weight_v", 3),
+            ("text_encoder.cnn.0.0.weight_v", "transpose_0_2_1"),
+        )
+        self.assertEqual(
+            mlx_key_and_layout("predictor.F0_proj.weight", 3),
+            ("predictor.F0_proj.weight", "transpose_0_2_1"),
+        )
+        self.assertEqual(
+            mlx_key_and_layout("decoder.generator.noise_convs.0.weight", 3),
+            ("decoder.generator.noise_convs.0.weight", "transpose_0_2_1"),
+        )
+        self.assertEqual(
+            mlx_key_and_layout("decoder.generator.ups.0.weight_g", 3),
+            ("decoder.generator.ups.0.weight_g", "keep"),
+        )
+        self.assertEqual(
+            mlx_key_and_layout("decoder.generator.ups.0.parametrizations.weight.original1", 3),
+            ("decoder.generator.ups.0.weight_v", "transpose_0_2_1"),
+        )
+        self.assertEqual(
+            mlx_key_and_layout("text_encoder.cnn.0.1.gamma", 1),
+            ("text_encoder.cnn.0.1.weight", "keep"),
+        )
+        self.assertIsNone(mlx_key_and_layout("bert.embeddings.position_ids", 1))
+
+    def test_kokoro_manifest_includes_voices_subdir(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "voices").mkdir()
+            (root / "config.json").write_text("{}", encoding="utf-8")
+            (root / "voices" / "zf_001.safetensors").write_bytes(b"voice")
+            manifest = build_manifest(root, dtype="bf16")
+            names = {entry["name"] for entry in manifest["files"]}
+            self.assertEqual(names, {"config.json", "voices/zf_001.safetensors"})
+
+    def test_encode_voice_tensors_uses_verified_mlx_audio_entrypoints(self) -> None:
+        model = _ExtractTtsModel()
+        mx = _FakeMx()
+        audio = _FakeArray((24000,))
+        tensors = encode_voice_tensors(model, mx, audio)
+        self.assertEqual(set(tensors), {"speaker_embedding", "ref_codes"})
+        self.assertNotIn("ref_audio", tensors)
+        self.assertEqual(len(model.extract_calls), 1)
+        self.assertEqual(model.extract_calls[0][1], 24000)
+        self.assertEqual(model.speech_tokenizer.inputs[0].shape, (1, 1, 24000))
+
+    def test_encode_voice_tensors_speaker_encoder_requires_3d_mel(self) -> None:
+        model = _SpeakerOnlyTtsModel()
+        mx = _FakeMx()
+        audio = _FakeArray((24000,))
+        tensors = encode_voice_tensors(model, mx, audio, mel_fn=lambda a: _FakeArray((1, 10, 128)))
+        self.assertEqual(set(tensors), {"speaker_embedding", "ref_codes"})
+        self.assertEqual(model.speaker_inputs[0].shape, (1, 10, 128))
+        with self.assertRaises(RuntimeError):
+            encode_voice_tensors(model, mx, audio, mel_fn=lambda a: _FakeArray((1, 10)))
+
+    def test_encode_voice_tensors_fails_instead_of_storing_raw_audio(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            wav = Path(tmp) / "neutral.wav"
+            _write_silence_wav(wav, 1.0)
+            out = Path(tmp) / "neutral.safetensors"
+            fake_core = types.ModuleType("mlx.core")
+            fake_core.float32 = "float32"
+            fake_core.array = lambda values, dtype=None: _FakeArray((len(values),))
+            fake_core.eval = lambda *args: None
+            fake_core.save_safetensors = lambda path, tensors: Path(path).write_text(
+                json.dumps(sorted(tensors)), encoding="utf-8"
+            )
+            fake_mlx = types.ModuleType("mlx")
+            fake_mlx.core = fake_core
+            with mock.patch.dict(sys.modules, {"mlx": fake_mlx, "mlx.core": fake_core}):
+                with self.assertRaises(RuntimeError):
+                    _encode_with_mlx_qwen3_tts(_NoEncoderTtsModel(), wav, out)
+            self.assertFalse(out.exists())
+            with mock.patch.dict(sys.modules, {"mlx": fake_mlx, "mlx.core": fake_core}):
+                _encode_with_mlx_qwen3_tts(_ExtractTtsModel(), wav, out)
+            self.assertEqual(json.loads(out.read_text(encoding="utf-8")), ["ref_codes", "speaker_embedding"])
+
+    def test_upload_voicepack_sends_tar_archive_to_admin_endpoint(self) -> None:
+        captured = {}
+
+        class _Handler(BaseHTTPRequestHandler):
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", "0"))
+                captured["path"] = self.path
+                captured["auth"] = self.headers.get("Authorization")
+                captured["content_type"] = self.headers.get("Content-Type")
+                captured["body"] = self.rfile.read(length)
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(b'{"ok":true}')
+
+            def log_message(self, format, *args):
+                pass
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                in_dir = Path(tmp) / "wavs"
+                out_dir = Path(tmp) / "out"
+                in_dir.mkdir()
+                for emo in REQUIRED_EMOTIONS:
+                    _write_silence_wav(in_dir / f"{emo}.wav", 1.0)
+                vp = build_voicepack(in_dir, out_dir, "mom", "妈妈", dry_run=True)
+                upload_voicepack_to_nas(vp, "mom", f"http://127.0.0.1:{server.server_port}", "tok-secret")
+                self.assertEqual(captured["path"], "/family/v1/admin/voicepacks/mom")
+                self.assertEqual(captured["auth"], "Bearer tok-secret")
+                self.assertEqual(captured["content_type"], "application/gzip")
+                names = {}
+                with tarfile.open(fileobj=io.BytesIO(captured["body"]), mode="r:gz") as tar:
+                    for member in tar.getmembers():
+                        if member.isfile():
+                            names[member.name] = tar.extractfile(member).read()
+                expected = {p.name: p.read_bytes() for p in vp.iterdir() if p.is_file()}
+                self.assertEqual(set(names), set(expected))
+                for name, data in expected.items():
+                    self.assertEqual(names[name], data)
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=2)
 
 
 if __name__ == "__main__":

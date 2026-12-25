@@ -23,11 +23,11 @@ class _EmptyChannelKeys implements TavernChannelKeys {
 }
 
 void main() {
-  test('tavernModelConfig binds main to local Gemma 4 E4B and auxiliary to cloud deepseek-flash', () async {
+  test('tavernModelConfig binds main to local Gemma 4 E2B and auxiliary to cloud deepseek-flash', () async {
     const status = MlxStatus(
       loopbackPort: 54321,
       loopbackToken: 'local-secret',
-      activeBrainSlot: 'gemma4_e4b',
+      activeBrainSlot: 'gemma4_e2b',
       asrLoaded: false,
       ttsLoaded: true,
       memoryFootprintMb: 3680,
@@ -41,7 +41,7 @@ void main() {
       online: true,
     );
     expect(cfg.baseUrl, 'http://127.0.0.1:54321/v1');
-    expect(cfg.model, 'gemma4_e4b');
+    expect(cfg.model, 'gemma4_e2b');
     expect(cfg.deepseek, isFalse);
     expect(await cfg.apiKey(), 'local-secret');
 

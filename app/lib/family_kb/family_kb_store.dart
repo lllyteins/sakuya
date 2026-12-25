@@ -1,0 +1,421 @@
+import 'dart:convert';
+import 'dart:io';
+import 'dart:math';
+
+import 'package:sqlite3/sqlite3.dart';
+
+/// Local SQLite Family Knowledge Base matching spec section 5.2 DDL exactly.
+/// Supports 3-scope memory cards (`real:family`, `real:husband`, `real:wife`),
+/// FTS5 lexical search, <2ms pinyin homophone hints, negative-feedback lexicon learning,
+/// 14-day acked L0 trimming, WAL truncate + incremental vacuum, and 24h orphan cleanup.
+class FamilyKbStore {
+  FamilyKbStore._(this._db);
+
+  final Database _db;
+
+  static FamilyKbStore open(String path) {
+    final db = path == ':memory:' ? sqlite3.openInMemory() : sqlite3.open(path);
+    db.execute('PRAGMA journal_mode = WAL;');
+    db.execute('PRAGMA synchronous = NORMAL;');
+    db.execute('PRAGMA auto_vacuum = INCREMENTAL;');
+    db.execute('PRAGMA foreign_keys = ON;');
+    db.execute(_schemaSql);
+    return FamilyKbStore._(db);
+  }
+
+  void close() => _db.close();
+
+  /// Appends an immutable L0 raw_event with strictly monotonic per-device `seq`.
+  int appendRawEvent({
+    required String deviceId,
+    required String eventId,
+    required String scope,
+    required String kind,
+    required Map<String, Object?> payload,
+    required int createdAtMs,
+  }) {
+    final res = _db.select(
+      'SELECT COALESCE(MAX(seq), 0) AS max_seq FROM raw_events WHERE device_id = ?',
+      [deviceId],
+    );
+    final nextSeq = (res.first['max_seq'] as int) + 1;
+    _db.execute(
+      '''INSERT INTO raw_events(device_id, seq, event_id, scope, kind, payload_json, created_at_ms, nas_acked)
+         VALUES (?, ?, ?, ?, ?, ?, ?, 0)''',
+      [deviceId, nextSeq, eventId, scope, kind, jsonEncode(payload), createdAtMs],
+    );
+    return nextSeq;
+  }
+
+  List<Map<String, Object?>> unackedEvents(String deviceId, {int afterSeq = 0}) {
+    final rows = _db.select(
+      '''SELECT device_id, seq, event_id, scope, kind, payload_json, created_at_ms
+         FROM raw_events
+         WHERE device_id = ? AND seq > ? AND nas_acked = 0
+         ORDER BY seq ASC''',
+      [deviceId, afterSeq],
+    );
+    return [for (final r in rows) Map<String, Object?>.from(r)];
+  }
+
+  void markAckedUpTo(String deviceId, int ackedSeq) {
+    _db.execute(
+      'UPDATE raw_events SET nas_acked = 1 WHERE device_id = ? AND seq <= ?',
+      [deviceId, ackedSeq],
+    );
+  }
+
+  int rawEventCount({String? deviceId}) {
+    final rows = deviceId == null
+        ? _db.select('SELECT COUNT(*) AS c FROM raw_events')
+        : _db.select('SELECT COUNT(*) AS c FROM raw_events WHERE device_id = ?', [deviceId]);
+    return rows.first['c'] as int;
+  }
+
+  /// Trims acked L0 events older than `cutoffMs` (spec: 14 days after NAS ack).
+  int trimAckedRawEvents(int cutoffMs) {
+    _db.execute('DELETE FROM raw_events WHERE nas_acked = 1 AND created_at_ms < ?', [cutoffMs]);
+    return _db.updatedRows;
+  }
+
+  /// Upserts a memory card with `current_basis_seq` anti-overwrite protection and FTS5 sync.
+  bool upsertMemoryCard(Map<String, Object?> card) {
+    final cardId = card['card_id'] as String;
+    final incomingBasis = (card['current_basis_seq'] as num).toInt();
+    final existing = _db.select(
+      'SELECT current_basis_seq, row_rev FROM memory_cards WHERE card_id = ?',
+      [cardId],
+    );
+    if (existing.isNotEmpty) {
+      final curBasis = existing.first['current_basis_seq'] as int;
+      if (incomingBasis < curBasis) return false;
+      final nextRev = (existing.first['row_rev'] as int) + 1;
+      _db.execute(
+        '''UPDATE memory_cards
+           SET scope = ?, kind = ?, status = ?, row_rev = ?, current_basis_seq = ?,
+               title = ?, body_text = ?, keywords_json = ?, evidence_json = ?,
+               pinned = ?, expires_at_ms = ?, updated_at_ms = ?
+           WHERE card_id = ?''',
+        [
+          card['scope'],
+          card['kind'],
+          card['status'] ?? 'current',
+          nextRev,
+          incomingBasis,
+          card['title'],
+          card['body_text'],
+          card['keywords_json'] ?? '[]',
+          card['evidence_json'] ?? '[]',
+          card['pinned'] ?? 0,
+          card['expires_at_ms'],
+          card['updated_at_ms'] ?? DateTime.now().millisecondsSinceEpoch,
+          cardId,
+        ],
+      );
+    } else {
+      _db.execute(
+        '''INSERT INTO memory_cards(
+             card_id, scope, kind, status, row_rev, current_basis_seq,
+             title, body_text, keywords_json, evidence_json, pinned, expires_at_ms, updated_at_ms)
+           VALUES (?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?)''',
+        [
+          cardId,
+          card['scope'],
+          card['kind'],
+          card['status'] ?? 'current',
+          incomingBasis,
+          card['title'],
+          card['body_text'],
+          card['keywords_json'] ?? '[]',
+          card['evidence_json'] ?? '[]',
+          card['pinned'] ?? 0,
+          card['expires_at_ms'],
+          card['updated_at_ms'] ?? DateTime.now().millisecondsSinceEpoch,
+        ],
+      );
+    }
+    _db.execute('DELETE FROM memory_cards_fts WHERE card_id = ?', [cardId]);
+    _db.execute(
+      '''INSERT INTO memory_cards_fts(card_id, scope, title, body_text, keywords_json)
+         VALUES (?, ?, ?, ?, ?)''',
+      [cardId, card['scope'], card['title'], card['body_text'], card['keywords_json'] ?? '[]'],
+    );
+    return true;
+  }
+
+  List<Map<String, Object?>> searchCardsFts(String query, {List<String>? scopes, int limit = 6}) {
+    final trimmed = query.trim();
+    if (trimmed.isEmpty) return const [];
+    final safeQuery = '"${trimmed.replaceAll('"', '""')}"';
+    final rows = _db.select(
+      '''SELECT c.*
+         FROM memory_cards_fts f
+         JOIN memory_cards c ON c.card_id = f.card_id
+         WHERE memory_cards_fts MATCH ? AND c.status = 'current'
+         LIMIT ?''',
+      [safeQuery, limit * 2],
+    );
+    return [
+      for (final r in rows)
+        if (scopes == null || scopes.contains(r['scope'])) Map<String, Object?>.from(r),
+    ].take(limit).toList();
+  }
+
+  void upsertLexiconEntry({
+    required String term,
+    required String pinyinNorm,
+    String scope = 'real:family',
+    String category = 'custom',
+    List<String> wrongAliases = const [],
+    double logitBoost = 2.0,
+    int? updatedAtMs,
+  }) {
+    final ts = updatedAtMs ?? DateTime.now().millisecondsSinceEpoch;
+    _db.execute(
+      '''INSERT INTO lexicon_entries(term, scope, category, pinyin_norm, wrong_aliases, logit_boost, hit_count, updated_at_ms)
+         VALUES (?, ?, ?, ?, ?, ?, 1, ?)
+         ON CONFLICT(term) DO UPDATE SET
+           wrong_aliases = excluded.wrong_aliases,
+           logit_boost = excluded.logit_boost,
+           hit_count = lexicon_entries.hit_count + 1,
+           updated_at_ms = excluded.updated_at_ms''',
+      [term, scope, category, pinyinNorm, jsonEncode(wrongAliases), logitBoost, ts],
+    );
+  }
+
+  /// Layer 3 ASR feedback: captures user manual edit `{wrongTerm -> correctTerm}` and boosts lexicon weight.
+  void recordLexiconCorrection({
+    required String wrongTerm,
+    required String correctTerm,
+    required String correctPinyinNorm,
+    String scope = 'real:family',
+  }) {
+    final existing = _db.select('SELECT wrong_aliases, logit_boost FROM lexicon_entries WHERE term = ?', [correctTerm]);
+    final aliases = <String>{};
+    var boost = 2.2;
+    if (existing.isNotEmpty) {
+      final decoded = (jsonDecode(existing.first['wrong_aliases'] as String) as List<Object?>).cast<String>();
+      aliases.addAll(decoded);
+      boost = min(3.5, (existing.first['logit_boost'] as num).toDouble() + 0.25);
+    }
+    if (wrongTerm.trim().isNotEmpty && wrongTerm != correctTerm) {
+      aliases.add(wrongTerm.trim());
+    }
+    upsertLexiconEntry(
+      term: correctTerm,
+      pinyinNorm: correctPinyinNorm,
+      scope: scope,
+      wrongAliases: aliases.toList(),
+      logitBoost: boost,
+    );
+  }
+
+  /// Layer 2 ASR <2ms near-homophone hint: checks wrong_aliases and normalized pinyin Levenshtein <= 1.
+  List<String> nearHomophoneHints(String transcript, String transcriptPinyinNorm) {
+    final rows = _db.select('SELECT term, pinyin_norm, wrong_aliases FROM lexicon_entries');
+    final hints = <String>[];
+    for (final r in rows) {
+      final term = r['term'] as String;
+      if (transcript.contains(term)) continue;
+      final aliases = (jsonDecode(r['wrong_aliases'] as String) as List<Object?>).cast<String>();
+      var matched = false;
+      for (final alias in aliases) {
+        if (alias.isNotEmpty && transcript.contains(alias)) {
+          hints.add('[ASR近音候选: "$alias" 可能指家庭词条 "$term"]');
+          matched = true;
+          break;
+        }
+      }
+      if (!matched) {
+        final targetPinyin = r['pinyin_norm'] as String;
+        if (targetPinyin.isNotEmpty && _levenshtein(transcriptPinyinNorm, targetPinyin) <= 1) {
+          hints.add('[ASR近音候选: "$transcript" 可能指家庭词条 "$term"]');
+        }
+      }
+    }
+    return hints;
+  }
+
+  void enqueueMcpOutbox({
+    required String jobId,
+    required String toolName,
+    required Map<String, Object?> args,
+    int? nowMs,
+  }) {
+    final ts = nowMs ?? DateTime.now().millisecondsSinceEpoch;
+    _db.execute(
+      '''INSERT OR IGNORE INTO mcp_outbox(job_id, tool_name, args_json, state, created_at_ms, updated_at_ms)
+         VALUES (?, ?, ?, 'queued', ?, ?)''',
+      [jobId, toolName, jsonEncode(args), ts, ts],
+    );
+  }
+
+  List<Map<String, Object?>> queuedMcpOutbox() {
+    final rows = _db.select("SELECT * FROM mcp_outbox WHERE state = 'queued' ORDER BY created_at_ms ASC");
+    return [for (final r in rows) Map<String, Object?>.from(r)];
+  }
+
+  void updateMcpOutboxState(String jobId, String state, {String? resultSummary, int? nowMs}) {
+    _db.execute(
+      'UPDATE mcp_outbox SET state = ?, result_summary = COALESCE(?, result_summary), updated_at_ms = ? WHERE job_id = ?',
+      [state, resultSummary, nowMs ?? DateTime.now().millisecondsSinceEpoch, jobId],
+    );
+  }
+
+  void upsertSyncCursor({
+    required String peerId,
+    required int lastPulledSeq,
+    required int lastPushedSeq,
+    required int kbRevision,
+    required int syncedAtMs,
+  }) {
+    _db.execute(
+      '''INSERT INTO sync_cursors(peer_id, last_pulled_seq, last_pushed_seq, kb_revision, synced_at_ms)
+         VALUES (?, ?, ?, ?, ?)
+         ON CONFLICT(peer_id) DO UPDATE SET
+           last_pulled_seq = excluded.last_pulled_seq,
+           last_pushed_seq = excluded.last_pushed_seq,
+           kb_revision = excluded.kb_revision,
+           synced_at_ms = excluded.synced_at_ms''',
+      [peerId, lastPulledSeq, lastPushedSeq, kbRevision, syncedAtMs],
+    );
+  }
+
+  Map<String, Object?>? getSyncCursor(String peerId) {
+    final rows = _db.select('SELECT * FROM sync_cursors WHERE peer_id = ?', [peerId]);
+    return rows.isEmpty ? null : Map<String, Object?>.from(rows.first);
+  }
+
+  /// Zeroes the SQLite WAL file and reclaims incremental pages after nightly sync.
+  void checkpointAndVacuum() {
+    _db.execute('PRAGMA wal_checkpoint(TRUNCATE);');
+    _db.execute('PRAGMA incremental_vacuum(500);');
+  }
+
+  /// Cold-start 5ms hygiene sweep: physically deletes orphan tmp/ShareInbox files older than 24h.
+  static int sweepExpiredOrphans(Directory dir, {Duration maxAge = const Duration(hours: 24), DateTime? now}) {
+    if (!dir.existsSync()) return 0;
+    final cutoff = (now ?? DateTime.now()).subtract(maxAge);
+    var deleted = 0;
+    for (final entity in dir.listSync()) {
+      if (entity is File) {
+        final stat = entity.statSync();
+        if (stat.modified.isBefore(cutoff)) {
+          entity.deleteSync();
+          deleted++;
+        }
+      }
+    }
+    return deleted;
+  }
+
+  static int _levenshtein(String a, String b) {
+    if (a == b) return 0;
+    if (a.isEmpty) return b.length;
+    if (b.isEmpty) return a.length;
+    final prev = List<int>.generate(b.length + 1, (i) => i);
+    final curr = List<int>.filled(b.length + 1, 0);
+    for (var i = 1; i <= a.length; i++) {
+      curr[0] = i;
+      for (var j = 1; j <= b.length; j++) {
+        final cost = a.codeUnitAt(i - 1) == b.codeUnitAt(j - 1) ? 0 : 1;
+        curr[j] = min(min(curr[j - 1] + 1, prev[j] + 1), prev[j - 1] + cost);
+      }
+      for (var j = 0; j <= b.length; j++) {
+        prev[j] = curr[j];
+      }
+    }
+    return prev[b.length];
+  }
+
+  static const _schemaSql = '''
+CREATE TABLE IF NOT EXISTS raw_events (
+    device_id       TEXT NOT NULL,
+    seq             INTEGER NOT NULL,
+    event_id        TEXT NOT NULL UNIQUE,
+    scope           TEXT NOT NULL,
+    kind            TEXT NOT NULL,
+    payload_json    TEXT NOT NULL,
+    created_at_ms   INTEGER NOT NULL,
+    nas_acked       INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (device_id, seq)
+);
+CREATE INDEX IF NOT EXISTS idx_raw_events_unacked ON raw_events(nas_acked, created_at_ms);
+
+CREATE TABLE IF NOT EXISTS memory_cards (
+    card_id             TEXT PRIMARY KEY,
+    scope               TEXT NOT NULL,
+    kind                TEXT NOT NULL,
+    status              TEXT NOT NULL DEFAULT 'current',
+    row_rev             INTEGER NOT NULL DEFAULT 1,
+    current_basis_seq   INTEGER NOT NULL,
+    title               TEXT NOT NULL,
+    body_text           TEXT NOT NULL,
+    keywords_json       TEXT NOT NULL,
+    evidence_json       TEXT NOT NULL,
+    pinned              INTEGER NOT NULL DEFAULT 0,
+    expires_at_ms       INTEGER,
+    updated_at_ms       INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_memory_scope_status ON memory_cards(scope, status, expires_at_ms);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS memory_cards_fts USING fts5(
+    card_id UNINDEXED,
+    scope UNINDEXED,
+    title,
+    body_text,
+    keywords_json,
+    tokenize = 'unicode61'
+);
+
+CREATE TABLE IF NOT EXISTS lexicon_entries (
+    term            TEXT PRIMARY KEY,
+    scope           TEXT NOT NULL DEFAULT 'real:family',
+    category        TEXT NOT NULL,
+    pinyin_norm     TEXT NOT NULL,
+    wrong_aliases   TEXT NOT NULL DEFAULT '[]',
+    logit_boost     REAL NOT NULL DEFAULT 2.0,
+    hit_count       INTEGER NOT NULL DEFAULT 1,
+    updated_at_ms   INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_lexicon_pinyin ON lexicon_entries(pinyin_norm);
+
+CREATE TABLE IF NOT EXISTS face_anchors (
+    anchor_id       TEXT PRIMARY KEY,
+    person_id       TEXT NOT NULL,
+    display_name    TEXT NOT NULL,
+    age_stage_tag   TEXT,
+    embedding_f32   BLOB NOT NULL,
+    created_at_ms   INTEGER NOT NULL,
+    active          INTEGER NOT NULL DEFAULT 1
+);
+
+CREATE TABLE IF NOT EXISTS mcp_tools_catalog (
+    tool_name           TEXT PRIMARY KEY,
+    server_id           TEXT NOT NULL,
+    delivery_mode       TEXT NOT NULL,
+    description         TEXT NOT NULL,
+    input_schema_json   TEXT NOT NULL,
+    embedding_f32       BLOB NOT NULL,
+    enabled             INTEGER NOT NULL DEFAULT 1
+);
+
+CREATE TABLE IF NOT EXISTS mcp_outbox (
+    job_id          TEXT PRIMARY KEY,
+    tool_name       TEXT NOT NULL,
+    args_json       TEXT NOT NULL,
+    state           TEXT NOT NULL DEFAULT 'queued',
+    result_summary  TEXT,
+    created_at_ms   INTEGER NOT NULL,
+    updated_at_ms   INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS sync_cursors (
+    peer_id         TEXT PRIMARY KEY,
+    last_pulled_seq INTEGER NOT NULL DEFAULT 0,
+    last_pushed_seq INTEGER NOT NULL DEFAULT 0,
+    kb_revision     INTEGER NOT NULL DEFAULT 0,
+    synced_at_ms    INTEGER NOT NULL DEFAULT 0
+);
+''';
+}

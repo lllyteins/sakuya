@@ -11,11 +11,11 @@ final class MlxSlotAndAsrTests: XCTestCase {
     XCTAssertEqual(mgr.activeSlot, .qwen35_4b)
     XCTAssertEqual(mgr.estimatedFootprintMb(), 2500)
 
-    let r2 = mgr.switchBrainSlot(to: .gemma4_e4b, modelPath: "/models/gemma4-e4b")
+    let r2 = mgr.switchBrainSlot(to: .gemma4_e2b, modelPath: "/models/gemma4-e2b")
     XCTAssertTrue(r2.ok)
-    XCTAssertEqual(mgr.activeSlot, .gemma4_e4b)
-    // Must not stack 2500 + 3200; previous slot was evicted first.
-    XCTAssertEqual(mgr.estimatedFootprintMb(), 3200)
+    XCTAssertEqual(mgr.activeSlot, .gemma4_e2b)
+    // Must not stack 2500 + 3550; previous slot was evicted first.
+    XCTAssertEqual(mgr.estimatedFootprintMb(), 3550)
   }
 
   func testWillResignActiveHaltsGpuBeforeBackground() {
@@ -37,13 +37,13 @@ final class MlxSlotAndAsrTests: XCTestCase {
   func testLoadingGuardTripsSafeModeAfterCrash() {
     let suiteName = "test.mlx.guard.\(UUID().uuidString)"
     let suite = UserDefaults(suiteName: suiteName)!
-    // Simulate a previous launch that crashed mid-load while loading gemma4_e4b.
-    suite.set(BrainSlot.gemma4_e4b.rawValue, forKey: MlxSlotManager.loadingGuardKey)
+    // Simulate a previous launch that crashed mid-load while loading gemma4_e2b.
+    suite.set(BrainSlot.gemma4_e2b.rawValue, forKey: MlxSlotManager.loadingGuardKey)
     suite.synchronize()
 
     let mgr = MlxSlotManager(defaults: suite)
-    XCTAssertEqual(mgr.safeModeTripped, BrainSlot.gemma4_e4b.rawValue)
-    let res = mgr.switchBrainSlot(to: .gemma4_e4b, modelPath: "/models/gemma4-e4b")
+    XCTAssertEqual(mgr.safeModeTripped, BrainSlot.gemma4_e2b.rawValue)
+    let res = mgr.switchBrainSlot(to: .gemma4_e2b, modelPath: "/models/gemma4-e2b")
     XCTAssertFalse(res.ok)
   }
 

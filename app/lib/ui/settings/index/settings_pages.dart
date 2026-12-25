@@ -32,6 +32,7 @@ import '../about_page.dart';
 import '../appearance/appearance_page.dart';
 import '../background_guide_page.dart';
 import '../diagnostics_page.dart';
+import '../family_pocket_page.dart';
 import '../interface_page.dart';
 import '../media_settings_page.dart';
 import '../notification_settings.dart';
@@ -90,6 +91,7 @@ Widget settingsPage(SettingsPageId id, {String? sessionId}) => switch (id) {
   SettingsPageId.permission => PermissionPage(sessionId: sessionId),
   SettingsPageId.agentPresets => const AgentPresetsPage(),
   SettingsPageId.personalization => const PersonalizationPage(),
+  SettingsPageId.familyPocket => const FamilyPocketPage(),
   SettingsPageId.interface => const InterfacePage(),
   SettingsPageId.privacy => const PrivacyPage(),
   SettingsPageId.about => const AboutPage(),

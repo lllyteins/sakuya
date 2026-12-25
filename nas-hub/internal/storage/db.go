@@ -25,7 +25,6 @@ CREATE TABLE IF NOT EXISTS raw_events (
     PRIMARY KEY (device_id, seq)
 );
 CREATE INDEX IF NOT EXISTS idx_raw_events_unacked ON raw_events(nas_acked, created_at_ms);
-CREATE INDEX IF NOT EXISTS idx_raw_events_hub_seq ON raw_events(hub_seq);
 
 CREATE TABLE IF NOT EXISTS memory_cards (
     card_id             TEXT PRIMARY KEY,
@@ -179,8 +178,23 @@ func Open(dbPath string) (*Store, error) {
 		return nil, fmt.Errorf("init schema: %w", err)
 	}
 	// Idempotent migration for pre-Spec-5 databases missing raw_events.hub_seq.
-	_, _ = db.Exec(`ALTER TABLE raw_events ADD COLUMN hub_seq INTEGER NOT NULL DEFAULT 0`)
-	_, _ = db.Exec(`CREATE INDEX IF NOT EXISTS idx_raw_events_hub_seq ON raw_events(hub_seq)`)
+	// The hub_seq index must be created after the ALTER, otherwise opening an old
+	// database fails in schemaDDL with "no such column: hub_seq".
+	hasHubSeq, err := tableHasColumn(db, "raw_events", "hub_seq")
+	if err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("inspect raw_events schema: %w", err)
+	}
+	if !hasHubSeq {
+		if _, err := db.Exec(`ALTER TABLE raw_events ADD COLUMN hub_seq INTEGER NOT NULL DEFAULT 0`); err != nil {
+			_ = db.Close()
+			return nil, fmt.Errorf("migrate raw_events.hub_seq: %w", err)
+		}
+	}
+	if _, err := db.Exec(`CREATE INDEX IF NOT EXISTS idx_raw_events_hub_seq ON raw_events(hub_seq)`); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("create raw_events hub_seq index: %w", err)
+	}
 
 	if _, err := db.Exec(`INSERT OR IGNORE INTO hub_meta(key, value) VALUES ('kb_revision', '0')`); err != nil {
 		_ = db.Close()
@@ -191,6 +205,31 @@ func Open(dbPath string) (*Store, error) {
 		return nil, fmt.Errorf("init next_hub_seq: %w", err)
 	}
 	return &Store{DB: db, DBPath: dbPath}, nil
+}
+
+func tableHasColumn(db *sql.DB, table, column string) (bool, error) {
+	rows, err := db.Query(fmt.Sprintf(`PRAGMA table_info(%s)`, table))
+	if err != nil {
+		return false, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var (
+			cid       int
+			name      string
+			colType   string
+			notNull   int
+			defaultV  sql.NullString
+			primaryKey int
+		)
+		if err := rows.Scan(&cid, &name, &colType, &notNull, &defaultV, &primaryKey); err != nil {
+			return false, err
+		}
+		if name == column {
+			return true, nil
+		}
+	}
+	return false, rows.Err()
 }
 
 func (s *Store) Close() error {

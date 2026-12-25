@@ -1151,6 +1151,33 @@ class _CompanionAgentVisit {
           return !activeRun.cancelledToolCalls.contains(callId);
         },
       );
+      String queueFamilyMcp({
+        required String jobId,
+        required String toolName,
+        required Map<String, Object?> args,
+      }) {
+        if (!ref.mounted) throw const DshClosedException('Companion room closed');
+        return ref.read(familyOutboxProvider.notifier).enqueue(
+          jobId: jobId,
+          toolName: toolName,
+          args: args,
+        );
+      }
+
+      Future<String> lookupFamilyWeb(String query, {bool? deep}) async {
+        if (!ref.mounted) throw const DshClosedException('Companion room closed');
+        final delegate = ref.read(familyDeepSeekDelegateProvider);
+        if (delegate == null) throw StateError('DeepSeek API key not configured');
+        return delegate.askOnline(query: query, needDeepThink: deep == true);
+      }
+
+      final familyTools = companionFamilyKbTools(
+        store: ref.read(familyKbStoreProvider),
+        preset: ref.read(familyDevicePresetProvider),
+        isCurrent: current,
+        queueMcp: queueFamilyMcp,
+        onlineLookup: lookupFamilyWeb,
+      );
       if (noticeReply?.draftOnly != true) await phoneTools.prepare();
       if (!current()) return;
       if (noticeReply != null) {
@@ -1189,6 +1216,7 @@ class _CompanionAgentVisit {
                     ),
                 ...taskTools.bindings,
                 ...phoneTools.bindings,
+                ...familyTools,
                 if (ref.read(androidSystemFeaturesProvider) && (!ownEyes || mind.readsImages)) ...photoTools.bindings,
                 if (hive.reachable) ...hiveTools.bindings,
               ]

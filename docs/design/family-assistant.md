@@ -32,12 +32,12 @@
 
 ### 2.1 移动端本地与云端模型矩阵（实测 Hugging Face 权重体积与 8 GB 内存红线）
 
-> **8 GB 内存并发铁律**：iPhone 16 / 16 Pro 开启 `increased-memory-limit` 后可用上限约 ~4.8–5.2 GB。**严禁同时驻留 4B LLM + ASR + Qwen3-TTS**；语音对话模式采用分时互斥（ASR 转写完毕释放后再跑 LLM，或日常朗读优先用 ~150 MB `Kokoro-82M` / 系统 `.premium` 语音），酒馆 8 GB 机型默认推荐 `gemma-4-e2b-it-4bit`（`gemma-4-e4b-it-4bit` 实重 4.91 GB，仅在剥离 PLE 至纯 CPU POSIX `mmap` 后可选启用）。
+> **8 GB 内存并发铁律**：iPhone 16 / 16 Pro 开启 `increased-memory-limit` 后可用上限约 ~4.8–5.2 GB。**严禁同时驻留 4B LLM + ASR + Qwen3-TTS**；语音对话模式采用分时互斥（ASR 转写完毕释放后再跑 LLM，或日常朗读优先用 ~150 MB `Kokoro-82M` / 系统 `.premium` 语音），酒馆 8 GB 机型默认使用 `gemma-4-e2b-it-4bit`（实测权重 3.55 GB / 3.31 GiB）。
 
 | 模块角色 | 首选模型名称 | 精确权重 ID (Hugging Face) | 量化与推理运行时 | 实测权重 / 活跃内存 | 核心职责与选型依据 |
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | **日常助手主脑** | **`Qwen3.5-4B`** *(语音低内存备选: `Qwen3.5-2B`)* | `mlx-community/Qwen3.5-4B-4bit` | MLX 4-bit (`mlx-swift-lm`) | **~2.89 GB** *(2B 约 1.4 GB)* | 默认 Non-Thinking 秒回；中文口语最地道无翻译腔；`3:1` Gated DeltaNet 混合线性注意力省 70%+ KV Cache；原生支持图文理解与并行 Tool Calling |
-| **酒馆 RP 主脑** | **`Gemma 4 E2B`** *(进阶拆 PLE: `Gemma 4 E4B`)* | `mlx-community/gemma-4-e2b-it-4bit` *(进阶: `mlx-community/gemma-4-e4b-it-4bit`)* | MLX 4-bit (`mlx-swift-lm`) | **~2.2 GB** *(E4B 权重 4.91 GB 需 PLE 走 POSIX mmap)* | 小说级细腻文笔、心理与氛围渲染极强，无机械说教感；进入酒馆时由槽位管理器自动卸载 Qwen 切入 |
+| **酒馆 RP 主脑** | **`Gemma 4 E2B`** | `mlx-community/gemma-4-e2b-it-4bit` | MLX 4-bit (`mlx-swift-lm`) | **~3.55 GB（3.31 GiB）** | 小说级细腻文笔、心理与氛围渲染极强，无机械说教感；进入酒馆时由槽位管理器自动卸载 Qwen 切入 |
 | **语音检测 (VAD)** | **`Silero VAD v5`** | `snakers4/silero-vad` (CoreML/ONNX) | CPU 推理 | **~10 MB** | 按键 0.15s 瞬时启动人声切分与静音判停 (`1.0s`)，防静音段触发 ASR 幻觉 |
 | **上下文语音识别 (ASR)** | **`Qwen3-ASR-0.6B`** | `mlx-community/Qwen3-ASR-0.6B-4bit` *(或 `6bit`)* | MLX 4/6-bit (`mlx-audio-swift`) | **~675 MB** | LLM-Decoder 架构，原生支持 System Prompt 上下文注入 + 解码期 Token-ID Trie 动态热词偏置；覆盖普通话、中英混说及 22 种中文方言 |
 | **本地情感克隆 TTS (酒馆主力)** | **`Qwen3-TTS-12Hz-0.6B`** | 克隆版: `mlx-community/Qwen3-TTS-12Hz-0.6B-Base-5bit`（支持 `.voicepack` 克隆，**无 `style` 自然语言分支**）；指令版: `Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice`（9 个内置说话人支持 `style:`） | MLX 5-bit (`mlx-audio-swift` / `MLXAudioTTS`) | **权重 1.69 GB** *(仅挂解码器 ~1.2 GB，分时互斥)* | 3~5 秒零样本音色克隆靠切换 5 个预编码情绪 `.safetensors` 控制情绪；12Hz 多码本流式解码首包 `<100ms`，输出 `24kHz` 单声道 PCM |
@@ -79,17 +79,17 @@
 
 #### 优化 1：进程内 `127.0.0.1` 回环协议网关 —— 零侵入让 `dsh_tavern` 与 `companion_light` 原生跑上 MLX！
 * **巧思**：原版 `dsh-go` 的 `packages/dsh_tavern`（`TavernModelClient`）和 `companion_light.dart`（`CompanionMind`）全部基于标准的 HTTP SSE（OpenAI Chat Completions 与 Anthropic Messages 协议）设计，且原生支持“无需 API Key 的本地自定义地址”。
-* **做法**：在 Swift 原生层编写 `MlxLoopbackServer.swift`（绑定 `127.0.0.1:<随机空闲端口>` 并注入随机进程级 Bearer Token 防本机其他 App 蹭调），对外同时暴露 `/v1/chat/completions` 与 `/anthropic/v1/messages` 流式端点，底层直接驱动 `MlxSlotManager` 中的 `Qwen3.5-4B` 或 `Gemma 4 E4B`！
+* **做法**：在 Swift 原生层编写 `MlxLoopbackServer.swift`（绑定 `127.0.0.1:<随机空闲端口>` 并注入随机进程级 Bearer Token 防本机其他 App 蹭调），对外同时暴露 `/v1/chat/completions` 与 `/anthropic/v1/messages` 流式端点，底层直接驱动 `MlxSlotManager` 中的 `Qwen3.5-4B` 或 `Gemma 4 E2B`！
 * **收益**：**一行代码都不用魔改 `packages/dsh_tavern` 复杂的世界书、宏、正则、MVU 状态机和消息树核心逻辑**，酒馆只需默认选中内置的 `On-Device Gemma 4` 渠道即可丝滑流式运行！
 
 #### 优化 2：酒馆「端侧主模型 + 云端异步辅助模型」拆解 —— 彻底消灭酒馆连聊过热！
 * **痛点**：酒馆开启 Agent 增强层（导演提示、状态栏变量结算、前情提要压缩）后，如果主回复和后台回合后整理全在手机 GPU 上跑，每轮等于连续跑两次大模型，手机必热。
-* **巧思**：直接利用 `app/lib/tavern/tavern_provider.dart` 现成设计好的 **`auxiliary`（辅助模型，默认 `thinking: false`）双通道机制**！主通道（`activeChannel`）指向本地 `127.0.0.1` 的 **`Gemma 4 E4B`** 负责即时文学对白（保护隐私与文风）；而 `auxiliary` 辅助通道自动指向云端超便宜的 **`deepseek-flash`**（无网离线时则推迟到累计 10 轮或连 Wi-Fi 后批处理）——**让手机 GPU 每回合严格只跑一次短解码，发热直降一半！**
+* **巧思**：直接利用 `app/lib/tavern/tavern_provider.dart` 现成设计好的 **`auxiliary`（辅助模型，默认 `thinking: false`）双通道机制**！主通道（`activeChannel`）指向本地 `127.0.0.1` 的 **`Gemma 4 E2B`** 负责即时文学对白（保护隐私与文风）；而 `auxiliary` 辅助通道自动指向云端超便宜的 **`deepseek-flash`**（无网离线时则推迟到累计 10 轮或连 Wi-Fi 后批处理）——**让手机 GPU 每回合严格只跑一次短解码，发热直降一半！**
 
 #### 优化 3：Action Button `<150ms` 原生环形缓冲抢先录音（`Record-While-Loading`）
 * **改造 `app/ios/Runner/SiriIntents.swift` 与 `VoiceChannel.swift`**：原版 `VoiceInputIntent` 只跳转打开输入框不自动开麦。我们新增专属 `QuickCaptureIntent`（iOS 18+ 遵循 `AudioRecordingIntent` 协议，实现锁屏免解锁绑定 iPhone 16 侧边 Action Button 与锁屏 `ControlWidget`）：
   * 按下瞬间（`t = 0.15s`），不等 Flutter 页面渲染完、更不等 3GB 模型加载，Swift 原生层**立刻触发轻震动（夜间静音时段用双轻震代替提示音）并启动 `AVAudioEngine`（经 `AVAudioConverter` 重采样为 `16kHz` 单声道 PCM）写入内存 `60 秒环形缓冲区（RingBuffer）`**；
-  * 同时后台异步并发加载 `Qwen3-ASR-0.6B`（`~0.4s` 就绪后立刻从 RingBuffer 头部追赶流式转写，零丢字）与 `Qwen3.5-4B`（`~1.3s` 就绪后趁用户还在说话，提前把固定的 `[System Prompt + 1200字家庭记忆块]` 做完 **`PromptCache` 预热 Prefill**）；
+  * 后台先异步加载 `Qwen3-ASR-0.6B`（`~0.4s` 就绪后立刻从 RingBuffer 头部追赶流式转写，零丢字）；转写完成并释放 ASR 槽位后再加载 `Qwen3.5-4B`（`~1.3s` 就绪后趁用户还在说话，提前把固定的 `[System Prompt + 1200字家庭记忆块]` 做完 **`PromptCache` 预热 Prefill**），严禁 ASR 与 4B 主脑同时驻留；
   * 用户第 3 秒说完松口时，`Qwen3.5-4B` 只需算最后二十个字，`0.3s` 内即刻响应！
 
 #### 优化 4：三层“刚出现即生效 + 越用越准”上下文 ASR 管线
@@ -153,7 +153,7 @@ family-assistant/                  # Fork 自 ccch1mneyyy/dsh-go 并私有化改
 │       ├── mcp_outbox/                      # [新增目录] Top-K 动态 MCP 注入器与离线可排队回放器
 │       ├── network/endpoint_resolver.dart   # [新增] Bonjour(_familyai._tcp) + 静态 IP + 预留 Tailscale 解析器
 │       ├── companion/companion_mind.dart    # [改] 新增内置 On-Device Qwen3.5-4B 渠道与温控自动切 DeepSeek 逻辑
-│       ├── tavern/tavern_provider.dart      # [改] 默认主模型绑定本地 Gemma 4 E4B，辅助模型绑定云端 deepseek-flash
+│       ├── tavern/tavern_provider.dart      # [改] 默认主模型绑定本地 Gemma 4 E2B，辅助模型绑定云端 deepseek-flash
 │       ├── speech/read_aloud.dart           # [改] 解析 [emo:...|style:...] 路由至本地 MlxTtsEngine / 温控降级系统 TTS
 │       └── state/slim_mode_state.dart       # [改] 默认剥离鲸屿/门廊/论坛/桌宠，新增「家人极简模式」预设
 ├── packages/
@@ -183,7 +183,7 @@ family-assistant/                  # Fork 自 ccch1mneyyy/dsh-go 并私有化改
 新增通道须同步登记到 `tooling/ios/CHANNEL_COVERAGE.md` 并通过 `tooling/ios/test-channel-contract.py` 校验：
 
 * **MethodChannel (`dsh/mlx`) 核心方法**：
-  * `getStatus() -> {loopbackPort: Int, loopbackToken: String, activeBrainSlot: "none"|"qwen35_4b"|"gemma4_e4b"|"flux2_klein", asrLoaded: Bool, ttsLoaded: Bool, memoryFootprintMb: Int, thermalLevel: String, safeModeTripped: String?}`
+  * `getStatus() -> {loopbackPort: Int, loopbackToken: String, activeBrainSlot: "none"|"qwen35_4b"|"gemma4_e2b"|"flux2_klein", asrLoaded: Bool, ttsLoaded: Bool, memoryFootprintMb: Int, thermalLevel: String, safeModeTripped: String?}`
   * `switchBrainSlot({slot: String, modelPath: String?}) -> {ok: Bool, loadMs: Int}`（内部自动完成旧槽位释放、`MLX.GPU.clearCache()`、`loading_guard` 写入与清除）
   * `startQuickVoiceCapture({hotwords: [String], contextPrompt: String, silentFeedback: Bool}) -> {captureId: String}`
   * `stopQuickVoiceCapture({captureId: String}) -> {transcript: String, pinyinCandidates: [[String: String]], durationMs: Int}`
@@ -479,7 +479,7 @@ mcp_upstreams:
 
 ### Phase 4：酒馆模式深度接入、预编码情感克隆 TTS（`Qwen3-TTS-0.6B`）与本地生图（`FLUX.2 klein 4B`）
 * **任务**：
-  1. 将 `tavern_provider.dart` 默认主模型绑定至本地回环 `Gemma 4 E4B` 槽位，辅助模型（`auxiliary`）绑定至云端 `deepseek-flash`（离线时延迟批处理）。
+  1. 将 `tavern_provider.dart` 默认主模型绑定至本地回环 `Gemma 4 E2B` 槽位，辅助模型（`auxiliary`）绑定至云端 `deepseek-flash`（离线时延迟批处理）。
   2. 实现 `MlxTtsEngine.swift`（`Qwen3-TTS-12Hz-0.6B` 消费预编码 `.voicepack` 流式出声 + 设置页暂卸主脑现场录 4 秒造音色包 + `Kokoro-82M` 轻量备选），改造 `read_aloud.dart` 解析 `[emo:...|style:...]` 标签、8 字首片即播与蓝牙断连毫秒级静音。
   3. 实现 `MlxFluxEngine.swift`（27 层剪枝编码器 → 4 步 DiT → `512×512` Tiled VAE 三段串行生图），打通日常助手 `HEADER-V1` 跳转生图与酒馆画布内直接生成场景/角色插画。
 * **验收门禁**：`cd packages/dsh_tavern && dart test` 与 `cd app && flutter test test/tavern/ test/speech/` 全绿；实测或模拟生图三阶段峰值内存 `< 3.0 GB` 且切后台安全暂停不触发 Metal 崩溃。

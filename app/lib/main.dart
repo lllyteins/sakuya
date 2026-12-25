@@ -23,6 +23,7 @@ import 'feel/feel.dart';
 import 'launch/launch_state.dart';
 import 'links/page_links.dart' show registerPageLink, tavernPageLink;
 import 'runtime/local_paths.dart';
+import 'speech/read_aloud.dart' show mlxVoicepackPathProvider;
 import 'state/agent_backend_state.dart' show AgentBackendChoiceController;
 import 'state/hosts_state.dart' show HostRef;
 import 'state/locale_state.dart';
@@ -43,12 +44,15 @@ Future<void> _startApp([List<String> args = const []]) async {
   Directory? supportDir;
   try {
     supportDir = await getApplicationSupportDirectory();
+    Directory('${supportDir.path}/voicepacks').createSync(recursive: true);
     appErrorLog.configureRingLog(RingLogStore(directory: Directory('${supportDir.path}/logs')));
   } catch (_) {
     // Fallback to in-memory providers when running without platform path_provider plugin.
   }
   final familyOverrides = [
     if (supportDir != null) ...[
+      familyStorageRootProvider.overrideWithValue(supportDir),
+      mlxVoicepackPathProvider.overrideWith((ref) => ref.watch(familyVoicepackPathProvider)),
       familyKbStoreProvider.overrideWith((ref) {
         final store = FamilyKbStore.open('${supportDir!.path}/family_kb.sqlite');
         ref.onDispose(store.close);

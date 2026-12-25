@@ -46,13 +46,14 @@ func TestDistillerQuoteValidationAndTTL(t *testing.T) {
 		out := distiller.DistillOutput{
 			Cards: []distiller.DistilledCard{
 				{
-					CardID:   "c-valid",
-					Kind:     "fact",
-					Status:   "current",
-					Title:    "宝宝维生素",
-					BodyText: "开始补充伊可新",
-					Keywords: []string{"伊可新"},
-					Evidence: []distiller.Evidence{{EventID: "ev-1", Quote: "给宝宝吃伊可新", SaidAtMs: now - 1000}},
+					CardID:          "c-valid",
+					Kind:            "fact",
+					Status:          "current",
+					CurrentBasisSeq: 999999, // LLM-provided value must be ignored
+					Title:           "宝宝维生素",
+					BodyText:        "开始补充伊可新",
+					Keywords:        []string{"伊可新"},
+					Evidence:        []distiller.Evidence{{EventID: "ev-1", Quote: "给宝宝吃伊可新", SaidAtMs: now - 1000}},
 				},
 				{
 					CardID:      "c-ttl",
@@ -97,6 +98,18 @@ func TestDistillerQuoteValidationAndTTL(t *testing.T) {
 	}
 	if applied != 2 || rejected != 1 || lexAdded != 1 {
 		t.Fatalf("unexpected distill result: applied=%d rejected=%d lex=%d", applied, rejected, lexAdded)
+	}
+
+	var basisSeq int64
+	if err := store.DB.QueryRow(`SELECT current_basis_seq FROM memory_cards WHERE card_id = 'c-valid'`).Scan(&basisSeq); err != nil {
+		t.Fatal(err)
+	}
+	var eventHubSeq int64
+	if err := store.DB.QueryRow(`SELECT hub_seq FROM raw_events WHERE event_id = 'ev-1'`).Scan(&eventHubSeq); err != nil {
+		t.Fatal(err)
+	}
+	if eventHubSeq <= 0 || basisSeq != eventHubSeq {
+		t.Fatalf("expected card basis_seq=%d from evidence hub_seq, got %d", eventHubSeq, basisSeq)
 	}
 
 	expired, err := d.ExpirePastCards(ctx, now)

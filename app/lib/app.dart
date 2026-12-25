@@ -11,6 +11,8 @@ import 'companion/companion_always_on.dart' show companionAlwaysOnOwnerProvider;
 import 'companion/companion_residency.dart' show companionResidencyProvider;
 import 'companion/companion_state.dart' show companionPhoneSessionsBridgeProvider;
 import 'desktop/ui/mac_window_insets.dart';
+import 'family_kb/family_providers.dart'
+    show familyMlxStatusProvider, familySyncControllerProvider;
 import 'state/phone_operator_state.dart' show phoneOperatorBridgeProvider;
 import 'pets/pet_overlay_bridge.dart' show petOverlayBridgeProvider;
 import 'pets/pet_sheets.dart';
@@ -112,6 +114,9 @@ class _DshAppState extends ConsumerState<DshApp> with WidgetsBindingObserver {
     if (ref.read(starPromptGateProvider)) ref.read(starPromptProvider);
     // 伙伴小屋: her invitation ledger is read now, so it is known before the room opens.
     ref.read(companionInitiativeProvider);
+    // FamilyPocket: watch home Wi-Fi for sync and probe the local MLX loopback mind.
+    ref.read(familySyncControllerProvider);
+    ref.read(familyMlxStatusProvider);
     // 刷新率: some systems cap third-party apps at 60 Hz and then show their per-app
     // switch as an in-app setting; the app answers frames to run at the fastest rate
     // while it is actually drawing (see RefreshRateService).
@@ -158,6 +163,8 @@ class _DshAppState extends ConsumerState<DshApp> with WidgetsBindingObserver {
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state == AppLifecycleState.resumed) {
       ref.read(_appForegroundHooksProvider)();
+      ref.invalidate(familyMlxStatusProvider);
+      unawaited(ref.read(familySyncControllerProvider.notifier).syncIfHome());
     }
   }
 

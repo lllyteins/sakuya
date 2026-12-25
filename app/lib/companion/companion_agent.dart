@@ -15,6 +15,7 @@ import 'package:http/http.dart' as http;
 import 'package:sqlite3/sqlite3.dart' show SqlError, SqliteException;
 
 import '../l10n/l10n.dart';
+import '../family_kb/family_providers.dart';
 import '../notify/chat_alerts.dart' show companionHostKey;
 import '../state/chat_state.dart';
 import '../state/connection_state.dart';
@@ -38,6 +39,7 @@ import 'companion_agent_task_ui.dart';
 import 'companion_agent_tools.dart';
 import 'companion_context.dart';
 import 'companion_elapsed_clock.dart';
+import 'companion_family_tools.dart';
 import 'companion_session_tools.dart';
 import 'companion_hive.dart';
 import 'companion_hive_tools.dart';

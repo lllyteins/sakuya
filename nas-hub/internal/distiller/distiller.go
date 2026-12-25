@@ -143,7 +143,9 @@ func (d *Distiller) DistillScope(ctx context.Context, scope string, sinceMs, now
 				rejectedCards++
 				continue
 			}
-			basisSeq := c.CurrentBasisSeq
+			// Never trust the LLM-provided current_basis_seq: derive it strictly from
+			// the NAS-assigned hub_seq of the evidence events it cites (Spec-5).
+			basisSeq := evidenceMaxBasisSeq(c.Evidence, eventMap)
 			if basisSeq <= 0 {
 				basisSeq = maxBasisSeq
 			}
@@ -207,6 +209,26 @@ func (d *Distiller) DistillScope(ctx context.Context, scope string, sinceMs, now
 	}
 
 	return appliedCards, rejectedCards, lexAdded, nil
+}
+
+// evidenceMaxBasisSeq returns the highest NAS hub_seq among events actually cited
+// by a card's evidence (falling back to device seq for legacy rows without hub_seq).
+func evidenceMaxBasisSeq(evidence []Evidence, events map[string]syncfeed.RawEvent) int64 {
+	var max int64
+	for _, ev := range evidence {
+		src, ok := events[ev.EventID]
+		if !ok {
+			continue
+		}
+		basis := src.HubSeq
+		if basis <= 0 {
+			basis = src.Seq
+		}
+		if basis > max {
+			max = basis
+		}
+	}
+	return max
 }
 
 // validateEvidence enforces the 09s invariant: every card must cite at least one

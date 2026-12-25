@@ -1,10 +1,13 @@
 package httpapi_test
 
 import (
+	"archive/tar"
 	"bytes"
+	"compress/gzip"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -203,6 +206,156 @@ func TestHTTPAPISyncCASAndRange(t *testing.T) {
 	res7.Body.Close()
 	if res7.StatusCode != http.StatusOK || impResp["lexicon_imported"] != float64(1) {
 		t.Fatalf("expected admin import ok, got %d %v", res7.StatusCode, impResp)
+	}
+}
+
+func buildVoicepackArchive(t *testing.T, files map[string][]byte) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	gz := gzip.NewWriter(&buf)
+	tw := tar.NewWriter(gz)
+	for name, data := range files {
+		hdr := &tar.Header{Name: name, Mode: 0o644, Size: int64(len(data)), Typeflag: tar.TypeReg}
+		if err := tw.WriteHeader(hdr); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := tw.Write(data); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := tw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := gz.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return buf.Bytes()
+}
+
+func TestAdminImportScopeAndVoicepackUpload(t *testing.T) {
+	dir := t.TempDir()
+	cfg := config.Default()
+	cfg.Server.ReviewPasscode = "lan-pass-2026"
+	cfg.Server.AuthTokens = map[string]config.DeviceAuth{
+		"dev_husband": {Token: "tok-h", AllowedScopes: []string{"real:family", "real:husband"}},
+		"dev_wife":    {Token: "tok-w", AllowedScopes: []string{"real:family", "real:wife"}},
+	}
+	cfg.Storage.HotSSDDir = filepath.Join(dir, "hot")
+	cfg.Storage.ColdHDDDir = filepath.Join(dir, "cold")
+	cfg.Storage.ModelsStaticDir = filepath.Join(dir, "models")
+
+	store, err := storage.Open(cfg.HotDBPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	cas, err := storage.NewCASStore(cfg.CASDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	feed := syncfeed.NewService(store)
+	srv := httptest.NewServer(httpapi.NewServer(cfg, store, cas, feed).Handler())
+	defer srv.Close()
+
+	// /family/v1/admin/import must reject cross-couple scopes before writing anything.
+	importBody := `{
+		"cards":[{"card_id":"wife-card","scope":"real:wife","kind":"fact","status":"current","current_basis_seq":1,"title":"私密","body_text":"老婆的秘密","keywords_json":"[]","evidence_json":"[]"}],
+		"lexicon":[{"term":"私密词","scope":"real:wife","pinyin_norm":"simici"}]
+	}`
+	crossImport, _ := http.NewRequest(http.MethodPost, srv.URL+"/family/v1/admin/import", bytes.NewReader([]byte(importBody)))
+	crossImport.Header.Set("Authorization", "Bearer tok-h")
+	crossRes, err := http.DefaultClient.Do(crossImport)
+	if err != nil {
+		t.Fatal(err)
+	}
+	crossRes.Body.Close()
+	if crossRes.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 on cross-scope admin/import, got %d", crossRes.StatusCode)
+	}
+	var cardCount, lexCount int
+	_ = store.DB.QueryRow(`SELECT COUNT(*) FROM memory_cards WHERE card_id = 'wife-card'`).Scan(&cardCount)
+	_ = store.DB.QueryRow(`SELECT COUNT(*) FROM lexicon_entries WHERE term = '私密词'`).Scan(&lexCount)
+	if cardCount != 0 || lexCount != 0 {
+		t.Fatalf("cross-scope import wrote rows: cards=%d lexicon=%d", cardCount, lexCount)
+	}
+
+	// Upload a voicepack tar.gz to the admin endpoint.
+	archive := buildVoicepackArchive(t, map[string][]byte{
+		"manifest.json":       []byte(`{"speakerId":"mom","displayName":"妈妈","emotions":["neutral"]}`),
+		"preview.wav":         []byte("RIFF-preview"),
+		"neutral.safetensors": []byte("tensor-bytes"),
+	})
+	upReq, _ := http.NewRequest(http.MethodPost, srv.URL+"/family/v1/admin/voicepacks/mom", bytes.NewReader(archive))
+	upReq.Header.Set("Authorization", "Bearer tok-h")
+	upReq.Header.Set("Content-Type", "application/gzip")
+	upRes, err := http.DefaultClient.Do(upReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var upBody map[string]any
+	rawUp, _ := io.ReadAll(upRes.Body)
+	_ = json.Unmarshal(rawUp, &upBody)
+	upRes.Body.Close()
+	if upRes.StatusCode != http.StatusOK || upBody["ok"] != true {
+		t.Fatalf("expected voicepack upload 200, got %d %s", upRes.StatusCode, string(rawUp))
+	}
+	vpDir := filepath.Join(cfg.VoicepacksStaticDir(), "mom.voicepack")
+	if _, err := os.Stat(filepath.Join(vpDir, "neutral.safetensors")); err != nil {
+		t.Fatalf("voicepack file missing after upload: %v", err)
+	}
+
+	// The review API and static preview route must see the uploaded pack immediately.
+	listReq, _ := http.NewRequest(http.MethodGet, srv.URL+"/api/review/voicepacks", nil)
+	listReq.Header.Set("Authorization", "Bearer tok-h")
+	listRes, err := http.DefaultClient.Do(listReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var list []struct {
+		SpeakerID  string `json:"speaker_id"`
+		PreviewWav string `json:"preview_wav"`
+	}
+	_ = json.NewDecoder(listRes.Body).Decode(&list)
+	listRes.Body.Close()
+	if listRes.StatusCode != http.StatusOK || len(list) != 1 || list[0].SpeakerID != "mom" || list[0].PreviewWav == "" {
+		t.Fatalf("unexpected review voicepacks response: %d %+v", listRes.StatusCode, list)
+	}
+	prevReq, _ := http.NewRequest(http.MethodGet, srv.URL+list[0].PreviewWav, nil)
+	prevReq.Header.Set("Authorization", "Bearer tok-h")
+	prevRes, err := http.DefaultClient.Do(prevReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	prevBytes, _ := io.ReadAll(prevRes.Body)
+	prevRes.Body.Close()
+	if prevRes.StatusCode != http.StatusOK || string(prevBytes) != "RIFF-preview" {
+		t.Fatalf("unexpected preview response: %d %q", prevRes.StatusCode, string(prevBytes))
+	}
+
+	// Unsafe archive path and unsafe speaker ID are rejected.
+	unsafeArchive := buildVoicepackArchive(t, map[string][]byte{
+		"manifest.json": []byte(`{"speakerId":"mom"}`),
+		"../escape.sh":  []byte("nope"),
+	})
+	badReq, _ := http.NewRequest(http.MethodPost, srv.URL+"/family/v1/admin/voicepacks/mom", bytes.NewReader(unsafeArchive))
+	badReq.Header.Set("Authorization", "Bearer tok-h")
+	badRes, err := http.DefaultClient.Do(badReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	badRes.Body.Close()
+	if badRes.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 for unsafe archive filename, got %d", badRes.StatusCode)
+	}
+	badIDReq, _ := http.NewRequest(http.MethodPost, srv.URL+"/family/v1/admin/voicepacks/bad.id", bytes.NewReader(archive))
+	badIDReq.Header.Set("Authorization", "Bearer tok-h")
+	badIDRes, err := http.DefaultClient.Do(badIDReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	badIDRes.Body.Close()
+	if badIDRes.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 for unsafe speaker_id, got %d", badIDRes.StatusCode)
 	}
 }
 

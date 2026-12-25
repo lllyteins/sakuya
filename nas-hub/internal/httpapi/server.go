@@ -1,6 +1,8 @@
 package httpapi
 
 import (
+	"archive/tar"
+	"compress/gzip"
 	"context"
 	"crypto/rand"
 	"crypto/subtle"
@@ -10,9 +12,11 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -21,6 +25,17 @@ import (
 	"github.com/familypocket/nas-hub/internal/config"
 	"github.com/familypocket/nas-hub/internal/storage"
 	"github.com/familypocket/nas-hub/internal/syncfeed"
+)
+
+var (
+	voicepackSpeakerIDRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$`)
+	voicepackFileNameRe  = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`)
+)
+
+const (
+	maxVoicepackArchiveBytes = 256 << 20
+	maxVoicepackFileBytes    = 64 << 20
+	maxVoicepackFiles        = 32
 )
 
 type ctxKey int
@@ -74,6 +89,7 @@ func (s *Server) registerRoutes() {
 	s.mux.Handle("PUT /family/v1/assets/{sha256}", s.requireAuth(http.HandlerFunc(s.handleAssetPut)))
 	s.mux.Handle("GET /family/v1/assets/{sha256}", s.requireAuth(http.HandlerFunc(s.handleAssetGet)))
 	s.mux.Handle("POST /family/v1/admin/import", s.requireAuth(http.HandlerFunc(s.handleAdminImport)))
+	s.mux.Handle("POST /family/v1/admin/voicepacks/{speaker_id}", s.requireAuth(http.HandlerFunc(s.handleAdminVoicepackPut)))
 
 	modelsFS := http.StripPrefix("/family/v1/static/models/", http.FileServer(http.Dir(s.cfg.Storage.ModelsStaticDir)))
 	vpFS := http.StripPrefix("/family/v1/static/voicepacks/", http.FileServer(http.Dir(s.cfg.VoicepacksStaticDir())))
@@ -388,6 +404,28 @@ func (s *Server) handleAdminImport(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json"})
 		return
 	}
+	allowed, _ := r.Context().Value(ctxAllowedScopesKey).([]string)
+	for i := range req.Cards {
+		if strings.TrimSpace(req.Cards[i].Scope) == "" {
+			req.Cards[i].Scope = "real:family"
+		}
+		if !scopeAllowed(req.Cards[i].Scope, allowed) {
+			writeJSON(w, http.StatusForbidden, map[string]string{"error": "scope not allowed for device"})
+			return
+		}
+	}
+	for i := range req.Lexicon {
+		if req.Lexicon[i].Term == "" || req.Lexicon[i].PinyinNorm == "" {
+			continue
+		}
+		if strings.TrimSpace(req.Lexicon[i].Scope) == "" {
+			req.Lexicon[i].Scope = "real:family"
+		}
+		if !scopeAllowed(req.Lexicon[i].Scope, allowed) {
+			writeJSON(w, http.StatusForbidden, map[string]string{"error": "scope not allowed for device"})
+			return
+		}
+	}
 	nowMs := time.Now().UnixMilli()
 	cardsImported := 0
 	for _, c := range req.Cards {
@@ -522,6 +560,158 @@ func (s *Server) handleReviewVoicepacks(w http.ResponseWriter, r *http.Request) 
 		}
 	}
 	writeJSON(w, http.StatusOK, out)
+}
+
+func voicepackAllowedFileName(name string) bool {
+	if name == "manifest.json" || name == "preview.wav" {
+		return true
+	}
+	return strings.HasSuffix(name, ".safetensors")
+}
+
+// handleAdminVoicepackPut accepts a tar.gz archive of one .voicepack directory and
+// atomically installs it under VoicepacksStaticDir()/<speaker_id>.voicepack so the
+// :8090 review page and phone downloads can serve it immediately.
+func (s *Server) handleAdminVoicepackPut(w http.ResponseWriter, r *http.Request) {
+	allowed, _ := r.Context().Value(ctxAllowedScopesKey).([]string)
+	if !scopeAllowed("real:family", allowed) {
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": "scope not allowed for device"})
+		return
+	}
+	speakerID := r.PathValue("speaker_id")
+	if !voicepackSpeakerIDRe.MatchString(speakerID) {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid speaker_id"})
+		return
+	}
+	gz, err := gzip.NewReader(http.MaxBytesReader(w, r.Body, maxVoicepackArchiveBytes))
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid gzip archive"})
+		return
+	}
+	defer gz.Close()
+
+	root := s.cfg.VoicepacksStaticDir()
+	if err := os.MkdirAll(root, 0o755); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	tmpDir, err := os.MkdirTemp(root, ".upload-"+speakerID+"-*")
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.RemoveAll(tmpDir)
+		}
+	}()
+
+	tr := tar.NewReader(gz)
+	seen := map[string]bool{}
+	var files []string
+	var totalBytes int64
+	for {
+		hdr, err := tr.Next()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid tar archive"})
+			return
+		}
+		if hdr.Typeflag == tar.TypeDir {
+			continue
+		}
+		if hdr.Typeflag != tar.TypeReg && hdr.Typeflag != tar.TypeRegA {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "unsupported tar entry"})
+			return
+		}
+		name := hdr.Name
+		if name == "." || name == ".." || strings.ContainsAny(name, `/\`) ||
+			!voicepackFileNameRe.MatchString(name) || !voicepackAllowedFileName(name) {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "unsafe or unsupported voicepack filename"})
+			return
+		}
+		if seen[name] {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "duplicate voicepack filename"})
+			return
+		}
+		if len(files) >= maxVoicepackFiles || hdr.Size < 0 || hdr.Size > maxVoicepackFileBytes {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "voicepack archive too large"})
+			return
+		}
+		totalBytes += hdr.Size
+		if totalBytes > maxVoicepackArchiveBytes {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "voicepack archive too large"})
+			return
+		}
+		dst := filepath.Join(tmpDir, name)
+		f, err := os.OpenFile(dst, os.O_CREATE|os.O_WRONLY|os.O_EXCL, 0o644)
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+			return
+		}
+		written, copyErr := io.Copy(f, io.LimitReader(tr, maxVoicepackFileBytes+1))
+		closeErr := f.Close()
+		if copyErr != nil || closeErr != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed writing voicepack file"})
+			return
+		}
+		if written != hdr.Size || written > maxVoicepackFileBytes {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "voicepack entry size mismatch"})
+			return
+		}
+		seen[name] = true
+		files = append(files, name)
+	}
+	if !seen["manifest.json"] {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "manifest.json is required"})
+		return
+	}
+	rawManifest, err := os.ReadFile(filepath.Join(tmpDir, "manifest.json"))
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	var manifest struct {
+		SpeakerID string `json:"speakerId"`
+	}
+	if err := json.Unmarshal(rawManifest, &manifest); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid manifest.json"})
+		return
+	}
+	if manifest.SpeakerID != "" && manifest.SpeakerID != speakerID {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "manifest speakerId mismatch"})
+		return
+	}
+
+	target := filepath.Join(root, speakerID+".voicepack")
+	backup := ""
+	if _, err := os.Stat(target); err == nil {
+		backup = target + ".bak-" + strconv.FormatInt(time.Now().UnixNano(), 10)
+		if err := os.Rename(target, backup); err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+			return
+		}
+	}
+	if err := os.Rename(tmpDir, target); err != nil {
+		if backup != "" {
+			_ = os.Rename(backup, target)
+		}
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	cleanup = false
+	if backup != "" {
+		_ = os.RemoveAll(backup)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":          true,
+		"speaker_id":  speakerID,
+		"files":       files,
+		"preview_url": "/family/v1/static/voicepacks/" + speakerID + ".voicepack/preview.wav",
+	})
 }
 
 func writeJSON(w http.ResponseWriter, code int, v any) {

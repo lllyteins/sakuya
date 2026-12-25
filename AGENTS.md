@@ -7,7 +7,7 @@ FamilyPocket：面向 iOS（Swift MLX + Flutter）与绿联 NAS（Go）的家庭
 
 1. **源码与测试为真源**：改动先看 `docs/architecture.md` 定位目标模块，保持最小改动与短直代码，不堆砌无意义抽象或过度防御。
 2. **严守端侧内存与存储不变量**：
-   - iOS 8 GB 内存互斥槽位（`Qwen3.5-4B` / `Gemma 4 E4B` / `FLUX.2 klein` 不叠加），不打入模型权重到 IPA（`< 45 MB`）。
+   - iOS 8 GB 内存互斥槽位（`Qwen3.5-4B` / `Gemma 4 E2B` / `FLUX.2 klein` 不叠加），不打入模型权重到 IPA（`< 45 MB`）。
    - 严禁记录/提交任何密钥、设备 Token、`DEEPSEEK_API_KEY`；诊断日志走 `RingLogStore`（`2×5MB` 入口脱敏）。
    - 禁手改生成物（`app/lib/l10n/gen/`、`brand_glyph.g.dart` 等）。
 3. **新增 iOS 通道**：所有 `dsh/*` 通道须在 `app/ios/Runner/DshPlugin.swift` 注册并同步 `tooling/ios/CHANNEL_COVERAGE.md`，通过 `tooling/ios/test-channel-contract.py`。

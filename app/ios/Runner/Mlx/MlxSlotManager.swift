@@ -7,7 +7,7 @@ import MLX
 enum BrainSlot: String, CaseIterable {
   case none = "none"
   case qwen35_4b = "qwen35_4b"
-  case gemma4_e4b = "gemma4_e4b"
+  case gemma4_e2b = "gemma4_e2b"
   case flux2_klein = "flux2_klein"
 
   /// Approximate resident footprint in MB on 8 GB A18/A18 Pro.
@@ -15,7 +15,7 @@ enum BrainSlot: String, CaseIterable {
     switch self {
     case .none: return 0
     case .qwen35_4b: return 2500
-    case .gemma4_e4b: return 3200
+    case .gemma4_e2b: return 3550
     case .flux2_klein: return 2900
     }
   }

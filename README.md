@@ -8,7 +8,7 @@
 
 - **无本机 NodeMobile 引擎的轻量 iOS 客户端（`< 45 MB` IPA）**：彻底移除移动端 NodeMobile/iSH 包袱，模型权重统一由家里 NAS 按需拉取，不打入 IPA。
 - **原生 Swift MLX 端侧多模态内核**：
-  - `MlxSlotManager` 8 GB 统一内存互斥槽位调度（`Qwen3.5-4B` 日常助手 / `Gemma 4 E4B` 酒馆 / `FLUX.2 [klein] 4B` 本地生图）+ `loading_guard` 崩溃熔断 + 退后台 30 秒自动卸模。
+  - `MlxSlotManager` 8 GB 统一内存互斥槽位调度（`Qwen3.5-4B` 日常助手 / `Gemma 4 E2B` 酒馆 / `FLUX.2 [klein] 4B` 本地生图）+ `loading_guard` 崩溃熔断 + 退后台 30 秒自动卸模。
   - `MlxLoopbackServer` 进程内 `127.0.0.1` OpenAI/Anthropic SSE 回环服务 + 静态前缀 `PromptCache` + 6-gram 复读截断。
   - `QuickCaptureIntent`（Action Button `<150ms` 纯内存环形缓冲抢先录音 + 夜间静默双震动）+ `Qwen3-ASR-0.6B` Token-ID Trie 动态热词偏置。
   - `Qwen3-TTS-12Hz-0.6B` 预编码 `.voicepack` 流式情感克隆朗读（`[emo:...|style:...]`、8 字首片即播、蓝牙断连毫秒静音）。

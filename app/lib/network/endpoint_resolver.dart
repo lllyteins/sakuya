@@ -19,9 +19,9 @@ class EndpointResolver {
   final Future<bool> Function(Uri uri) _probe;
 
   List<Uri> get candidates => [
-    if (mdnsDiscoveredUri != null) mdnsDiscoveredUri!,
-    if (staticLanUri != null) staticLanUri!,
-    if (tailscaleUri != null) tailscaleUri!,
+    ?mdnsDiscoveredUri,
+    ?staticLanUri,
+    ?tailscaleUri,
   ];
 
   Future<Uri?> resolve() async {

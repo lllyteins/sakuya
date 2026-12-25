@@ -1,9 +1,11 @@
 import 'dart:async';
+import 'dart:io';
 import 'dart:ui';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:path_provider/path_provider.dart';
 
 import 'app.dart';
 import 'desktop/local_computer.dart' show LocalComputerController, localHostProvider, thisComputerOverrides;
@@ -13,6 +15,10 @@ import 'desktop/ui/window_controls.dart' show windowControlsProvider;
 import 'desktop/window.dart';
 import 'dev/frame_probe.dart';
 import 'diagnostics/app_error_log.dart';
+import 'diagnostics/ring_log_store.dart';
+import 'family_kb/family_kb_store.dart';
+import 'family_kb/family_providers.dart';
+import 'family_kb/media_lru_cache.dart';
 import 'feel/feel.dart';
 import 'launch/launch_state.dart';
 import 'links/page_links.dart' show registerPageLink, tavernPageLink;
@@ -33,6 +39,24 @@ Future<void> _startApp([List<String> args = const []]) async {
   if (!frameProbeEnabled) SteadyFrameBinding();
   WidgetsFlutterBinding.ensureInitialized();
   appErrorCapture.install();
+  // Wire persistent 2x5MB rotating diagnostic logs and on-disk FamilyPocket SQLite KB.
+  Directory? supportDir;
+  try {
+    supportDir = await getApplicationSupportDirectory();
+    appErrorLog.configureRingLog(RingLogStore(directory: Directory('${supportDir.path}/logs')));
+  } catch (_) {
+    // Fallback to in-memory providers when running without platform path_provider plugin.
+  }
+  final familyOverrides = [
+    if (supportDir != null) ...[
+      familyKbStoreProvider.overrideWith((ref) {
+        final store = FamilyKbStore.open('${supportDir!.path}/family_kb.sqlite');
+        ref.onDispose(store.close);
+        return store;
+      }),
+      mediaLruCacheProvider.overrideWithValue(MediaLruCache(directory: Directory('${supportDir.path}/media_lru'))),
+    ],
+  ];
   // The first frame is already in the chosen language (设置 → 语言), and is the launch
   // window's own picture (启动画面, lib/launch/launch_state.dart).
   // Preload language, launch frame, local paths, and startup agent so frame 1
@@ -57,7 +81,7 @@ Future<void> _startApp([List<String> args = const []]) async {
     // No system bars to colour; the window is set up (frameless, remembered place, tray) first.
     await DesktopWindow.instance.init(startMinimized: args.contains('--minimized'));
     final container = ProviderContainer(
-      overrides: [...thisComputerOverrides(), windowControlsProvider.overrideWithValue(DesktopWindow.instance)],
+      overrides: [...familyOverrides, ...thisComputerOverrides(), windowControlsProvider.overrideWithValue(DesktopWindow.instance)],
     );
     DesktopWindow.instance.onBeforeQuit = () => container.exists(thisComputerProvider)
         ? (container.read(thisComputerProvider.notifier) as LocalComputerController).stopForQuit()
@@ -66,7 +90,7 @@ Future<void> _startApp([List<String> args = const []]) async {
   } else {
     SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
     SystemChrome.setSystemUIOverlayStyle(dshSystemOverlay(PlatformDispatcher.instance.platformBrightness));
-    runApp(const ProviderScope(child: DshApp()));
+    runApp(ProviderScope(overrides: familyOverrides, child: const DshApp()));
   }
   _scheduleDeferredWarmup();
 }

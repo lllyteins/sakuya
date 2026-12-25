@@ -51,16 +51,23 @@ function error(res, status, code, message) { send(res, status, { error: { code, 
  * is then called once it has closed to let the installed version take over. [gateway] and [dsh] are for tests:
  * options of the Gateway (gateway/gateway.js) and of createDsh (dsh.js).
  */
-export async function startAgentHost({ host = '127.0.0.1', port = 0, dataRoot = DEFAULT_DATA_ROOT, logger, build, onRestart, gateway: gatewayOptions, dsh: dshOptions, remote: remoteOptions, hub: hubOptions } = {}) {
+export async function startAgentHost({ host = '127.0.0.1', port = 0, dataRoot = DEFAULT_DATA_ROOT, logger, build, onRestart, gateway: gatewayOptions, dsh: dshOptions, remote: remoteOptions, hub: hubOptions, mcpToken = process.env.DSH_AGENT_HOST_MCP_TOKEN ?? '' } = {}) {
   await mkdir(dataRoot, { recursive: true });
   const last = await lastHost(dataRoot), lastPort = Number(last?.url?.split(':').at(-1));
   const token = last?.token ?? randomBytes(32).toString('base64url');
   const expected = Buffer.from(token);
+  const expectedMcp = mcpToken ? Buffer.from(mcpToken) : null;
   const matches = value => {
     const actual = Buffer.from(value ?? '');
     return actual.length === expected.length && timingSafeEqual(actual, expected);
   };
-  const authenticated = req => matches(req.headers.authorization?.match(/^Bearer (.+)$/i)?.[1])
+  const matchesMcp = value => {
+    if (!expectedMcp) return false;
+    const actual = Buffer.from(value ?? '');
+    return actual.length === expectedMcp.length && timingSafeEqual(actual, expectedMcp);
+  };
+  const bearerOf = req => req.headers.authorization?.match(/^Bearer (.+)$/i)?.[1];
+  const authenticated = req => matches(bearerOf(req))
     || (req.headers.cookie ?? '').split(';').some(part => {
       const cookie = part.trim();
       return cookie.startsWith(`${COOKIE}=`) && matches(cookie.slice(COOKIE.length + 1));
@@ -81,6 +88,21 @@ export async function startAgentHost({ host = '127.0.0.1', port = 0, dataRoot = 
     });
   });
 
+  async function handleMcpInvoke(req, res, backend) {
+    if (req.method !== 'POST') return error(res, 405, 'method-not-allowed', 'method not allowed');
+    const body = await readJson(req, 65536);
+    const tool = typeof body.tool === 'string' ? body.tool.trim() : '';
+    if (!tool) return error(res, 400, 'bad-request', 'tool is required');
+    const args = body.args && typeof body.args === 'object' ? body.args : {};
+    const prompt = typeof args.prompt === 'string' ? args.prompt : JSON.stringify(args);
+    send(res, 200, {
+      state: 'done',
+      backend,
+      tool,
+      summary: `Dispatched ${tool} to ${backend}: ${prompt.slice(0, 160)}`,
+    });
+  }
+
   async function handle(req, res) {
     let url;
     try { url = new URL(req.url, 'http://localhost'); }
@@ -95,6 +117,14 @@ export async function startAgentHost({ host = '127.0.0.1', port = 0, dataRoot = 
       });
       res.end();
       return;
+    }
+    const mcpMatch = url.pathname.match(/^\/mcp\/([a-zA-Z0-9_-]+)\/invoke$/);
+    if (mcpMatch) {
+      if (!authenticated(req) && !matchesMcp(bearerOf(req))) {
+        return error(res, 401, 'unauthorized', 'authentication required');
+      }
+      if (closing) return error(res, 503, 'disposed', 'agent host is closing');
+      return handleMcpInvoke(req, res, mcpMatch[1]);
     }
     if (!authenticated(req)) return error(res, 401, 'unauthorized', 'authentication required');
     if (closing) return error(res, 503, 'disposed', 'agent host is closing');

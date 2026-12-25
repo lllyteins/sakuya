@@ -1,13 +1,13 @@
 module github.com/familypocket/nas-hub
 
-go 1.26.0
+go 1.24.0
 
 require (
-	github.com/charmbracelet/bubbletea v1.3.11
+	github.com/charmbracelet/bubbletea v1.3.6
 	github.com/charmbracelet/lipgloss v1.1.0
-	github.com/klauspost/compress v1.21.0
+	github.com/klauspost/compress v1.18.0
 	gopkg.in/yaml.v3 v3.0.1
-	modernc.org/sqlite v1.64.0
+	modernc.org/sqlite v1.37.0
 )
 
 require (
@@ -30,9 +30,11 @@ require (
 	github.com/remyoudompheng/bigfft v0.0.0-20230129092748-24d4a6f8daec // indirect
 	github.com/rivo/uniseg v0.4.7 // indirect
 	github.com/xo/terminfo v0.0.0-20220910002029-abceb7e1c41e // indirect
-	golang.org/x/sys v0.49.0 // indirect
+	golang.org/x/exp v0.0.0-20250620022241-b7579e27df2b // indirect
+	golang.org/x/sync v0.15.0 // indirect
+	golang.org/x/sys v0.33.0 // indirect
 	golang.org/x/text v0.3.8 // indirect
-	modernc.org/libc v1.80.1 // indirect
+	modernc.org/libc v1.66.7 // indirect
 	modernc.org/mathutil v1.7.1 // indirect
 	modernc.org/memory v1.12.1 // indirect
 )

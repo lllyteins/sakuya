@@ -3,6 +3,8 @@
 // sprite or her Live2D figure's feeling) ahead of what the words suggest,
 // and is never shown as text.
 
+import '../speech/read_aloud.dart' show stripEmotionDirective;
+
 final _marker = RegExp(
   r'[ \t]*[\[【]\s*(?:表情|情绪|expression|emotion)\s*[:：]\s*([^\]】\n]{1,32}?)\s*[\]】]',
   caseSensitive: false,
@@ -14,11 +16,12 @@ String? tavernMarkerIn(String text) {
   return value == null || value.isEmpty ? null : value;
 }
 
-/// [text] without its markers; a line that was only a marker goes, and
-/// paragraphs keep their spacing.
+/// [text] without its markers or hidden `[emo:...]` TTS headers; a line that was
+/// only a marker goes, and paragraphs keep their spacing.
 String tavernStripMarkers(String text) {
-  if (!_marker.hasMatch(text)) return text;
-  return text
+  final withoutEmo = stripEmotionDirective(text);
+  if (!_marker.hasMatch(withoutEmo)) return withoutEmo;
+  return withoutEmo
       .split('\n')
       .map((line) => (line, line.replaceAll(_marker, '')))
       .where((l) => !(l.$2.trim().isEmpty && l.$1.trim().isNotEmpty))

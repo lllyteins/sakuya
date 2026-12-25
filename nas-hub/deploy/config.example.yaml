@@ -1,0 +1,30 @@
+server:
+  listen_addr: "0.0.0.0:8090"
+  mdns_service: "_familyai._tcp"
+  auth_tokens:
+    dev_husband: "${HUSBAND_DEVICE_TOKEN}"
+    dev_wife: "${WIFE_DEVICE_TOKEN}"
+
+storage:
+  # Point both to the same dir and set coalesce_writes_single_disk: true on single-HDD setups.
+  hot_ssd_dir: "/volume_ssd/family_ai/hot"
+  cold_hdd_dir: "/volume_hdd/family_ai/archive"
+  models_static_dir: "/volume_hdd/family_ai/models"
+  coalesce_writes_single_disk: false
+  daily_cold_flush_cron: "30 3 * * *"
+
+deepseek:
+  base_url: "https://api.deepseek.com/anthropic"
+  api_key: "${DEEPSEEK_API_KEY}"
+  distill_model: "deepseek-flash"
+  distill_cron: "15 3 * * *"
+
+mcp_upstreams:
+  - id: "agy"
+    endpoint: "http://127.0.0.1:7890/mcp/agy"
+    default_delivery: "nas_queueable"
+    enabled: true
+  - id: "baby_album"
+    endpoint: "http://baby-album-app:3000/mcp"
+    default_delivery: "nas_queueable"
+    enabled: false

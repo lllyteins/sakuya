@@ -102,6 +102,8 @@ flowchart TB
 | `infra/forum/` | Discourse 社区部署配置与主题 | `infra/forum/containers/app.yml` |
 | `tooling/` | 跨端打包、热重载、发布、三端门禁、鲸屿 3D 构建、文档检查与手机评测工具 | `tooling/build-apk.sh`、`tooling/build-desktop.ps1`、`tooling/build-desktop-linux.sh`、`tooling/dev-run.sh`、`tooling/ios/`、`tooling/ohos/`、`tooling/whale-island/` |
 | `docs/` | 架构地图（本文）、设计规范、用户指南、插件/宠物/Live2D 指南、发版说明 | `docs/architecture.md`、`docs/release.md`（详见 §5） |
+| `nas-hub/` | 绿联 NAS 轻量 Go 家庭知识与同步中枢（`family-hub` + `familyctl` + Docker 编排） | `nas-hub/cmd/family-hub/main.go`、`nas-hub/cmd/familyctl/main.go`、`nas-hub/deploy/docker-compose.yml` |
+| `bakery/` | Mac 离线重算力烘焙脚本（微信冷启动、`.voicepack` 预编码、`FLUX.2 klein` 剪枝、人脸锚点） | `bakery/wechat_coldstart.py`、`bakery/encode_voicepack.py`、`bakery/prune_flux2_klein.py`、`bakery/extract_face_anchors.py` |
 | `.github/workflows/` | 通用 CI、三端与桌面构建、发布与门禁工作流 | `.github/workflows/ci.yml`、`.github/workflows/desktop-linux.yml`、`.github/workflows/desktop-macos.yml`、`.github/workflows/pr-gate.yml` |
 | `.agents/skills/` | 内部流程技能（`pr` / `review` / `audit` / `bug` / `vuln-check` / `flutter-motion`） | `.agents/skills/review/SKILL.md` |
 

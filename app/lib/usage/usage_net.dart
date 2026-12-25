@@ -6,7 +6,6 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
-import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 
 import '../state/app_info.dart';
@@ -20,8 +19,8 @@ const _endpointOverride = String.fromEnvironment('DSH_USAGE_ENDPOINT');
 /// Loopback placeholder: external anonymous telemetry reporting is permanently disabled in FamilyPocket.
 final defaultUsageEndpoint = Uri.parse('http://127.0.0.1:9/usage-disabled');
 
-/// [defaultUsageEndpoint], or the build's override when it is usable.
-Uri get usageEndpoint => usageEndpointFrom(_endpointOverride) ?? defaultUsageEndpoint;
+/// [defaultUsageEndpoint] when telemetry is disabled; override honored only when [UsageBuild.active] is enabled in tests.
+Uri get usageEndpoint => UsageBuild.active ? (usageEndpointFrom(_endpointOverride) ?? defaultUsageEndpoint) : defaultUsageEndpoint;
 
 Uri? get usageV4Endpoint {
   final endpoint = usageEndpoint;

@@ -6,6 +6,7 @@ import 'package:flutter/foundation.dart';
 
 import 'diagnostics_channel.dart';
 import 'redact.dart';
+import 'ring_log_store.dart';
 
 enum AppErrorSource { flutter, platform, session }
 
@@ -31,8 +32,11 @@ class AppErrorRecord {
 /// synchronous and in memory; content-free persistence is queued separately.
 /// No connection/provider reads or synchronous IO happen in an error handler.
 class AppErrorLog {
-  AppErrorLog({DateTime Function()? clock, this._diagnostics = const DiagnosticsChannel()})
-    : _clock = clock ?? DateTime.now;
+  AppErrorLog({
+    DateTime Function()? clock,
+    this._diagnostics = const DiagnosticsChannel(),
+    this._ringLog,
+  }) : _clock = clock ?? DateTime.now;
 
   static const maxRecords = 40;
   static const maxMessageLength = 4000;
@@ -41,6 +45,7 @@ class AppErrorLog {
 
   final DateTime Function() _clock;
   final DiagnosticsChannel _diagnostics;
+  final RingLogStore? _ringLog;
   final ValueNotifier<int> revision = ValueNotifier(0);
   bool _notificationPending = false;
   bool _notifying = false;
@@ -63,6 +68,7 @@ class AppErrorLog {
       );
       if (_records.length == maxRecords) _records.removeFirst();
       _records.addLast(record);
+      _ringLog?.append(source.name, '${error.runtimeType}: ${record.message}', now: record.at);
       _changed();
       unawaited(_persist(record, error));
     } catch (_) {

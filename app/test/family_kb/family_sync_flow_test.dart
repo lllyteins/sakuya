@@ -168,8 +168,12 @@ void main() {
       wrongTerm: '波特姆斯',
       correctTerm: 'botmux',
       correctPinyinNorm: 'botmux',
+      deviceId: 'dev_husband',
+      nowMs: now.millisecondsSinceEpoch,
     );
     expect(store.nearHomophoneHints('给波特姆斯发消息', 'botemusi').first, contains('botmux'));
+    final lexFixEvents = store.unackedEvents('dev_husband').where((e) => e['kind'] == 'lexicon_fix').toList();
+    expect(lexFixEvents, hasLength(1));
   });
 
   test('3-scope family memory rules, Top-K MCP selection, and DeepSeek thinking strip', () {

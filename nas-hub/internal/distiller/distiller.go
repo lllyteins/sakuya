@@ -255,9 +255,23 @@ Set "expires_at_ms" for short-lived items (pickup codes, one-off errands).`
 			Type string `json:"type"`
 			Text string `json:"text"`
 		} `json:"content"`
+		Usage struct {
+			InputTokens  int64 `json:"input_tokens"`
+			OutputTokens int64 `json:"output_tokens"`
+		} `json:"usage"`
 	}
 	if err := json.NewDecoder(resp.Body).Decode(&anthropicResp); err != nil {
 		return DistillOutput{}, err
+	}
+	if anthropicResp.Usage.InputTokens > 0 || anthropicResp.Usage.OutputTokens > 0 {
+		cost := (float64(anthropicResp.Usage.InputTokens)*0.14 + float64(anthropicResp.Usage.OutputTokens)*0.28) / 1_000_000.0
+		_ = d.store.WithWriteTx(ctx, func(tx *sql.Tx) error {
+			_, err := tx.ExecContext(ctx, `
+				INSERT INTO billing_logs(model, input_tokens, output_tokens, cost_usd, created_at_ms)
+				VALUES (?, ?, ?, ?, ?)`,
+				d.cfg.DistillModel, anthropicResp.Usage.InputTokens, anthropicResp.Usage.OutputTokens, cost, time.Now().UnixMilli())
+			return err
+		})
 	}
 	var rawText string
 	for _, blk := range anthropicResp.Content {

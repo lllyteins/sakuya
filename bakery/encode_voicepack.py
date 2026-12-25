@@ -15,7 +15,7 @@ TARGET_SAMPLE_RATE = 24000
 
 
 def validate_wav(path: Path) -> tuple[int, float]:
-    """Validate WAV duration <= 4.5s and mono PCM; return (sample_rate, duration_sec)."""
+    """Validate WAV is 24kHz mono PCM with duration in (0.5s, 4.5s]."""
     with wave.open(str(path), "rb") as wf:
         channels = wf.getnchannels()
         sr = wf.getframerate()
@@ -23,6 +23,8 @@ def validate_wav(path: Path) -> tuple[int, float]:
         dur = frames / float(sr)
     if channels != 1:
         raise ValueError(f"{path.name}: expected mono (1 ch), got {channels}")
+    if sr != TARGET_SAMPLE_RATE:
+        raise ValueError(f"{path.name}: expected {TARGET_SAMPLE_RATE} Hz, got {sr} Hz")
     if dur <= 0.5 or dur > MAX_DURATION_SEC:
         raise ValueError(f"{path.name}: duration {dur:.2f}s outside (0.5s, {MAX_DURATION_SEC}s]")
     return sr, dur
@@ -31,6 +33,12 @@ def validate_wav(path: Path) -> tuple[int, float]:
 def build_voicepack(input_dir: Path, output_dir: Path, speaker_id: str, display_name: str, dry_run: bool = False) -> Path:
     vp_dir = output_dir / f"{speaker_id}.voicepack"
     vp_dir.mkdir(parents=True, exist_ok=True)
+
+    model = None
+    if not dry_run:
+        from mlx_audio.tts.utils import load_model  # type: ignore
+
+        model = load_model("mlx-community/Qwen3-TTS-12Hz-0.6B-Base-5bit")
 
     emotions_found: list[str] = []
     for emo in REQUIRED_EMOTIONS:
@@ -42,11 +50,14 @@ def build_voicepack(input_dir: Path, output_dir: Path, speaker_id: str, display_
 
         out_tensor = vp_dir / f"{emo}.safetensors"
         if dry_run:
-            # Minimal valid safetensors header (empty tensor map) for CI/format checks.
             header = json.dumps({"emotion": {"dtype": "F32", "shape": [1], "data_offsets": [0, 4]}}).encode("utf-8")
             out_tensor.write_bytes(struct.pack("<Q", len(header)) + header + struct.pack("<f", 0.0))
         else:
-            _encode_with_mlx_qwen3_tts(wav_path, out_tensor)
+            _encode_with_mlx_qwen3_tts(model, wav_path, out_tensor)
+
+    # Export neutral reference as preview.wav for the NAS :8090 audition micro-page.
+    neutral_wav = input_dir / "neutral.wav"
+    (vp_dir / "preview.wav").write_bytes(neutral_wav.read_bytes())
 
     manifest = {
         "speakerId": speaker_id,
@@ -59,13 +70,10 @@ def build_voicepack(input_dir: Path, output_dir: Path, speaker_id: str, display_
     return vp_dir
 
 
-def _encode_with_mlx_qwen3_tts(wav_path: Path, out_safetensors: Path) -> None:
-    # Lazy import so non-Apple-Silicon hosts can still run validation & unit tests.
+def _encode_with_mlx_qwen3_tts(model: object, wav_path: Path, out_safetensors: Path) -> None:
     import mlx.core as mx  # type: ignore
-    from mlx_audio.tts.utils import load_model  # type: ignore
 
-    model = load_model("mlx-community/Qwen3-TTS-12Hz-0.6B-Base-5bit")
-    cond = model.encode_reference_audio(str(wav_path))
+    cond = model.encode_reference_audio(str(wav_path))  # type: ignore[attr-defined]
     mx.save_safetensors(str(out_safetensors), cond)
 
 

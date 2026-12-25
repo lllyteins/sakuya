@@ -260,8 +260,109 @@ func (m tuiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 }
 
 func (m tuiModel) View() string {
-	header := titleStyle.Render("familyctl") + "  [" + strings.Join(tabs, " | ") + "]  (←/→ switch, q quit)\n\n"
-	return header + renderDoctorPanel(context.Background(), m.cfg, m.store, false) + "\n"
+	ctx := context.Background()
+	var tabBar []string
+	for i, name := range tabs {
+		if i == m.tab {
+			tabBar = append(tabBar, okStyle.Render("["+name+"]"))
+		} else {
+			tabBar = append(tabBar, name)
+		}
+	}
+	header := titleStyle.Render("familyctl") + "  " + strings.Join(tabBar, " | ") + "  (←/→ switch, q quit)\n\n"
+	var body string
+	switch tabs[m.tab] {
+	case "doctor":
+		body = renderDoctorPanel(ctx, m.cfg, m.store, false)
+	case "kb":
+		body = boxStyle.Render(renderKBList(ctx, m.store))
+	case "lexicon":
+		body = boxStyle.Render(renderLexiconList(ctx, m.store))
+	case "mcp":
+		body = boxStyle.Render(renderMCPList(ctx, m.store))
+	case "dist":
+		body = boxStyle.Render(renderDistList(ctx, m.store))
+	}
+	return header + body + "\n"
+}
+
+func renderKBList(ctx context.Context, store *storage.Store) string {
+	rows, err := store.DB.QueryContext(ctx, `SELECT card_id, scope, status, title FROM memory_cards ORDER BY updated_at_ms DESC LIMIT 20`)
+	if err != nil {
+		return "kb query error"
+	}
+	defer rows.Close()
+	var lines []string
+	for rows.Next() {
+		var id, scope, status, title string
+		if rows.Scan(&id, &scope, &status, &title) == nil {
+			lines = append(lines, fmt.Sprintf("[%s] %-12s %-7s %s", id, scope, status, title))
+		}
+	}
+	if len(lines) == 0 {
+		return "Knowledge Base: (empty)"
+	}
+	return strings.Join(lines, "\n")
+}
+
+func renderLexiconList(ctx context.Context, store *storage.Store) string {
+	rows, err := store.DB.QueryContext(ctx, `SELECT term, scope, pinyin_norm, hit_count FROM lexicon_entries ORDER BY hit_count DESC LIMIT 20`)
+	if err != nil {
+		return "lexicon query error"
+	}
+	defer rows.Close()
+	var lines []string
+	for rows.Next() {
+		var term, scope, pinyin string
+		var hits int
+		if rows.Scan(&term, &scope, &pinyin, &hits) == nil {
+			lines = append(lines, fmt.Sprintf("%-18s %-12s %-14s hits=%d", term, scope, pinyin, hits))
+		}
+	}
+	if len(lines) == 0 {
+		return "Lexicon: (empty)"
+	}
+	return strings.Join(lines, "\n")
+}
+
+func renderMCPList(ctx context.Context, store *storage.Store) string {
+	rows, err := store.DB.QueryContext(ctx, `SELECT tool_name, server_id, delivery_mode, enabled FROM mcp_tools_catalog ORDER BY tool_name`)
+	if err != nil {
+		return "mcp query error"
+	}
+	defer rows.Close()
+	var lines []string
+	for rows.Next() {
+		var name, srv, mode string
+		var en int
+		if rows.Scan(&name, &srv, &mode, &en) == nil {
+			lines = append(lines, fmt.Sprintf("%-30s %-10s %-14s enabled=%d", name, srv, mode, en))
+		}
+	}
+	if len(lines) == 0 {
+		return "MCP Catalog: (empty)"
+	}
+	return strings.Join(lines, "\n")
+}
+
+func renderDistList(ctx context.Context, store *storage.Store) string {
+	rows, err := store.DB.QueryContext(ctx, `SELECT asset_id, device_id, auto_sync FROM dist_targets ORDER BY asset_id, device_id`)
+	if err != nil {
+		return "dist query error"
+	}
+	defer rows.Close()
+	var lines []string
+	for rows.Next() {
+		var a, d string
+		var on int
+		if rows.Scan(&a, &d, &on) == nil {
+			lines = append(lines, fmt.Sprintf("%-26s %-12s auto_sync=%d", a, d, on))
+		}
+	}
+	if len(lines) == 0 {
+		return "Dist Targets: (empty)"
+	}
+	return strings.Join(lines, "\n")
 }
 
 func runInteractiveTUI(cfg *config.Config, store *storage.Store) {

@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"flag"
+	"fmt"
 	"log"
 	"net/http"
 	"os"
@@ -74,11 +75,15 @@ func main() {
 	}
 }
 
-// runMaintenanceLoop handles nightly 03:15 distill, 03:25 GC, 03:30 cold HDD flush,
-// and optional 15-minute single-disk write coalescing checkpoint.
+// runMaintenanceLoop handles nightly distill, GC, cold HDD flush (using configured cron
+// minute/hour with a >= daily latch so slow MCP calls never skip a run), and optional
+// 15-minute single-disk write coalescing checkpoint.
 func runMaintenanceLoop(ctx context.Context, cfg *config.Config, store *storage.Store, feed *syncfeed.Service, dist *distiller.Distiller, gate *mcpgate.Gate) {
 	ticker := time.NewTicker(1 * time.Minute)
 	defer ticker.Stop()
+
+	distillH, distillM := parseCronHourMin(cfg.DeepSeek.DistillCron, 3, 15)
+	flushH, flushM := parseCronHourMin(cfg.Storage.DailyColdFlushCron, 3, 30)
 
 	var lastDistillDay, lastGCDay, lastFlushDay string
 	var lastCoalesce time.Time
@@ -89,6 +94,7 @@ func runMaintenanceLoop(ctx context.Context, cfg *config.Config, store *storage.
 			return
 		case now := <-ticker.C:
 			day := now.Format("2006-01-02")
+			curMins := now.Hour()*60 + now.Minute()
 
 			if cfg.Storage.CoalesceWritesSingleDisk && time.Since(lastCoalesce) >= 15*time.Minute {
 				_ = store.CheckpointAndVacuum(ctx)
@@ -100,8 +106,8 @@ func runMaintenanceLoop(ctx context.Context, cfg *config.Config, store *storage.
 				_ = store.RecordError(ctx, "mcpgate", err.Error(), now.UnixMilli())
 			}
 
-			// 03:15 Nightly DeepSeek 09s memory distillation.
-			if now.Hour() == 3 && now.Minute() == 15 && lastDistillDay != day {
+			// Nightly DeepSeek 09s memory distillation (default 03:15).
+			if curMins >= distillH*60+distillM && lastDistillDay != day {
 				lastDistillDay = day
 				sinceMs := now.Add(-24 * time.Hour).UnixMilli()
 				nowMs := now.UnixMilli()
@@ -115,15 +121,15 @@ func runMaintenanceLoop(ctx context.Context, cfg *config.Config, store *storage.
 				}
 			}
 
-			// 03:25 Billing fold + acked L0 14-day trim.
-			if now.Hour() == 3 && now.Minute() == 25 && lastGCDay != day {
+			// Billing fold + acked L0 14-day trim (03:25).
+			if curMins >= 3*60+25 && lastGCDay != day {
 				lastGCDay = day
 				_, _ = store.FoldBillingOlderThan30Days(ctx, now)
 				_, _ = feed.TrimAckedRawEvents(ctx, now.AddDate(0, 0, -14).UnixMilli())
 			}
 
-			// 03:30 Cold HDD zstd flush + GFS snapshot pruning.
-			if now.Hour() == 3 && now.Minute() == 30 && lastFlushDay != day {
+			// Cold HDD zstd flush + GFS snapshot pruning (default 03:30).
+			if curMins >= flushH*60+flushM && lastFlushDay != day {
 				lastFlushDay = day
 				if _, err := store.ColdFlush(ctx, cfg.Storage.ColdHDDDir, now); err != nil {
 					_ = store.RecordError(ctx, "cold_flush", err.Error(), now.UnixMilli())
@@ -133,4 +139,12 @@ func runMaintenanceLoop(ctx context.Context, cfg *config.Config, store *storage.
 			}
 		}
 	}
+}
+
+func parseCronHourMin(expr string, defHour, defMin int) (int, int) {
+	var m, h int
+	if n, err := fmt.Sscanf(expr, "%d %d", &m, &h); err == nil && n == 2 && h >= 0 && h < 24 && m >= 0 && m < 60 {
+		return h, m
+	}
+	return defHour, defMin
 }

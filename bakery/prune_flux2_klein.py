@@ -35,22 +35,49 @@ def prune_config(cfg: dict) -> dict:
     return out
 
 
-def prune_model_dir(src_dir: Path, dst_dir: Path, bits: int = 4) -> None:
+def prune_index_json(index_data: dict) -> dict:
+    out = dict(index_data)
+    wm = out.get("weight_map")
+    if isinstance(wm, dict):
+        out["weight_map"] = {k: v for k, v in wm.items() if should_keep_weight(k)}
+    return out
+
+
+def prune_model_dir(src_dir: Path, dst_dir: Path, bits: int = 4, group_size: int = 64) -> None:
     dst_dir.mkdir(parents=True, exist_ok=True)
     cfg_path = src_dir / "config.json"
     if cfg_path.exists():
         cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
-        (dst_dir / "config.json").write_text(json.dumps(prune_config(cfg), indent=2), encoding="utf-8")
+        pruned_cfg = prune_config(cfg)
+        pruned_cfg["quantization"] = {"bits": bits, "group_size": group_size}
+        (dst_dir / "config.json").write_text(json.dumps(pruned_cfg, indent=2), encoding="utf-8")
+
+    idx_path = src_dir / "model.safetensors.index.json"
+    if idx_path.exists():
+        idx = json.loads(idx_path.read_text(encoding="utf-8"))
+        (dst_dir / "model.safetensors.index.json").write_text(
+            json.dumps(prune_index_json(idx), indent=2), encoding="utf-8"
+        )
 
     # Lazy import MLX so unit tests work on Linux without Apple Silicon.
     import mlx.core as mx  # type: ignore
 
     for sf in sorted(src_dir.glob("*.safetensors")):
         weights = mx.load(str(sf))
-        kept = {k: v for k, v in weights.items() if should_keep_weight(k)}
+        kept = {}
+        for k, v in weights.items():
+            if not should_keep_weight(k):
+                continue
+            if bits in (4, 8) and getattr(v, "ndim", 0) == 2 and v.shape[-1] % group_size == 0:
+                wq, scales, biases = mx.quantize(v, group_size=group_size, bits=bits)
+                kept[k] = wq
+                kept[k.replace(".weight", ".scales")] = scales
+                kept[k.replace(".weight", ".biases")] = biases
+            else:
+                kept[k] = v
         mx.save_safetensors(str(dst_dir / sf.name), kept)
 
-    print(f"Pruned FLUX.2 klein text encoder -> {dst_dir} (layers=0..{MAX_KEPT_LAYER}, bits={bits})")
+    print(f"Pruned & quantized FLUX.2 klein text encoder -> {dst_dir} (layers=0..{MAX_KEPT_LAYER}, bits={bits})")
 
 
 def main() -> None:

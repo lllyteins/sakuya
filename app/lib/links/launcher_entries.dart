@@ -36,6 +36,11 @@ sealed class LauncherEntry {
     return switch (raw['kind']) {
       'new' => NewChatEntry(text: text),
       'voice' => NewChatEntry(voice: true, text: text),
+      'quick_capture' => NewChatEntry(
+        voice: true,
+        text: text,
+        captureId: raw['captureId'] is String ? raw['captureId'] as String : null,
+      ),
       'companion_assistant' => CompanionAssistantEntry(
         page: raw['page'] is String ? raw['page'] as String : null,
         returnToApp: raw['returnToApp'] == true,
@@ -74,11 +79,14 @@ sealed class LauncherEntry {
 
 /// A new conversation; [voice] starts dictation in its composer.
 class NewChatEntry extends LauncherEntry {
-  const NewChatEntry({this.voice = false, this.text = ''});
+  const NewChatEntry({this.voice = false, this.text = '', this.captureId});
 
   final String text;
 
   final bool voice;
+
+  /// Non-null when launched from Action Button `QuickCaptureIntent` with RingAudioBuffer active.
+  final String? captureId;
 }
 
 /// The Android digital assistant opened the room, optionally with a system Assist snapshot.

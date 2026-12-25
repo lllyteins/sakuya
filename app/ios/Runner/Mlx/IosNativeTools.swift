@@ -31,6 +31,31 @@ final class IosNativeTools {
     }
   }
 
+  func createCalendarEvent(title: String, startAtMs: Int64, endAtMs: Int64, completion: @escaping (Bool, String) -> Void) {
+    eventStore.requestFullAccessToEvents { [weak self] granted, error in
+      guard granted, let self else {
+        completion(false, error?.localizedDescription ?? "calendar_permission_denied")
+        return
+      }
+      let ev = EKEvent(eventStore: self.eventStore)
+      ev.title = title
+      ev.startDate = Date(timeIntervalSince1970: TimeInterval(startAtMs) / 1000.0)
+      ev.endDate = Date(timeIntervalSince1970: TimeInterval(endAtMs) / 1000.0)
+      ev.calendar = self.eventStore.defaultCalendarForNewEvents
+      do {
+        try self.eventStore.save(ev, span: .thisEvent, commit: true)
+        completion(true, ev.eventIdentifier ?? "")
+      } catch {
+        completion(false, error.localizedDescription)
+      }
+    }
+  }
+
+  func scheduleAlarm(title: String, fireAtMs: Int64, completion: @escaping (Bool, String) -> Void) {
+    // Fallback to an EventKit timed reminder alarm on iOS < 26 where AlarmKit is unavailable.
+    createReminder(title: title, dueAtMs: fireAtMs, completion: completion)
+  }
+
   func runShortcut(name: String, input: String?) -> Bool {
     var comps = URLComponents(string: "shortcuts://run-shortcut")
     var items = [URLQueryItem(name: "name", value: name)]

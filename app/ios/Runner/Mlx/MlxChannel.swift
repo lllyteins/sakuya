@@ -1,3 +1,4 @@
+import BackgroundTasks
 import Flutter
 import Foundation
 
@@ -6,12 +7,14 @@ final class MlxChannel: NSObject, FlutterStreamHandler {
   private let methods: FlutterMethodChannel
   private let events: FlutterEventChannel
   private var sink: FlutterEventSink?
+  private static var nightlySyncRegistered = false
 
   init(messenger: any FlutterBinaryMessenger) {
     methods = FlutterMethodChannel(name: "dsh/mlx", binaryMessenger: messenger)
     events = FlutterEventChannel(name: "dsh/mlx/events", binaryMessenger: messenger)
     super.init()
     events.setStreamHandler(self)
+    registerNightlySyncTask()
 
     MlxSlotManager.shared.onSlotEvicted = { [weak self] reason in
       self?.emit(["type": "slot_evicted", "reason": reason])
@@ -25,6 +28,16 @@ final class MlxChannel: NSObject, FlutterStreamHandler {
 
     methods.setMethodCallHandler { [weak self] call, result in
       self?.handle(call, result: result)
+    }
+  }
+
+  private func registerNightlySyncTask() {
+    guard !Self.nightlySyncRegistered, let bundleId = Bundle.main.bundleIdentifier else { return }
+    Self.nightlySyncRegistered = true
+    let taskId = "\(bundleId).nightly-sync"
+    BGTaskScheduler.shared.register(forTaskWithIdentifier: taskId, using: nil) { [weak self] task in
+      self?.emit(["type": "nightly_sync_due"])
+      task.setTaskCompleted(success: true)
     }
   }
 
@@ -148,6 +161,34 @@ final class MlxChannel: NSObject, FlutterStreamHandler {
         resp["detectedPersons"] = CoreMlEmbedFace.shared.detectFaces(imagePath: imagePath)
       }
       result(resp)
+
+    case "runNativeTool":
+      let tool = (args["tool"] as? String) ?? ""
+      let title = (args["title"] as? String) ?? ""
+      switch tool {
+      case "ios_alarm":
+        let fireAtMs = (args["fireAtMs"] as? Int64) ?? Int64((args["fireAtMs"] as? Int) ?? 0)
+        IosNativeTools.shared.scheduleAlarm(title: title, fireAtMs: fireAtMs) { ok, detail in
+          onMain { result(["ok": ok, "detail": detail]) }
+        }
+      case "ios_schedule":
+        let startAtMs = (args["startAtMs"] as? Int64) ?? Int64((args["startAtMs"] as? Int) ?? 0)
+        let endAtMs = (args["endAtMs"] as? Int64) ?? Int64((args["endAtMs"] as? Int) ?? 0)
+        if endAtMs > startAtMs {
+          IosNativeTools.shared.createCalendarEvent(title: title, startAtMs: startAtMs, endAtMs: endAtMs) { ok, detail in
+            onMain { result(["ok": ok, "detail": detail]) }
+          }
+        } else {
+          IosNativeTools.shared.createReminder(title: title, dueAtMs: startAtMs > 0 ? startAtMs : nil) { ok, detail in
+            onMain { result(["ok": ok, "detail": detail]) }
+          }
+        }
+      case "ios_shortcut":
+        let ok = IosNativeTools.shared.runShortcut(name: title, input: args["input"] as? String)
+        result(["ok": ok])
+      default:
+        result(["ok": false, "detail": "unknown_tool"])
+      }
 
     default:
       result(FlutterMethodNotImplemented)

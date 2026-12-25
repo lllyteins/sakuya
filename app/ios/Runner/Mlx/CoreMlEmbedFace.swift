@@ -61,6 +61,18 @@ final class CoreMlEmbedFace {
     }
   }
 
+  func matchEmbedding(_ query: [Float], threshold: Float = 0.55) -> (personId: String, displayName: String, ageStageTag: String?, score: Float)? {
+    var best: (FaceAnchorRecord, Float)?
+    for anchor in anchors {
+      let score = Self.cosineSimilarity(query, anchor.embedding)
+      if score >= threshold && (best == nil || score > best!.1) {
+        best = (anchor, score)
+      }
+    }
+    guard let match = best else { return nil }
+    return (match.0.personId, match.0.displayName, match.0.ageStageTag, match.1)
+  }
+
   static func cosineSimilarity(_ a: [Float], _ b: [Float]) -> Float {
     guard a.count == b.count, !a.isEmpty else { return 0 }
     var dot: Float = 0

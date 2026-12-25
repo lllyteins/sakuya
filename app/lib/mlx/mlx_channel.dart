@@ -183,6 +183,28 @@ class MlxChannel {
     return _toStringMap(raw);
   }
 
+  static Future<Map<String, dynamic>> runNativeTool({
+    required String tool,
+    required String title,
+    int? fireAtMs,
+    int? startAtMs,
+    int? endAtMs,
+    String? input,
+  }) async {
+    final raw = await _methods.invokeMapMethod<Object?, Object?>(
+      'runNativeTool',
+      <String, Object?>{
+        'tool': tool,
+        'title': title,
+        'fireAtMs': ?fireAtMs,
+        'startAtMs': ?startAtMs,
+        'endAtMs': ?endAtMs,
+        'input': ?input,
+      },
+    );
+    return _toStringMap(raw);
+  }
+
   static Map<String, dynamic> _toStringMap(Map<Object?, Object?>? raw) {
     if (raw == null) return const {};
     return raw.map((k, v) => MapEntry(k.toString(), v));

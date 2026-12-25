@@ -183,13 +183,18 @@ class FamilyKbStore {
     );
   }
 
-  /// Layer 3 ASR feedback: captures user manual edit `{wrongTerm -> correctTerm}` and boosts lexicon weight.
+  /// Layer 3 ASR feedback: captures user manual edit `{wrongTerm -> correctTerm}`, boosts
+  /// local lexicon weight, and appends a `lexicon_fix` raw_event when [deviceId] is set so
+  /// NAS merges and distributes the correction to both spouses' phones.
   void recordLexiconCorrection({
     required String wrongTerm,
     required String correctTerm,
     required String correctPinyinNorm,
     String scope = 'real:family',
+    String? deviceId,
+    int? nowMs,
   }) {
+    final ts = nowMs ?? DateTime.now().millisecondsSinceEpoch;
     final existing = _db.select('SELECT wrong_aliases, logit_boost FROM lexicon_entries WHERE term = ?', [correctTerm]);
     final aliases = <String>{};
     var boost = 2.2;
@@ -207,6 +212,64 @@ class FamilyKbStore {
       scope: scope,
       wrongAliases: aliases.toList(),
       logitBoost: boost,
+      updatedAtMs: ts,
+    );
+    if (deviceId != null && deviceId.isNotEmpty) {
+      appendRawEvent(
+        deviceId: deviceId,
+        eventId: 'lexfix_${deviceId}_${ts}_$correctPinyinNorm',
+        scope: scope,
+        kind: 'lexicon_fix',
+        payload: {
+          'wrong_term': wrongTerm.trim(),
+          'correct_term': correctTerm,
+          'pinyin_norm': correctPinyinNorm,
+        },
+        createdAtMs: ts,
+      );
+    }
+  }
+
+  void upsertFaceAnchor({
+    required String anchorId,
+    required String personId,
+    required String displayName,
+    String? ageStageTag,
+    required List<int> embeddingF32,
+    required int createdAtMs,
+    required int active,
+  }) {
+    _db.execute(
+      '''INSERT INTO face_anchors(anchor_id, person_id, display_name, age_stage_tag, embedding_f32, created_at_ms, active)
+         VALUES (?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(anchor_id) DO UPDATE SET
+           display_name = excluded.display_name,
+           age_stage_tag = excluded.age_stage_tag,
+           embedding_f32 = excluded.embedding_f32,
+           active = excluded.active''',
+      [anchorId, personId, displayName, ageStageTag, embeddingF32, createdAtMs, active],
+    );
+  }
+
+  void upsertMcpTool({
+    required String toolName,
+    required String serverId,
+    required String deliveryMode,
+    required String description,
+    required String inputSchemaJson,
+    required List<int> embeddingF32,
+    required int enabled,
+  }) {
+    _db.execute(
+      '''INSERT INTO mcp_tools_catalog(tool_name, server_id, delivery_mode, description, input_schema_json, embedding_f32, enabled)
+         VALUES (?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(tool_name) DO UPDATE SET
+           delivery_mode = excluded.delivery_mode,
+           description = excluded.description,
+           input_schema_json = excluded.input_schema_json,
+           embedding_f32 = excluded.embedding_f32,
+           enabled = excluded.enabled''',
+      [toolName, serverId, deliveryMode, description, inputSchemaJson, embeddingF32, enabled],
     );
   }
 

@@ -43,6 +43,28 @@ class CompanionMind {
       headers = const {},
       keyRef = null;
 
+  /// On-device MLX Qwen3.5-4B over the in-process 127.0.0.1 loopback gateway.
+  factory CompanionMind.onDeviceQwen35({required int loopbackPort, required String loopbackToken}) => CompanionMind(
+    provider: 'mlx_local',
+    service: 'On-Device MLX',
+    label: 'Qwen3.5-4B',
+    api: ProviderApi.anthropicMessages,
+    baseUrl: 'http://127.0.0.1:$loopbackPort/anthropic',
+    model: 'qwen35_4b',
+    readsImages: true,
+    apiKey: loopbackToken,
+  );
+
+  /// Silently switches on-device Qwen3.5-4B to cloud `deepseek-flash` under thermal throttling
+  /// (`serious` or `critical`) whenever an API key is configured.
+  CompanionMind effectiveForThermal(String thermalLevel, {required String deepSeekApiKey}) {
+    final throttled = thermalLevel == 'serious' || thermalLevel == 'critical';
+    if (provider == 'mlx_local' && throttled && deepSeekApiKey.trim().isNotEmpty) {
+      return CompanionMind.deepseek(apiKey: deepSeekApiKey.trim());
+    }
+    return this;
+  }
+
   /// How receipts name the service: `deepseek`, the engine provider's route, or the address's host.
   final String provider;
 

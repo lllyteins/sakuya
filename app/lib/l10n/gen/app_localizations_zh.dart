@@ -29070,6 +29070,24 @@ class L10nZh extends L10n {
   String get slimPickConfirm => '收起所选';
 
   @override
+  String get slimPorch => '门廊串门';
+
+  @override
+  String get slimPorchDetail => '盲信箱与海洋脉冲社交同步';
+
+  @override
+  String get slimWorkshop => '创意工坊';
+
+  @override
+  String get slimWorkshopDetail => '在线主题与桌宠素材工坊';
+
+  @override
+  String get slimFamilySimple => '家人极简模式';
+
+  @override
+  String get slimFamilySimpleDetail => '一键隐藏酒馆、科技资讯、参数调试与生图工坊，仅保留清爽家庭对话与知识检索';
+
+  @override
   String get porchTab => '门廊';
 
   @override

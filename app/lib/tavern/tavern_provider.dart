@@ -9,12 +9,15 @@ import 'package:dsh_tavern/dsh_tavern.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:path_provider/path_provider.dart';
 
+import '../mlx/mlx_channel.dart';
 import '../state/settings_state.dart';
 import '../usage/usage_stats.dart';
 import 'deferred_tavern.dart';
 import 'tavern_channels.dart';
 import 'tavern_script_host.dart';
 import 'tavern_settings.dart';
+
+const tavernLocalGemma4Model = 'gemma4_e4b';
 
 /// Invalidated after a global regex library edit. Cached floors follow it
 /// without reading the editor's list of scripts and large replacement texts.
@@ -53,12 +56,15 @@ final tavernProvider = Provider<Tavern>((ref) {
 });
 
 /// What the engine talks to under [settings]: the channel in use, and the
-/// 辅助模型 when one is chosen. Each key is read on every call, the built-in
-/// channel's from the app's settings ([appKey]).
+/// 辅助模型 when one is chosen. When [localMlx] has an active loopback server
+/// and no custom channel is selected, main replies run on local Gemma 4 E4B
+/// while auxiliary tasks offload to cloud `deepseek-flash` (or defer when offline).
 TavernModelConfig tavernModelConfig(
   TavernSettings settings, {
   required String Function() appKey,
   required TavernChannelKeys keys,
+  MlxStatus? localMlx,
+  bool online = true,
 }) {
   // DeepSeek's own (null) or an added channel.
   TavernModelConfig config(
@@ -78,6 +84,28 @@ TavernModelConfig tavernModelConfig(
     headers: channel?.headers ?? const {},
     auxiliary: auxiliary,
   );
+
+  final canUseLocalGemma =
+      settings.activeChannel == null &&
+      localMlx != null &&
+      localMlx.loopbackPort > 0 &&
+      localMlx.safeModeTripped != tavernLocalGemma4Model &&
+      localMlx.thermalLevel != 'critical';
+
+  if (canUseLocalGemma) {
+    return TavernModelConfig(
+      apiKey: () async => localMlx.loopbackToken,
+      baseUrl: '${localMlx.loopbackBaseUrl}/v1',
+      model: tavernLocalGemma4Model,
+      deepseek: false,
+      thinking: false,
+      headers: const {},
+      // Offload background director/summary work to cloud deepseek-flash so the phone GPU
+      // runs only once per turn; defer when offline.
+      auxiliary: online ? config(null, tavernModels.first) : null,
+    );
+  }
+
   final helper = settings.auxiliaryChannel;
   return config(
     settings.activeChannel,

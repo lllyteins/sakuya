@@ -93,6 +93,7 @@ final class DshPlugin: NSObject, FlutterPlugin, FlutterSceneLifeCycleDelegate {
       NativeFilesChannel(messenger: messenger),
       NativeMediaChannel(messenger: messenger),
       IslandsChannel(registrar: registrar),
+      MlxChannel(messenger: messenger),
       // In a build without the engine, the runtime controller subscribes before it learns
       // there is none, and activating a stream with no handler reports an error to Flutter.
       EngineChannel.isBundled
@@ -259,7 +260,7 @@ private final class LinksChannel {
 /// The home screen's quick actions. 新对话 and 语音输入 are declared in Info.plist, the
 /// latest conversations are set from Dart, and the system shows four in all.
 private final class ShortcutsChannel {
-  private static let prefix = "io.github.ccch1mneyyy.dshgo."
+  private static let prefix = "app.familypocket.assistant."
   private static let recentShown = 2
 
   private let channel: FlutterMethodChannel

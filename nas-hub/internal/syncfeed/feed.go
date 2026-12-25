@@ -1,0 +1,421 @@
+package syncfeed
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+
+	"github.com/familypocket/nas-hub/internal/storage"
+)
+
+type RawEvent struct {
+	DeviceID    string `json:"device_id"`
+	Seq         int64  `json:"seq"`
+	EventID     string `json:"event_id"`
+	Scope       string `json:"scope"`
+	Kind        string `json:"kind"`
+	PayloadJSON string `json:"payload_json"`
+	CreatedAtMs int64  `json:"created_at_ms"`
+}
+
+type MemoryCard struct {
+	CardID          string `json:"card_id"`
+	Scope           string `json:"scope"`
+	Kind            string `json:"kind"`
+	Status          string `json:"status"`
+	RowRev          int64  `json:"row_rev"`
+	CurrentBasisSeq int64  `json:"current_basis_seq"`
+	Title           string `json:"title"`
+	BodyText        string `json:"body_text"`
+	KeywordsJSON    string `json:"keywords_json"`
+	EvidenceJSON    string `json:"evidence_json"`
+	Pinned          int    `json:"pinned"`
+	ExpiresAtMs     *int64 `json:"expires_at_ms,omitempty"`
+	UpdatedAtMs     int64  `json:"updated_at_ms"`
+}
+
+type LexiconEntry struct {
+	Term         string  `json:"term"`
+	Scope        string  `json:"scope"`
+	Category     string  `json:"category"`
+	PinyinNorm   string  `json:"pinyin_norm"`
+	WrongAliases string  `json:"wrong_aliases"`
+	LogitBoost   float64 `json:"logit_boost"`
+	HitCount     int     `json:"hit_count"`
+	UpdatedAtMs  int64   `json:"updated_at_ms"`
+}
+
+type FaceAnchor struct {
+	AnchorID     string  `json:"anchor_id"`
+	PersonID     string  `json:"person_id"`
+	DisplayName  string  `json:"display_name"`
+	AgeStageTag  *string `json:"age_stage_tag,omitempty"`
+	EmbeddingF32 []byte  `json:"embedding_f32"`
+	CreatedAtMs  int64   `json:"created_at_ms"`
+	Active       int     `json:"active"`
+}
+
+type MCPTool struct {
+	ToolName        string `json:"tool_name"`
+	ServerID        string `json:"server_id"`
+	DeliveryMode    string `json:"delivery_mode"`
+	Description     string `json:"description"`
+	InputSchemaJSON string `json:"input_schema_json"`
+	EmbeddingF32    []byte `json:"embedding_f32"`
+	Enabled         int    `json:"enabled"`
+}
+
+type MCPOutboxJob struct {
+	JobID         string  `json:"job_id"`
+	ToolName      string  `json:"tool_name"`
+	ArgsJSON      string  `json:"args_json"`
+	State         string  `json:"state"`
+	ResultSummary *string `json:"result_summary,omitempty"`
+	CreatedAtMs   int64   `json:"created_at_ms"`
+	UpdatedAtMs   int64   `json:"updated_at_ms"`
+}
+
+type HandshakeRequest struct {
+	DeviceID                string `json:"device_id"`
+	LocalHeadSeq            int64  `json:"local_head_seq"`
+	KBRevision              int64  `json:"kb_revision"`
+	LexiconTs               int64  `json:"lexicon_ts"`
+	VoicepacksManifestHash  string `json:"voicepacks_manifest_hash"`
+	PendingOutboxCount      int    `json:"pending_outbox_count"`
+}
+
+type HandshakeResponse struct {
+	NASKnownSeq        int64 `json:"nas_known_seq"`
+	KBRevision         int64 `json:"kb_revision"`
+	NeedsPull          bool  `json:"needs_pull"`
+	LatestLexiconTs    int64 `json:"latest_lexicon_ts"`
+	OutboxUpdatesCount int   `json:"outbox_updates_count"`
+}
+
+type PushRequest struct {
+	DeviceID   string         `json:"device_id"`
+	Events     []RawEvent     `json:"events"`
+	OutboxJobs []MCPOutboxJob `json:"outbox_jobs,omitempty"`
+}
+
+type PushResponse struct {
+	AckedSeq      int64 `json:"acked_seq"`
+	AcceptedCount int   `json:"accepted_count"`
+	OutboxQueued  int   `json:"outbox_queued"`
+}
+
+type PullResponse struct {
+	KBRevision      int64          `json:"kb_revision"`
+	MemoryCards     []MemoryCard   `json:"memory_cards"`
+	LexiconEntries  []LexiconEntry `json:"lexicon_entries"`
+	FaceAnchors     []FaceAnchor   `json:"face_anchors"`
+	MCPToolsCatalog []MCPTool      `json:"mcp_tools_catalog"`
+	MCPOutbox       []MCPOutboxJob `json:"mcp_outbox"`
+}
+
+type Service struct {
+	store *storage.Store
+}
+
+func NewService(store *storage.Store) *Service {
+	return &Service{store: store}
+}
+
+func (s *Service) Handshake(ctx context.Context, req HandshakeRequest) (HandshakeResponse, error) {
+	if req.DeviceID == "" {
+		return HandshakeResponse{}, errors.New("device_id required")
+	}
+	var knownSeq int64
+	_ = s.store.DB.QueryRowContext(ctx,
+		`SELECT COALESCE(MAX(seq), 0) FROM raw_events WHERE device_id = ?`, req.DeviceID).Scan(&knownSeq)
+
+	kbRev, err := s.store.KBRevision(ctx)
+	if err != nil {
+		return HandshakeResponse{}, err
+	}
+	var lexTs int64
+	_ = s.store.DB.QueryRowContext(ctx,
+		`SELECT COALESCE(MAX(updated_at_ms), 0) FROM lexicon_entries`).Scan(&lexTs)
+
+	var outboxUpdates int
+	_ = s.store.DB.QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM mcp_outbox WHERE state IN ('done', 'need_decision', 'failed')`).Scan(&outboxUpdates)
+
+	return HandshakeResponse{
+		NASKnownSeq:        knownSeq,
+		KBRevision:         kbRev,
+		NeedsPull:          kbRev > req.KBRevision || lexTs > req.LexiconTs || outboxUpdates > 0,
+		LatestLexiconTs:    lexTs,
+		OutboxUpdatesCount: outboxUpdates,
+	}, nil
+}
+
+// Push appends events for a single device_id (single-writer append-only feed) and queues offline MCP jobs.
+func (s *Service) Push(ctx context.Context, req PushRequest) (PushResponse, error) {
+	if req.DeviceID == "" {
+		return PushResponse{}, errors.New("device_id required")
+	}
+	var resp PushResponse
+	nowMs := time.Now().UnixMilli()
+
+	err := s.store.WithWriteTx(ctx, func(tx *sql.Tx) error {
+		for _, ev := range req.Events {
+			if ev.DeviceID != "" && ev.DeviceID != req.DeviceID {
+				return fmt.Errorf("event device_id %q mismatches push device_id %q", ev.DeviceID, req.DeviceID)
+			}
+			if ev.Seq <= 0 {
+				return fmt.Errorf("event seq must be positive, got %d", ev.Seq)
+			}
+			res, err := tx.ExecContext(ctx, `
+				INSERT OR IGNORE INTO raw_events(device_id, seq, event_id, scope, kind, payload_json, created_at_ms, nas_acked)
+				VALUES (?, ?, ?, ?, ?, ?, ?, 1)`,
+				req.DeviceID, ev.Seq, ev.EventID, ev.Scope, ev.Kind, ev.PayloadJSON, ev.CreatedAtMs)
+			if err != nil {
+				return err
+			}
+			if n, _ := res.RowsAffected(); n > 0 {
+				resp.AcceptedCount++
+			}
+		}
+
+		for _, job := range req.OutboxJobs {
+			if job.JobID == "" || job.ToolName == "" {
+				continue
+			}
+			state := job.State
+			if state == "" {
+				state = "queued"
+			}
+			created := job.CreatedAtMs
+			if created == 0 {
+				created = nowMs
+			}
+			res, err := tx.ExecContext(ctx, `
+				INSERT OR IGNORE INTO mcp_outbox(job_id, tool_name, args_json, state, result_summary, created_at_ms, updated_at_ms)
+				VALUES (?, ?, ?, ?, ?, ?, ?)`,
+				job.JobID, job.ToolName, job.ArgsJSON, state, job.ResultSummary, created, nowMs)
+			if err != nil {
+				return err
+			}
+			if n, _ := res.RowsAffected(); n > 0 {
+				resp.OutboxQueued++
+			}
+		}
+
+		if err := tx.QueryRowContext(ctx,
+			`SELECT COALESCE(MAX(seq), 0) FROM raw_events WHERE device_id = ?`, req.DeviceID).Scan(&resp.AckedSeq); err != nil {
+			return err
+		}
+
+		_, err := tx.ExecContext(ctx, `
+			INSERT INTO sync_cursors(peer_id, last_pulled_seq, last_pushed_seq, kb_revision, synced_at_ms)
+			VALUES (?, ?, 0, (SELECT CAST(value AS INTEGER) FROM hub_meta WHERE key = 'kb_revision'), ?)
+			ON CONFLICT(peer_id) DO UPDATE SET
+				last_pulled_seq = MAX(sync_cursors.last_pulled_seq, excluded.last_pulled_seq),
+				synced_at_ms = excluded.synced_at_ms`,
+			req.DeviceID, resp.AckedSeq, nowMs)
+		return err
+	})
+	return resp, err
+}
+
+// UpsertMemoryCard guards against stale out-of-order overwrites using current_basis_seq.
+// Returns applied=false when an existing card has a strictly higher current_basis_seq.
+func (s *Service) UpsertMemoryCard(ctx context.Context, card MemoryCard) (bool, error) {
+	if card.CardID == "" {
+		return false, errors.New("card_id required")
+	}
+	if card.Status == "" {
+		card.Status = "current"
+	}
+	if card.UpdatedAtMs == 0 {
+		card.UpdatedAtMs = time.Now().UnixMilli()
+	}
+
+	applied := false
+	err := s.store.WithWriteTx(ctx, func(tx *sql.Tx) error {
+		var existingBasis, existingRev int64
+		err := tx.QueryRowContext(ctx,
+			`SELECT current_basis_seq, row_rev FROM memory_cards WHERE card_id = ?`, card.CardID).Scan(&existingBasis, &existingRev)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
+		if err == nil {
+			if card.CurrentBasisSeq < existingBasis {
+				return nil
+			}
+			newRev := existingRev + 1
+			_, err = tx.ExecContext(ctx, `
+				UPDATE memory_cards
+				SET scope = ?, kind = ?, status = ?, row_rev = ?, current_basis_seq = ?,
+				    title = ?, body_text = ?, keywords_json = ?, evidence_json = ?,
+				    pinned = ?, expires_at_ms = ?, updated_at_ms = ?
+				WHERE card_id = ?`,
+				card.Scope, card.Kind, card.Status, newRev, card.CurrentBasisSeq,
+				card.Title, card.BodyText, card.KeywordsJSON, card.EvidenceJSON,
+				card.Pinned, card.ExpiresAtMs, card.UpdatedAtMs, card.CardID)
+			if err != nil {
+				return err
+			}
+		} else {
+			_, err = tx.ExecContext(ctx, `
+				INSERT INTO memory_cards(card_id, scope, kind, status, row_rev, current_basis_seq,
+				    title, body_text, keywords_json, evidence_json, pinned, expires_at_ms, updated_at_ms)
+				VALUES (?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?)`,
+				card.CardID, card.Scope, card.Kind, card.Status, card.CurrentBasisSeq,
+				card.Title, card.BodyText, card.KeywordsJSON, card.EvidenceJSON,
+				card.Pinned, card.ExpiresAtMs, card.UpdatedAtMs)
+			if err != nil {
+				return err
+			}
+		}
+
+		// Keep FTS5 index synchronized with memory_cards.
+		if _, err := tx.ExecContext(ctx, `DELETE FROM memory_cards_fts WHERE card_id = ?`, card.CardID); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO memory_cards_fts(card_id, scope, title, body_text, keywords_json)
+			VALUES (?, ?, ?, ?, ?)`,
+			card.CardID, card.Scope, card.Title, card.BodyText, card.KeywordsJSON); err != nil {
+			return err
+		}
+		if _, err := s.store.BumpKBRevisionTx(ctx, tx); err != nil {
+			return err
+		}
+		applied = true
+		return nil
+	})
+	return applied, err
+}
+
+func (s *Service) Pull(ctx context.Context, sinceRev int64, scopes []string) (PullResponse, error) {
+	kbRev, err := s.store.KBRevision(ctx)
+	if err != nil {
+		return PullResponse{}, err
+	}
+	resp := PullResponse{
+		KBRevision:      kbRev,
+		MemoryCards:     []MemoryCard{},
+		LexiconEntries:  []LexiconEntry{},
+		FaceAnchors:     []FaceAnchor{},
+		MCPToolsCatalog: []MCPTool{},
+		MCPOutbox:       []MCPOutboxJob{},
+	}
+
+	if kbRev > sinceRev || sinceRev == 0 {
+		query := `SELECT card_id, scope, kind, status, row_rev, current_basis_seq, title, body_text,
+			keywords_json, evidence_json, pinned, expires_at_ms, updated_at_ms FROM memory_cards`
+		var args []any
+		if len(scopes) > 0 {
+			placeholders := make([]string, len(scopes))
+			for i, sc := range scopes {
+				placeholders[i] = "?"
+				args = append(args, sc)
+			}
+			query += " WHERE scope IN (" + strings.Join(placeholders, ",") + ")"
+		}
+		query += " ORDER BY updated_at_ms DESC"
+		rows, err := s.store.DB.QueryContext(ctx, query, args...)
+		if err != nil {
+			return PullResponse{}, err
+		}
+		for rows.Next() {
+			var c MemoryCard
+			if err := rows.Scan(&c.CardID, &c.Scope, &c.Kind, &c.Status, &c.RowRev, &c.CurrentBasisSeq,
+				&c.Title, &c.BodyText, &c.KeywordsJSON, &c.EvidenceJSON, &c.Pinned, &c.ExpiresAtMs, &c.UpdatedAtMs); err != nil {
+				rows.Close()
+				return PullResponse{}, err
+			}
+			resp.MemoryCards = append(resp.MemoryCards, c)
+		}
+		rows.Close()
+	}
+
+	// Lexicon
+	lexRows, err := s.store.DB.QueryContext(ctx, `
+		SELECT term, scope, category, pinyin_norm, wrong_aliases, logit_boost, hit_count, updated_at_ms
+		FROM lexicon_entries ORDER BY hit_count DESC`)
+	if err != nil {
+		return PullResponse{}, err
+	}
+	for lexRows.Next() {
+		var l LexiconEntry
+		if err := lexRows.Scan(&l.Term, &l.Scope, &l.Category, &l.PinyinNorm, &l.WrongAliases, &l.LogitBoost, &l.HitCount, &l.UpdatedAtMs); err != nil {
+			lexRows.Close()
+			return PullResponse{}, err
+		}
+		resp.LexiconEntries = append(resp.LexiconEntries, l)
+	}
+	lexRows.Close()
+
+	// Face anchors
+	faceRows, err := s.store.DB.QueryContext(ctx, `
+		SELECT anchor_id, person_id, display_name, age_stage_tag, embedding_f32, created_at_ms, active
+		FROM face_anchors WHERE active = 1 ORDER BY created_at_ms DESC`)
+	if err != nil {
+		return PullResponse{}, err
+	}
+	for faceRows.Next() {
+		var f FaceAnchor
+		if err := faceRows.Scan(&f.AnchorID, &f.PersonID, &f.DisplayName, &f.AgeStageTag, &f.EmbeddingF32, &f.CreatedAtMs, &f.Active); err != nil {
+			faceRows.Close()
+			return PullResponse{}, err
+		}
+		resp.FaceAnchors = append(resp.FaceAnchors, f)
+	}
+	faceRows.Close()
+
+	// MCP tools catalog
+	toolRows, err := s.store.DB.QueryContext(ctx, `
+		SELECT tool_name, server_id, delivery_mode, description, input_schema_json, embedding_f32, enabled
+		FROM mcp_tools_catalog WHERE enabled = 1 ORDER BY tool_name`)
+	if err != nil {
+		return PullResponse{}, err
+	}
+	for toolRows.Next() {
+		var t MCPTool
+		if err := toolRows.Scan(&t.ToolName, &t.ServerID, &t.DeliveryMode, &t.Description, &t.InputSchemaJSON, &t.EmbeddingF32, &t.Enabled); err != nil {
+			toolRows.Close()
+			return PullResponse{}, err
+		}
+		resp.MCPToolsCatalog = append(resp.MCPToolsCatalog, t)
+	}
+	toolRows.Close()
+
+	// MCP outbox status receipts
+	jobRows, err := s.store.DB.QueryContext(ctx, `
+		SELECT job_id, tool_name, args_json, state, result_summary, created_at_ms, updated_at_ms
+		FROM mcp_outbox ORDER BY updated_at_ms DESC LIMIT 200`)
+	if err != nil {
+		return PullResponse{}, err
+	}
+	for jobRows.Next() {
+		var j MCPOutboxJob
+		if err := jobRows.Scan(&j.JobID, &j.ToolName, &j.ArgsJSON, &j.State, &j.ResultSummary, &j.CreatedAtMs, &j.UpdatedAtMs); err != nil {
+			jobRows.Close()
+			return PullResponse{}, err
+		}
+		resp.MCPOutbox = append(resp.MCPOutbox, j)
+	}
+	jobRows.Close()
+
+	return resp, nil
+}
+
+// TrimAckedRawEvents deletes acked L0 raw_events older than cutoffMs (e.g. 14 days).
+func (s *Service) TrimAckedRawEvents(ctx context.Context, cutoffMs int64) (int64, error) {
+	var deleted int64
+	err := s.store.WithWriteTx(ctx, func(tx *sql.Tx) error {
+		res, err := tx.ExecContext(ctx, `DELETE FROM raw_events WHERE nas_acked = 1 AND created_at_ms < ?`, cutoffMs)
+		if err != nil {
+			return err
+		}
+		deleted, err = res.RowsAffected()
+		return err
+	})
+	return deleted, err
+}

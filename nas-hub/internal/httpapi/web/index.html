@@ -1,0 +1,73 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>FamilyPocket Hub Review</title>
+<style>
+  :root { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; color-scheme: light dark; }
+  body { max-width: 820px; margin: 24px auto; padding: 0 16px; line-height: 1.5; }
+  h1 { font-size: 1.4rem; margin-bottom: 4px; }
+  .sub { opacity: .7; font-size: .9rem; margin-bottom: 20px; }
+  section { border: 1px solid #8884; border-radius: 10px; padding: 14px 16px; margin-bottom: 18px; }
+  .row { display: flex; align-items: center; justify-content: space-between; padding: 8px 0; border-bottom: 1px solid #8882; gap: 12px; }
+  .row:last-child { border-bottom: 0; }
+  button { padding: 5px 12px; border-radius: 6px; border: 1px solid #8886; cursor: pointer; background: transparent; }
+  .badge { font-size: .8rem; padding: 2px 8px; border-radius: 999px; background: #8882; }
+</style>
+</head>
+<body>
+  <h1>FamilyPocket NAS 审核面板</h1>
+  <div class="sub">仅用于局域网确认人脸锚点与试听 .voicepack 情绪音色包</div>
+
+  <section>
+    <h2>人脸锚点确认（爸妈 / 宝宝半月龄阶段）</h2>
+    <div id="faces">加载中…</div>
+  </section>
+
+  <section>
+    <h2>.voicepack 音色试听</h2>
+    <div id="voicepacks">加载中…</div>
+  </section>
+
+<script>
+async function loadFaces() {
+  const res = await fetch('/api/review/faces');
+  const list = await res.json();
+  const el = document.getElementById('faces');
+  if (!list.length) { el.textContent = '暂无人脸锚点，请用 bakery/extract_face_anchors.py 导入。'; return; }
+  el.innerHTML = '';
+  for (const f of list) {
+    const row = document.createElement('div');
+    row.className = 'row';
+    const stage = f.age_stage_tag ? ` (${f.age_stage_tag})` : '';
+    row.innerHTML = `<div><strong>${f.display_name}</strong>${stage} <span class="badge">${f.person_id}</span></div>`;
+    const btn = document.createElement('button');
+    btn.textContent = f.active ? '已启用 · 点击停用' : '已停用 · 点击启用';
+    btn.onclick = async () => {
+      await fetch(`/api/review/faces/${encodeURIComponent(f.anchor_id)}/toggle`, { method: 'POST' });
+      loadFaces();
+    };
+    row.appendChild(btn);
+    el.appendChild(row);
+  }
+}
+async function loadVoicepacks() {
+  const res = await fetch('/api/review/voicepacks');
+  const list = await res.json();
+  const el = document.getElementById('voicepacks');
+  if (!list.length) { el.textContent = '暂无 .voicepack，请用 bakery/encode_voicepack.py 烘焙并上传。'; return; }
+  el.innerHTML = '';
+  for (const v of list) {
+    const row = document.createElement('div');
+    row.className = 'row';
+    const preview = v.preview_wav ? `<audio controls src="${v.preview_wav}"></audio>` : '<span class="badge">无试听干音</span>';
+    row.innerHTML = `<div><strong>${v.display_name || v.speaker_id}</strong> <span class="badge">${(v.emotions || []).join(', ')}</span></div>${preview}`;
+    el.appendChild(row);
+  }
+}
+loadFaces();
+loadVoicepacks();
+</script>
+</body>
+</html>

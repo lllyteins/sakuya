@@ -1,0 +1,40 @@
+services:
+  family-hub:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    container_name: family-hub
+    restart: unless-stopped
+    network_mode: host
+    environment:
+      - FAMILY_HUB_CONFIG=/etc/family-hub/config.yaml
+      - HUSBAND_DEVICE_TOKEN=${HUSBAND_DEVICE_TOKEN}
+      - WIFE_DEVICE_TOKEN=${WIFE_DEVICE_TOKEN}
+      - DEEPSEEK_API_KEY=${DEEPSEEK_API_KEY}
+    volumes:
+      - ./config.yaml:/etc/family-hub/config.yaml:ro
+      - ${HOT_SSD_DIR:-/volume_ssd/family_ai/hot}:/volume_ssd/family_ai/hot
+      - ${COLD_HDD_DIR:-/volume_hdd/family_ai/archive}:/volume_hdd/family_ai/archive
+      - ${MODELS_DIR:-/volume_hdd/family_ai/models}:/volume_hdd/family_ai/models
+      - ${VOICEPACKS_DIR:-/volume_hdd/family_ai/voicepacks}:/volume_hdd/family_ai/voicepacks
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  dsh-agent-host:
+    image: node:22-alpine
+    container_name: dsh-agent-host
+    restart: unless-stopped
+    working_dir: /opt/dsh-agent-host
+    command: ["node", "bin/dsh-go-agents.js", "serve", "--host", "0.0.0.0", "--port", "7890"]
+    ports:
+      - "127.0.0.1:7890:7890"
+    volumes:
+      - ../../runtime/agent-host:/opt/dsh-agent-host:ro
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"

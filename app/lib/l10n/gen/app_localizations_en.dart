@@ -30503,6 +30503,25 @@ class L10nEn extends L10n {
   String get slimPickConfirm => 'Put these away';
 
   @override
+  String get slimPorch => 'Porch social';
+
+  @override
+  String get slimPorchDetail => 'Blind mailbox and ocean pulse social sync';
+
+  @override
+  String get slimWorkshop => 'Workshop';
+
+  @override
+  String get slimWorkshopDetail => 'Online theme and pet pack workshop';
+
+  @override
+  String get slimFamilySimple => 'Family simple mode';
+
+  @override
+  String get slimFamilySimpleDetail =>
+      'Hide Tavern, tech feeds, model tuning, and image workshop for a clean family chat view';
+
+  @override
   String get porchTab => 'Porch';
 
   @override

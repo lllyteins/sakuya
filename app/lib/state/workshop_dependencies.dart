@@ -17,10 +17,11 @@ import '../workshop/workshop_models.dart';
 import '../workshop/workshop_repository.dart';
 import 'app_info.dart';
 import 'appearance_state.dart';
+import 'slim_mode_state.dart';
 
-/// Our own deployment unless the build names another; an empty value builds
-/// without a Workshop. Never an implicit third-party host.
+/// Disabled unless [SlimFeature.workshop] is explicitly enabled in Settings.
 final workshopOriginProvider = Provider<Uri?>((ref) {
+  if (!ref.watch(slimModeProvider.select((s) => s.shows(SlimFeature.workshop)))) return null;
   const configured = String.fromEnvironment('DSH_WORKSHOP_ORIGIN', defaultValue: 'https://go.chimneys.ai');
   if (configured.isEmpty) return null;
   final parsed = Uri.tryParse(configured);

@@ -139,6 +139,31 @@ void main() {
         OnboardingStep.runtime,
       );
     });
+
+    test('engine-less build skips runtime unpack and goes straight from welcome to connect to home', () {
+      const noEngine = RuntimeStatus.unknown();
+      expect(
+        initialOnboardingStep(status: noEngine, hasApiKey: false, prefs: fresh, runtimeAvailable: false),
+        OnboardingStep.welcome,
+      );
+      expect(
+        initialOnboardingStep(
+          status: noEngine,
+          hasApiKey: false,
+          prefs: const OnboardingPrefs(loaded: true, welcomeSeen: true),
+          runtimeAvailable: false,
+        ),
+        OnboardingStep.apiKey,
+      );
+      expect(
+        initialOnboardingStep(status: noEngine, hasApiKey: true, prefs: seen, runtimeAvailable: false),
+        isNull,
+      );
+      expect(
+        initialOnboardingStep(status: noEngine, hasApiKey: false, prefs: skipped, runtimeAvailable: false),
+        isNull,
+      );
+    });
   });
 
   group('API key helpers', () {

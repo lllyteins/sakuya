@@ -127,6 +127,16 @@
 				);
 			};
 		};
+		F1A000010000000000000201 /* Mlx/MlxSlotManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = F1A000010000000000000101 /* Mlx/MlxSlotManager.swift */; };
+		F1A000010000000000000202 /* Mlx/MlxLoopbackServer.swift in Sources */ = {isa = PBXBuildFile; fileRef = F1A000010000000000000102 /* Mlx/MlxLoopbackServer.swift */; };
+		F1A000010000000000000203 /* Mlx/RingAudioBuffer.swift in Sources */ = {isa = PBXBuildFile; fileRef = F1A000010000000000000103 /* Mlx/RingAudioBuffer.swift */; };
+		F1A000010000000000000204 /* Mlx/MlxAsrEngine.swift in Sources */ = {isa = PBXBuildFile; fileRef = F1A000010000000000000104 /* Mlx/MlxAsrEngine.swift */; };
+		F1A000010000000000000205 /* Mlx/MlxTtsEngine.swift in Sources */ = {isa = PBXBuildFile; fileRef = F1A000010000000000000105 /* Mlx/MlxTtsEngine.swift */; };
+		F1A000010000000000000206 /* Mlx/MlxFluxEngine.swift in Sources */ = {isa = PBXBuildFile; fileRef = F1A000010000000000000106 /* Mlx/MlxFluxEngine.swift */; };
+		F1A000010000000000000207 /* Mlx/CoreMlEmbedFace.swift in Sources */ = {isa = PBXBuildFile; fileRef = F1A000010000000000000107 /* Mlx/CoreMlEmbedFace.swift */; };
+		F1A000010000000000000208 /* Mlx/IosNativeTools.swift in Sources */ = {isa = PBXBuildFile; fileRef = F1A000010000000000000108 /* Mlx/IosNativeTools.swift */; };
+		F1A000010000000000000209 /* Mlx/MlxChannel.swift in Sources */ = {isa = PBXBuildFile; fileRef = F1A000010000000000000109 /* Mlx/MlxChannel.swift */; };
+		F1A000010000000000000401 /* MlxSlotAndAsrTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = F1A000010000000000000301 /* MlxSlotAndAsrTests.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -338,6 +348,16 @@
 		D55300000000000000000002 /* LiveActivityWidget.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LiveActivityWidget.swift; sourceTree = "<group>"; };
 		D55300000000000000000003 /* IOSLiveActivity.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = IOSLiveActivity.swift; sourceTree = "<group>"; };
 		D55200000000000000000001 /* ShareExtension.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; path = ShareExtension.xcconfig; sourceTree = "<group>"; };
+		F1A000010000000000000101 /* Mlx/MlxSlotManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Mlx/MlxSlotManager.swift; sourceTree = "<group>"; };
+		F1A000010000000000000102 /* Mlx/MlxLoopbackServer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Mlx/MlxLoopbackServer.swift; sourceTree = "<group>"; };
+		F1A000010000000000000103 /* Mlx/RingAudioBuffer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Mlx/RingAudioBuffer.swift; sourceTree = "<group>"; };
+		F1A000010000000000000104 /* Mlx/MlxAsrEngine.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Mlx/MlxAsrEngine.swift; sourceTree = "<group>"; };
+		F1A000010000000000000105 /* Mlx/MlxTtsEngine.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Mlx/MlxTtsEngine.swift; sourceTree = "<group>"; };
+		F1A000010000000000000106 /* Mlx/MlxFluxEngine.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Mlx/MlxFluxEngine.swift; sourceTree = "<group>"; };
+		F1A000010000000000000107 /* Mlx/CoreMlEmbedFace.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Mlx/CoreMlEmbedFace.swift; sourceTree = "<group>"; };
+		F1A000010000000000000108 /* Mlx/IosNativeTools.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Mlx/IosNativeTools.swift; sourceTree = "<group>"; };
+		F1A000010000000000000109 /* Mlx/MlxChannel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Mlx/MlxChannel.swift; sourceTree = "<group>"; };
+		F1A000010000000000000301 /* MlxSlotAndAsrTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MlxSlotAndAsrTests.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -386,6 +406,7 @@
 			isa = PBXGroup;
 			children = (
 				331C807B294A618700263BE5 /* RunnerTests.swift */,
+				F1A000010000000000000301 /* MlxSlotAndAsrTests.swift */,
 				D55000000000000000000602 /* IOSAudioSessionCoordinatorTests.swift */,
 				D55000000000000000000502 /* IOSCompanionVoiceTests.swift */,
 				D5480000000000000000F106 /* IOSPhoneSelfRunnerTests.swift */,
@@ -478,6 +499,15 @@
 				D55000000000000000000700 /* DshAudioSafe.h */,
 				D55000000000000000000701 /* DshAudioSafe.m */,
 				E4C7A1D9085B4F23A671C201 /* IOSBackgroundProtection.swift */,
+				F1A000010000000000000101 /* Mlx/MlxSlotManager.swift */,
+				F1A000010000000000000102 /* Mlx/MlxLoopbackServer.swift */,
+				F1A000010000000000000103 /* Mlx/RingAudioBuffer.swift */,
+				F1A000010000000000000104 /* Mlx/MlxAsrEngine.swift */,
+				F1A000010000000000000105 /* Mlx/MlxTtsEngine.swift */,
+				F1A000010000000000000106 /* Mlx/MlxFluxEngine.swift */,
+				F1A000010000000000000107 /* Mlx/CoreMlEmbedFace.swift */,
+				F1A000010000000000000108 /* Mlx/IosNativeTools.swift */,
+				F1A000010000000000000109 /* Mlx/MlxChannel.swift */,
 				D55000000000000000000500 /* IOSCompanionVoice.swift */,
 				D5480000000000000000C090 /* IOSSystemTools.swift */,
 				D5480000000000000000C080 /* IOSPhoneRunner.swift */,
@@ -803,6 +833,7 @@
 			buildActionMask = 2147483647;
 			files = (
 				331C808B294A63AB00263BE5 /* RunnerTests.swift in Sources */,
+				F1A000010000000000000401 /* MlxSlotAndAsrTests.swift in Sources */,
 				D55000000000000000000603 /* IOSAudioSessionCoordinatorTests.swift in Sources */,
 				D55000000000000000000503 /* IOSCompanionVoiceTests.swift in Sources */,
 				D5480000000000000000F107 /* IOSPhoneSelfRunnerTests.swift in Sources */,
@@ -853,6 +884,15 @@
 				D55000000000000000000601 /* IOSAudioSessionCoordinator.swift in Sources */,
 				D55000000000000000000702 /* DshAudioSafe.m in Sources */,
 				E4C7A1D9085B4F23A671C202 /* IOSBackgroundProtection.swift in Sources */,
+				F1A000010000000000000201 /* Mlx/MlxSlotManager.swift in Sources */,
+				F1A000010000000000000202 /* Mlx/MlxLoopbackServer.swift in Sources */,
+				F1A000010000000000000203 /* Mlx/RingAudioBuffer.swift in Sources */,
+				F1A000010000000000000204 /* Mlx/MlxAsrEngine.swift in Sources */,
+				F1A000010000000000000205 /* Mlx/MlxTtsEngine.swift in Sources */,
+				F1A000010000000000000206 /* Mlx/MlxFluxEngine.swift in Sources */,
+				F1A000010000000000000207 /* Mlx/CoreMlEmbedFace.swift in Sources */,
+				F1A000010000000000000208 /* Mlx/IosNativeTools.swift in Sources */,
+				F1A000010000000000000209 /* Mlx/MlxChannel.swift in Sources */,
 				D55000000000000000000501 /* IOSCompanionVoice.swift in Sources */,
 				D5480000000000000000C091 /* IOSSystemTools.swift in Sources */,
 				D5480000000000000000C081 /* IOSPhoneRunner.swift in Sources */,
@@ -999,7 +1039,7 @@
 				GENERATE_INFOPLIST_FILE = YES;
 				IPHONEOS_DEPLOYMENT_TARGET = 16.0;
 				MARKETING_VERSION = 1.0;
-				PRODUCT_BUNDLE_IDENTIFIER = io.github.ccch1mneyyy.dshgo.PhoneRunner;
+				PRODUCT_BUNDLE_IDENTIFIER = app.familypocket.assistant.PhoneRunner;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SDKROOT = iphoneos;
 				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
@@ -1023,7 +1063,7 @@
 				GENERATE_INFOPLIST_FILE = YES;
 				IPHONEOS_DEPLOYMENT_TARGET = 16.0;
 				MARKETING_VERSION = 1.0;
-				PRODUCT_BUNDLE_IDENTIFIER = io.github.ccch1mneyyy.dshgo.PhoneRunner;
+				PRODUCT_BUNDLE_IDENTIFIER = app.familypocket.assistant.PhoneRunner;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SDKROOT = iphoneos;
 				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
@@ -1046,7 +1086,7 @@
 				GENERATE_INFOPLIST_FILE = YES;
 				IPHONEOS_DEPLOYMENT_TARGET = 16.0;
 				MARKETING_VERSION = 1.0;
-				PRODUCT_BUNDLE_IDENTIFIER = io.github.ccch1mneyyy.dshgo.PhoneRunner;
+				PRODUCT_BUNDLE_IDENTIFIER = app.familypocket.assistant.PhoneRunner;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SDKROOT = iphoneos;
 				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
@@ -1126,7 +1166,7 @@
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				PRODUCT_BUNDLE_IDENTIFIER = io.github.ccch1mneyyy.dshgo;
+				PRODUCT_BUNDLE_IDENTIFIER = app.familypocket.assistant;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SWIFT_OBJC_BRIDGING_HEADER = "Runner/Runner-Bridging-Header.h";
 				SWIFT_VERSION = 5.0;
@@ -1142,7 +1182,7 @@
 				CURRENT_PROJECT_VERSION = 1;
 				GENERATE_INFOPLIST_FILE = YES;
 				MARKETING_VERSION = 1.0;
-				PRODUCT_BUNDLE_IDENTIFIER = io.github.ccch1mneyyy.dshgo.RunnerTests;
+				PRODUCT_BUNDLE_IDENTIFIER = app.familypocket.assistant.RunnerTests;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SWIFT_ACTIVE_COMPILATION_CONDITIONS = DEBUG;
 				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
@@ -1159,7 +1199,7 @@
 				CURRENT_PROJECT_VERSION = 1;
 				GENERATE_INFOPLIST_FILE = YES;
 				MARKETING_VERSION = 1.0;
-				PRODUCT_BUNDLE_IDENTIFIER = io.github.ccch1mneyyy.dshgo.RunnerTests;
+				PRODUCT_BUNDLE_IDENTIFIER = app.familypocket.assistant.RunnerTests;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SWIFT_VERSION = 5.0;
 				TEST_HOST = "$(BUILT_PRODUCTS_DIR)/Runner.app/$(BUNDLE_EXECUTABLE_FOLDER_PATH)/Runner";
@@ -1174,7 +1214,7 @@
 				CURRENT_PROJECT_VERSION = 1;
 				GENERATE_INFOPLIST_FILE = YES;
 				MARKETING_VERSION = 1.0;
-				PRODUCT_BUNDLE_IDENTIFIER = io.github.ccch1mneyyy.dshgo.RunnerTests;
+				PRODUCT_BUNDLE_IDENTIFIER = app.familypocket.assistant.RunnerTests;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SWIFT_VERSION = 5.0;
 				TEST_HOST = "$(BUILT_PRODUCTS_DIR)/Runner.app/$(BUNDLE_EXECUTABLE_FOLDER_PATH)/Runner";
@@ -1309,7 +1349,7 @@
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				PRODUCT_BUNDLE_IDENTIFIER = io.github.ccch1mneyyy.dshgo;
+				PRODUCT_BUNDLE_IDENTIFIER = app.familypocket.assistant;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SWIFT_OBJC_BRIDGING_HEADER = "Runner/Runner-Bridging-Header.h";
 				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
@@ -1333,7 +1373,7 @@
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				PRODUCT_BUNDLE_IDENTIFIER = io.github.ccch1mneyyy.dshgo;
+				PRODUCT_BUNDLE_IDENTIFIER = app.familypocket.assistant;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SWIFT_OBJC_BRIDGING_HEADER = "Runner/Runner-Bridging-Header.h";
 				SWIFT_VERSION = 5.0;
@@ -1357,7 +1397,7 @@
 					"@executable_path/../../Frameworks",
 				);
 				MARKETING_VERSION = "$(FLUTTER_BUILD_NAME)";
-				PRODUCT_BUNDLE_IDENTIFIER = io.github.ccch1mneyyy.dshgo.ShareExtension;
+				PRODUCT_BUNDLE_IDENTIFIER = app.familypocket.assistant.ShareExtension;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SKIP_INSTALL = YES;
 				SWIFT_VERSION = 5.0;
@@ -1381,7 +1421,7 @@
 					"@executable_path/../../Frameworks",
 				);
 				MARKETING_VERSION = "$(FLUTTER_BUILD_NAME)";
-				PRODUCT_BUNDLE_IDENTIFIER = io.github.ccch1mneyyy.dshgo.ShareExtension;
+				PRODUCT_BUNDLE_IDENTIFIER = app.familypocket.assistant.ShareExtension;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SKIP_INSTALL = YES;
 				SWIFT_VERSION = 5.0;
@@ -1405,7 +1445,7 @@
 					"@executable_path/../../Frameworks",
 				);
 				MARKETING_VERSION = "$(FLUTTER_BUILD_NAME)";
-				PRODUCT_BUNDLE_IDENTIFIER = io.github.ccch1mneyyy.dshgo.ShareExtension;
+				PRODUCT_BUNDLE_IDENTIFIER = app.familypocket.assistant.ShareExtension;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SKIP_INSTALL = YES;
 				SWIFT_VERSION = 5.0;
@@ -1432,7 +1472,7 @@
 				SWIFT_VERSION = 5.0;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				IPHONEOS_DEPLOYMENT_TARGET = 15.0;
-				PRODUCT_BUNDLE_IDENTIFIER = io.github.ccch1mneyyy.dshgo.CompanionWidget;
+				PRODUCT_BUNDLE_IDENTIFIER = app.familypocket.assistant.CompanionWidget;
 				CURRENT_PROJECT_VERSION = "$(FLUTTER_BUILD_NUMBER)";
 			};
 			name = Debug;
@@ -1456,7 +1496,7 @@
 				SWIFT_VERSION = 5.0;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				IPHONEOS_DEPLOYMENT_TARGET = 15.0;
-				PRODUCT_BUNDLE_IDENTIFIER = io.github.ccch1mneyyy.dshgo.CompanionWidget;
+				PRODUCT_BUNDLE_IDENTIFIER = app.familypocket.assistant.CompanionWidget;
 				CURRENT_PROJECT_VERSION = "$(FLUTTER_BUILD_NUMBER)";
 			};
 			name = Release;
@@ -1480,7 +1520,7 @@
 				SWIFT_VERSION = 5.0;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				IPHONEOS_DEPLOYMENT_TARGET = 15.0;
-				PRODUCT_BUNDLE_IDENTIFIER = io.github.ccch1mneyyy.dshgo.CompanionWidget;
+				PRODUCT_BUNDLE_IDENTIFIER = app.familypocket.assistant.CompanionWidget;
 				CURRENT_PROJECT_VERSION = "$(FLUTTER_BUILD_NUMBER)";
 			};
 			name = Profile;

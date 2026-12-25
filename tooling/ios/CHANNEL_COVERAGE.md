@@ -32,7 +32,7 @@ Flutter 的 `MethodChannel` 即使 iOS 未注册同名通道也能编译通过�
 | `dsh/web-files` | 仅 Android WebView 显式连接此选择器 | 核对 iOS WebKit 文件上传实际行为 |
 | `dsh/desktop` | 仅 Windows 与 macOS 桌面端的原生宿主（托盘或菜单栏、剪贴板附件、拖拽、开机自启、防火墙提权）；`hasRunnerChannel` 与 `Platform.isWindows` 门控 | 无需移植 |
 
-同名通道的**方法**也需核对：`dsh/media` 的 `saveVideoFile` 已补成 iOS 相册写入（编译和静态契约已验证，实际相册写入尚未做）；`dsh/voice` 的 `streamingPcm` 仍缺少 iOS 原生实时 PCM 帧（调用方捕获失败后回退到原来的识别方式）；`dsh/pet_overlay` 的 `configureCompanion` 和 `reloadPack` 在 iOS 宠物画中画中尚无对应处理，因此 iOS 设置不再提供网页伙伴悬浮渲染选择，控制器也不会启动该路线。App 内伙伴页面不受此限制。`dsh/notify/actions` 在 iOS 注册为空事件流，不属于缺失通道。`dsh/phone` 的 `androidShellStatus` / `configureAndroidShell` 新增 Android 专属的 `root` 后端与状态字段、`dsh/update` 的安装路线新增 `root`；两者在 iOS 都走不到（Android Shell 页与 APK 安装器只在 Android 展示，Root 选项还需本机 Root 插件解锁），Swift 不改。
+同名通道的**方法**也需核对：`dsh/mlx` 与 `dsh/mlx/events` 已在 iOS 原生侧由 `app/ios/Runner/Mlx/MlxChannel.swift` 注册并覆盖 9 个方法与 4 类事件（Android/OHOS 缺该通道时 Dart 侧静默降级）；`dsh/media` 的 `saveVideoFile` 已补成 iOS 相册写入（编译和静态契约已验证，实际相册写入尚未做）；`dsh/voice` 的 `streamingPcm` 仍缺少 iOS 原生实时 PCM 帧（调用方捕获失败后回退到原来的识别方式）；`dsh/pet_overlay` 的 `configureCompanion` 和 `reloadPack` 在 iOS 宠物画中画中尚无对应处理，因此 iOS 设置不再提供网页伙伴悬浮渲染选择，控制器也不会启动该路线。App 内伙伴页面不受此限制。`dsh/notify/actions` 在 iOS 注册为空事件流，不属于缺失通道。`dsh/phone` 的 `androidShellStatus` / `configureAndroidShell` 新增 Android 专属的 `root` 后端与状态字段、`dsh/update` 的安装路线新增 `root`；两者在 iOS 都走不到（Android Shell 页与 APK 安装器只在 Android 展示，Root 选项还需本机 Root 插件解锁），Swift 不改。
 
 这个清单只证明通道注册与静态调用关系，不证明真实设备上的麦克风、播放、后台或 WebKit 行为。新增共享 UI 功能若调用原生通道，应核对 iOS 注册、每个方法的返回类型和真机路径。
 

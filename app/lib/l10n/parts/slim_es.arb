@@ -16,5 +16,11 @@
   "slimStepSlimDetail": "Oculta lo que no vayas a usar",
   "slimPickTitle": "¿Qué prefieres ocultar?",
   "slimPickMessage": "Lo marcado se ocultará conservando tus datos. Puedes volver a mostrarlo en Ajustes › Interfaz.",
-  "slimPickConfirm": "Ocultar selección"
+  "slimPickConfirm": "Ocultar selección",
+  "slimPorch": "Porche social",
+  "slimPorchDetail": "Buzón ciego y sincronización social",
+  "slimWorkshop": "Taller",
+  "slimWorkshopDetail": "Taller en línea de temas y mascotas",
+  "slimFamilySimple": "Modo familiar simple",
+  "slimFamilySimpleDetail": "Oculta Taberna, noticias tech, ajustes de modelo y taller de imágenes"
 }

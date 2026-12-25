@@ -1,0 +1,174 @@
+import 'dart:convert';
+
+import 'package:http/http.dart' as http;
+
+import '../network/endpoint_resolver.dart';
+import 'family_kb_store.dart';
+
+class FamilySyncReport {
+  const FamilySyncReport({
+    required this.ackedSeq,
+    required this.pushedEvents,
+    required this.pushedOutbox,
+    required this.pulledCards,
+    required this.pulledLexicon,
+    required this.trimmedRawEvents,
+    required this.kbRevision,
+  });
+
+  final int ackedSeq;
+  final int pushedEvents;
+  final int pushedOutbox;
+  final int pulledCards;
+  final int pulledLexicon;
+  final int trimmedRawEvents;
+  final int kbRevision;
+}
+
+/// Runs the 4-step `/family/v1/sync/*` catch-up cycle on home Wi-Fi or nightly BGProcessingTask.
+class FamilySyncClient {
+  FamilySyncClient({
+    required this.store,
+    required this.resolver,
+    required this.deviceId,
+    required this.bearerToken,
+    required this.scopes,
+    http.Client? httpClient,
+  }) : _http = httpClient ?? http.Client();
+
+  final FamilyKbStore store;
+  final EndpointResolver resolver;
+  final String deviceId;
+  final String bearerToken;
+  final List<String> scopes;
+  final http.Client _http;
+
+  Map<String, String> get _headers => {
+    'Content-Type': 'application/json',
+    if (bearerToken.isNotEmpty) 'Authorization': 'Bearer $bearerToken',
+  };
+
+  Future<FamilySyncReport?> syncNow({DateTime? now}) async {
+    final baseUri = await resolver.resolve();
+    if (baseUri == null) return null;
+
+    final clock = now ?? DateTime.now();
+    final cursor = store.getSyncCursor('hub_nas');
+    final localKbRev = (cursor?['kb_revision'] as int?) ?? 0;
+    final pendingOutbox = store.queuedMcpOutbox();
+
+    // 1. Handshake
+    final hsResp = await _http.post(
+      baseUri.resolve('/family/v1/sync/handshake'),
+      headers: _headers,
+      body: jsonEncode({
+        'device_id': deviceId,
+        'local_head_seq': (cursor?['last_pushed_seq'] as int?) ?? 0,
+        'kb_revision': localKbRev,
+        'lexicon_ts': 0,
+        'voicepacks_manifest_hash': '',
+        'pending_outbox_count': pendingOutbox.length,
+      }),
+    );
+    if (hsResp.statusCode != 200) {
+      throw StateError('handshake failed: HTTP ${hsResp.statusCode}');
+    }
+    final hsJson = jsonDecode(hsResp.body) as Map<String, Object?>;
+    final nasKnownSeq = (hsJson['nas_known_seq'] as num?)?.toInt() ?? 0;
+
+    // 2. Push unacked raw_events + queued mcp_outbox
+    final eventsToPush = store.unackedEvents(deviceId, afterSeq: nasKnownSeq);
+    var ackedSeq = nasKnownSeq;
+    var pushedOutbox = 0;
+    if (eventsToPush.isNotEmpty || pendingOutbox.isNotEmpty) {
+      final pushResp = await _http.post(
+        baseUri.resolve('/family/v1/sync/push'),
+        headers: _headers,
+        body: jsonEncode({
+          'device_id': deviceId,
+          'events': eventsToPush,
+          'outbox_jobs': pendingOutbox,
+        }),
+      );
+      if (pushResp.statusCode != 200) {
+        throw StateError('push failed: HTTP ${pushResp.statusCode}');
+      }
+      final pushJson = jsonDecode(pushResp.body) as Map<String, Object?>;
+      ackedSeq = (pushJson['acked_seq'] as num?)?.toInt() ?? nasKnownSeq;
+      pushedOutbox = (pushJson['outbox_queued'] as num?)?.toInt() ?? pendingOutbox.length;
+      if (ackedSeq > 0) {
+        store.markAckedUpTo(deviceId, ackedSeq);
+      }
+    }
+
+    // 3. Pull delta (cards, lexicon, outbox receipts)
+    final pullUri = baseUri.resolve('/family/v1/sync/pull').replace(
+      queryParameters: {
+        'since_rev': '$localKbRev',
+        'scopes': scopes.join(','),
+      },
+    );
+    final pullResp = await _http.get(pullUri, headers: _headers);
+    if (pullResp.statusCode != 200) {
+      throw StateError('pull failed: HTTP ${pullResp.statusCode}');
+    }
+    final pullJson = jsonDecode(pullResp.body) as Map<String, Object?>;
+    final newKbRev = (pullJson['kb_revision'] as num?)?.toInt() ?? localKbRev;
+
+    var pulledCards = 0;
+    for (final raw in (pullJson['memory_cards'] as List<Object?>? ?? const [])) {
+      if (store.upsertMemoryCard(Map<String, Object?>.from(raw! as Map))) {
+        pulledCards++;
+      }
+    }
+
+    var pulledLexicon = 0;
+    for (final raw in (pullJson['lexicon_entries'] as List<Object?>? ?? const [])) {
+      final map = Map<String, Object?>.from(raw! as Map);
+      final aliases = (jsonDecode((map['wrong_aliases'] as String?) ?? '[]') as List<Object?>).cast<String>();
+      store.upsertLexiconEntry(
+        term: map['term']! as String,
+        pinyinNorm: map['pinyin_norm']! as String,
+        scope: (map['scope'] as String?) ?? 'real:family',
+        category: (map['category'] as String?) ?? 'custom',
+        wrongAliases: aliases,
+        logitBoost: (map['logit_boost'] as num?)?.toDouble() ?? 2.0,
+        updatedAtMs: (map['updated_at_ms'] as num?)?.toInt(),
+      );
+      pulledLexicon++;
+    }
+
+    for (final raw in (pullJson['mcp_outbox'] as List<Object?>? ?? const [])) {
+      final map = Map<String, Object?>.from(raw! as Map);
+      store.updateMcpOutboxState(
+        map['job_id']! as String,
+        map['state']! as String,
+        resultSummary: map['result_summary'] as String?,
+        nowMs: (map['updated_at_ms'] as num?)?.toInt(),
+      );
+    }
+
+    store.upsertSyncCursor(
+      peerId: 'hub_nas',
+      lastPulledSeq: ackedSeq,
+      lastPushedSeq: ackedSeq,
+      kbRevision: newKbRev,
+      syncedAtMs: clock.millisecondsSinceEpoch,
+    );
+
+    // 4. Trim acked L0 raw_events older than 14 days and checkpoint WAL.
+    final cutoffMs = clock.subtract(const Duration(days: 14)).millisecondsSinceEpoch;
+    final trimmed = store.trimAckedRawEvents(cutoffMs);
+    store.checkpointAndVacuum();
+
+    return FamilySyncReport(
+      ackedSeq: ackedSeq,
+      pushedEvents: eventsToPush.length,
+      pushedOutbox: pushedOutbox,
+      pulledCards: pulledCards,
+      pulledLexicon: pulledLexicon,
+      trimmedRawEvents: trimmed,
+      kbRevision: newKbRev,
+    );
+  }
+}

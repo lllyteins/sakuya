@@ -10,11 +10,16 @@ typedef MemoryRow = Map<String, Object?>;
 /// phone conversation before binding; retries keep this original identity.
 String companionUserMessageId(String? hostSessionId, String uniqueId) => 'user:${hostSessionId ?? ''}:$uniqueId';
 
+/// Supported real-world memory scopes: legacy `real` plus family 3-namespace partitions.
+const familyMemoryScopes = <String>{'real', 'real:family', 'real:husband', 'real:wife'};
+
+bool isRealMemoryScope(Object? scope) => scope is String && familyMemoryScopes.contains(scope);
+
 /// Only her actually presented screen lines carry this existing transcript ID.
 /// Raw screen contents are not submitted as conversation sources.
 bool isCompanionScreenMemorySource(MemoryRow source) =>
     source['role'] == 'assistant' &&
-    source['scope'] == 'real' &&
+    isRealMemoryScope(source['scope']) &&
     (source['id'] as String).startsWith('screen:');
 
 class MemoryBatch {
@@ -283,7 +288,7 @@ MemoryRow parseExtractionProposal(String raw, MemoryBatch batch) {
       final quote = _text(reference['quote']);
       if (source == null ||
           source['role'] != 'user' ||
-          source['scope'] != 'real' ||
+          !isRealMemoryScope(source['scope']) ||
           !(source['quote_parts'] as List<String>? ?? [source['text']! as String]).any((part) => part.contains(quote))) {
         throw const FormatException('Evidence is not from this real source version');
       }
@@ -450,7 +455,7 @@ bool isMemoryResponsePreference(MemoryRow card) {
   final wording = card['manual'] == true
       ? [card['text']! as String]
       : evidence
-            .where((source) => source['role'] == 'user' && source['scope'] == 'real')
+            .where((source) => source['role'] == 'user' && isRealMemoryScope(source['scope']))
             .map((source) => source['quote']! as String);
   return wording.any((text) {
     final normalized = normalizeMemoryText(text);
@@ -476,7 +481,7 @@ String _memoryBlock(List<MemoryRow> cards) => jsonEncode({
 /// Shared eligibility for lexical and vector ranking. Retrieval algorithms do
 /// not relax the stored source, status, expiry or explicit-topic conditions.
 bool isMemoryContextEligible(MemoryRow card, {required int nowMs, Set<String> explicitTopicIds = const {}}) {
-  if (card['scope'] != 'real' ||
+  if (!isRealMemoryScope(card['scope']) ||
       card['eligible'] != true ||
       card['status'] == 'withdrawn' ||
       const ['cancelled', 'postponed'].contains(card['plan_state'])) {
@@ -620,7 +625,7 @@ bool _correctionAnchor(MemoryRow card, String replacement) {
       ? [body]
       : [
           for (final source in (card['evidence']! as List<Object?>).cast<MemoryRow>())
-            if (source['role'] == 'user' && source['scope'] == 'real') normalizeMemoryText(source['quote']! as String),
+            if (source['role'] == 'user' && isRealMemoryScope(source['scope'])) normalizeMemoryText(source['quote']! as String),
         ];
   return _keywords(card).any(
     (word) =>
@@ -635,7 +640,7 @@ MemoryRow _correction(String replacement, String? target, List<MemoryRow> cards)
   final candidates = cards
       .where(
         (card) =>
-            card['scope'] == 'real' &&
+            isRealMemoryScope(card['scope']) &&
             card['eligible'] == true &&
             card['status'] == 'current' &&
             (target == null
@@ -668,7 +673,7 @@ Set<String> explicitMemoryTopics(String input, Iterable<MemoryRow> cards) {
   final target = match.group(1)!.trim();
   final topics = <String>{
     for (final card in cards)
-      if (card['scope'] == 'real' &&
+      if (isRealMemoryScope(card['scope']) &&
           card['eligible'] == true &&
           card['status'] != 'withdrawn' &&
           _matchesControlTarget(card, target))
@@ -719,7 +724,7 @@ MemoryRow? parseMemoryControl(String input, List<MemoryRow> cards, {List<MemoryR
   if (!RegExp(r'^(?:这|那)(?:件事|个事|事)$').hasMatch(target!)) {
     final ending = RegExp(r'[。.!！?？]+$');
     for (final card in cards) {
-      if (card['scope'] != 'real') {
+      if (!isRealMemoryScope(card['scope'])) {
         continue;
       }
       // An exact stored sentence can identify one stale fact for deletion.

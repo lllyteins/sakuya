@@ -75,6 +75,24 @@ class SpeechChannelContract(unittest.TestCase):
         self.assertTrue({'status', 'checkConnection', 'downloadDDI', 'mountDDI'} <= dart_methods)
         self.assertFalse(dart_methods - ios_methods, sorted(dart_methods - ios_methods))
 
+    def test_mlx_channel_methods_match_swift_handler(self):
+        dart = (ROOT / 'app/lib/mlx/mlx_channel.dart').read_text()
+        swift = (ROOT / 'app/ios/Runner/Mlx/MlxChannel.swift').read_text()
+        plugin = (ROOT / 'app/ios/Runner/DshPlugin.swift').read_text()
+        self.assertIn("MethodChannel('dsh/mlx')", dart)
+        self.assertIn("EventChannel('dsh/mlx/events')", dart)
+        self.assertIn('FlutterMethodChannel(name: "dsh/mlx"', swift)
+        self.assertIn('FlutterEventChannel(name: "dsh/mlx/events"', swift)
+        self.assertIn('MlxChannel(messenger: messenger)', plugin)
+        dart_methods = set(re.findall(r"invoke(?:Map)?Method(?:<[^>]+>)?\(\s*'([A-Za-z]+)'", dart))
+        ios_methods = set(re.findall(r'case "([A-Za-z]+)":', swift))
+        expected = {
+            'getStatus', 'switchBrainSlot', 'startQuickVoiceCapture', 'stopQuickVoiceCapture',
+            'speakTtsChunk', 'stopTts', 'encodeCustomVoicepack', 'generateImage', 'embedAndDetectFaces',
+        }
+        self.assertEqual(dart_methods, expected)
+        self.assertFalse(dart_methods - ios_methods, sorted(dart_methods - ios_methods))
+
 
 class IOSProjectSourceContract(unittest.TestCase):
     @staticmethod

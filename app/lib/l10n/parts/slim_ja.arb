@@ -16,5 +16,11 @@
   "slimStepSlimDetail": "使わない機能を選んで非表示",
   "slimPickTitle": "どの機能を使いませんか？",
   "slimPickMessage": "チェックした機能は非表示になりますが、データはそのまま残ります。設定 › インターフェース からいつでも戻せます。",
-  "slimPickConfirm": "選択した機能を非表示"
+  "slimPickConfirm": "選択した機能を非表示",
+  "slimPorch": "ポーチ交流",
+  "slimPorchDetail": "ブラインドポストとオーシャンパルスの同期",
+  "slimWorkshop": "ワークショップ",
+  "slimWorkshopDetail": "オンラインテーマとペット素材の工房",
+  "slimFamilySimple": "ファミリーシンプルモード",
+  "slimFamilySimpleDetail": "酒場・テック情報・モデル調整・画像工房を隠し、家族チャットと知識検索のみ表示"
 }

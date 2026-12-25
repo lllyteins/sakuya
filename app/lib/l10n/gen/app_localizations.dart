@@ -53195,6 +53195,42 @@ abstract class L10n {
   /// **'收起所选'**
   String get slimPickConfirm;
 
+  /// No description provided for @slimPorch.
+  ///
+  /// In zh, this message translates to:
+  /// **'门廊串门'**
+  String get slimPorch;
+
+  /// No description provided for @slimPorchDetail.
+  ///
+  /// In zh, this message translates to:
+  /// **'盲信箱与海洋脉冲社交同步'**
+  String get slimPorchDetail;
+
+  /// No description provided for @slimWorkshop.
+  ///
+  /// In zh, this message translates to:
+  /// **'创意工坊'**
+  String get slimWorkshop;
+
+  /// No description provided for @slimWorkshopDetail.
+  ///
+  /// In zh, this message translates to:
+  /// **'在线主题与桌宠素材工坊'**
+  String get slimWorkshopDetail;
+
+  /// No description provided for @slimFamilySimple.
+  ///
+  /// In zh, this message translates to:
+  /// **'家人极简模式'**
+  String get slimFamilySimple;
+
+  /// No description provided for @slimFamilySimpleDetail.
+  ///
+  /// In zh, this message translates to:
+  /// **'一键隐藏酒馆、科技资讯、参数调试与生图工坊，仅保留清爽家庭对话与知识检索'**
+  String get slimFamilySimpleDetail;
+
   /// No description provided for @porchTab.
   ///
   /// In zh, this message translates to:

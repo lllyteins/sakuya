@@ -71,11 +71,36 @@ struct NewChatIntent: AppIntent {
   }
 }
 
+@available(iOS 16.0, *)
+struct QuickCaptureIntent: AppIntent {
+  static var title: LocalizedStringResource = "Quick Voice Capture"
+  static var description = IntentDescription("Starts <150ms ring-buffer voice capture immediately before models finish loading.")
+  static var openAppWhenRun = true
+
+  @MainActor
+  func perform() async throws -> some IntentResult {
+    let hour = Calendar.current.component(.hour, from: Date())
+    let silentNight = hour >= 22 || hour < 7
+    let captureId = MlxAsrEngine.shared.startQuickCapture(
+      hotwords: [],
+      contextPrompt: "",
+      silentFeedback: silentNight
+    )
+    SystemEntries.send(["kind": "quick_capture", "captureId": captureId])
+    return .result()
+  }
+}
+
 /// What Siri and the Shortcuts app offer without any setup. A free-text message can't be part
 /// of a spoken phrase, so Siri asks for it after "Ask DSH Go".
 @available(iOS 16.0, *)
 struct DshShortcuts: AppShortcutsProvider {
   static var appShortcuts: [AppShortcut] {
+    AppShortcut(
+      intent: QuickCaptureIntent(),
+      phrases: ["Quick capture in \(.applicationName)"],
+      shortTitle: "Quick Capture",
+      systemImageName: "waveform.circle")
     AppShortcut(
       intent: AskDshIntent(),
       phrases: ["Ask \(.applicationName)", "Ask \(.applicationName) something"],

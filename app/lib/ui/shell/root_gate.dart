@@ -27,6 +27,7 @@ import '../../state/onboarding_state.dart';
 import '../../state/settings_state.dart';
 import '../../state/ui_mode_state.dart';
 import '../../ui_config/ui_skill.dart';
+import '../../usage/usage_net.dart' show UsageBuild;
 import '../../usage/usage_stats.dart';
 import '../common/usage_privacy_notice.dart';
 import '../onboarding/onboarding_flow.dart';
@@ -61,10 +62,16 @@ OnboardingStep? initialOnboardingStep({
   required bool hasApiKey,
   required OnboardingPrefs prefs,
   bool hasCustomProvider = false,
+  bool runtimeAvailable = true,
 }) {
   // The phone's set-up unpacks a Linux guest and asks for a key; a computer has neither, and
   // its own first run is the desktop app's (docs/design/desktop.md).
   if (isDesktop) return null;
+  if (!runtimeAvailable) {
+    if (!prefs.welcomeSeen) return OnboardingStep.welcome;
+    if (!hasApiKey && !hasCustomProvider && !prefs.keySkipped) return OnboardingStep.apiKey;
+    return null;
+  }
   final installedCurrent = status.installedVersion != null && status.installedVersion == status.bundledVersion;
   final needsRuntime = switch (status.phase) {
     RuntimePhase.notInstalled || RuntimePhase.installing => true,
@@ -179,14 +186,16 @@ class _RootGateState extends ConsumerState<RootGate> {
   void _afterOfficialChannels() {
     unawaited(_prefs.markOfficialChannelsSeen());
     final settings = ref.read(settingsProvider);
-    final status = ref.read(localRuntimeProvider).status;
+    final runtime = ref.read(localRuntimeProvider);
+    final status = runtime.status;
     final prefs = ref.read(onboardingPrefsProvider).copyWith(officialChannelsSeen: true);
-    _chooseRuntime = runtimeStepAsks(status);
+    _chooseRuntime = runtime.available && runtimeStepAsks(status);
     final next = initialOnboardingStep(
       status: status,
       hasApiKey: settings.hasApiKey,
       hasCustomProvider: settings.customProviderIds.isNotEmpty,
       prefs: prefs,
+      runtimeAvailable: runtime.available,
     );
     if (_chooseRuntime && next != null) ref.read(localFootprintProvider);
     if (next == null) {
@@ -208,7 +217,9 @@ class _RootGateState extends ConsumerState<RootGate> {
   void _afterKey() {
     if (_beside) return _finishBeside();
     _autoStartDone = true;
-    unawaited(EngineControl.ensureStarted(_container));
+    if (ref.read(localRuntimeProvider).available) {
+      unawaited(EngineControl.ensureStarted(_container));
+    }
     _goTo(null);
   }
 
@@ -242,7 +253,9 @@ class _RootGateState extends ConsumerState<RootGate> {
     unawaited(_prefs.setSetupStep(SetupStep.slim));
     _startUnpack();
     _goTo(OnboardingStep.slim);
-    unawaited(showUsagePrivacyNotice(context, platform: ref.read(operatingSystemProvider)));
+    if (UsageBuild.active) {
+      unawaited(showUsagePrivacyNotice(context, platform: ref.read(operatingSystemProvider)));
+    }
   }
 
   /// Past 要精简一点吗: on with the setup beside the unpack, or home from a
@@ -407,6 +420,7 @@ class _RootGateState extends ConsumerState<RootGate> {
       ref.listen(localRuntimeProvider.select((s) => s.status.phase), (prev, next) {
         if (_decided &&
             _step == null &&
+            ref.read(localRuntimeProvider).available &&
             next == RuntimePhase.notInstalled &&
             prev != RuntimePhase.notInstalled &&
             !ref.read(onboardingPrefsProvider).localDeclined) {
@@ -446,9 +460,10 @@ class _RootGateState extends ConsumerState<RootGate> {
 
     final Widget child;
     final loaded = settingsLoaded && runtimeLoaded && prefsLoaded;
-    final RuntimeStatus? runtimeStatus = !isDesktop && !_decided && loaded
-        ? ref.read(localRuntimeProvider).status
+    final LocalRuntimeState? localRuntime = !isDesktop && !_decided && loaded
+        ? ref.read(localRuntimeProvider)
         : null;
+    final RuntimeStatus? runtimeStatus = localRuntime?.status;
     final OnboardingPrefs? onboardingPrefs = !_decided && loaded ? ref.read(onboardingPrefsProvider) : null;
     final pendingStep = _decided
         ? _step
@@ -460,6 +475,7 @@ class _RootGateState extends ConsumerState<RootGate> {
                     hasApiKey: settings.hasApiKey,
                     hasCustomProvider: settings.customProviderIds.isNotEmpty,
                     prefs: onboardingPrefs!,
+                    runtimeAvailable: localRuntime!.available,
                   );
                 }()
               : null);
@@ -473,10 +489,10 @@ class _RootGateState extends ConsumerState<RootGate> {
       if (!_decided) {
         _decided = true;
         _step = pendingStep;
-        _chooseRuntime = !isDesktop && runtimeStepAsks(runtimeStatus!);
+        _chooseRuntime = !isDesktop && localRuntime!.available && runtimeStepAsks(runtimeStatus!);
         // The choice shows what installing costs: read it before it opens.
         if (_chooseRuntime && _step != null) ref.read(localFootprintProvider);
-        if (!isDesktop && _step != OnboardingStep.officialChannels) {
+        if (!isDesktop && localRuntime!.available && _step != OnboardingStep.officialChannels) {
           _resumeBeside(onboardingPrefs!.setupStep, runtimeStatus!);
         }
       }
@@ -495,7 +511,16 @@ class _RootGateState extends ConsumerState<RootGate> {
           onRemote: _useRemote,
           onWelcomeDone: () {
             unawaited(ref.read(onboardingPrefsProvider.notifier).markWelcomeSeen());
-            _chooseRuntime = runtimeStepAsks(ref.read(localRuntimeProvider).status);
+            final runtime = ref.read(localRuntimeProvider);
+            if (!runtime.available) {
+              unawaited(ref.read(onboardingPrefsProvider.notifier).markOfficialChannelsSeen());
+              final settings = ref.read(settingsProvider);
+              final prefs = ref.read(onboardingPrefsProvider);
+              _chooseRuntime = false;
+              _goTo(settings.hasModelAccess || prefs.keySkipped ? null : OnboardingStep.apiKey);
+              return;
+            }
+            _chooseRuntime = runtimeStepAsks(runtime.status);
             final seen = ref.read(onboardingPrefsProvider).officialChannelsSeen;
             _goTo(seen ? OnboardingStep.runtime : OnboardingStep.officialChannels);
           },
@@ -509,9 +534,8 @@ class _RootGateState extends ConsumerState<RootGate> {
             if (mounted) _maybeAutoStart();
           });
         }
-        // The native shell or the web page, by 界面 (ui_mode_state.dart); an
-        // install from before usage statistics is told about them there, once.
-        child = UsageUpgradeNotice(child: widget.home ?? const ModeHome());
+        final home = widget.home ?? const ModeHome();
+        child = UsageBuild.active ? UsageUpgradeNotice(child: home) : home;
       }
     }
     if (child is! _Splash && !_launchReady) {

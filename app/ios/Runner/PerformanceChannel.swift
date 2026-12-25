@@ -61,6 +61,9 @@ final class PerformanceChannel: NSObject, FlutterStreamHandler {
     lowPower = info.isLowPowerModeEnabled
     scheduleRecovery()
     if thermalChanged || powerChanged {
+      if policy.mlxThermalMode == "cloud_safe" {
+        MlxSlotManager.shared.evictAll(reason: "thermal_critical")
+      }
       sequence += 1
       sink?(snapshot())
     }
@@ -73,11 +76,12 @@ final class PerformanceChannel: NSObject, FlutterStreamHandler {
     guard let since = policy.coolSince else { return }
     let work = DispatchWorkItem { [weak self] in self?.refresh() }
     recovery = work
-    let wait = max(since + ThermalPolicy.recovery - ProcessInfo.processInfo.systemUptime, 0.001)
+    let wait = max(since + policy.activeRecoveryInterval - ProcessInfo.processInfo.systemUptime, 0.001)
     DispatchQueue.main.asyncAfter(deadline: .now() + wait, execute: work)
   }
 
   private func snapshot() -> [String: Any] {
+    let effectiveMode = (policy.mlxThermalMode == "full_local" && lowPower) ? "hybrid_cool" : policy.mlxThermalMode
     var thermal: [String: Any] = [
       "platform": "ios",
       "supported": true,
@@ -86,7 +90,8 @@ final class PerformanceChannel: NSObject, FlutterStreamHandler {
       "thermalLightweight": policy.lightweight,
       "lowPowerMode": lowPower,
       "level": policy.level,
-      "recoveryAfterMs": Int(ThermalPolicy.recovery * 1000),
+      "mlxThermalMode": effectiveMode,
+      "recoveryAfterMs": Int(policy.activeRecoveryInterval * 1000),
     ]
     if let status = policy.state?.rawValue { thermal["status"] = status }
     if let since = policy.coolSince { thermal["coolSinceUptimeMs"] = Int(since * 1000) }
@@ -119,15 +124,28 @@ final class PerformanceChannel: NSObject, FlutterStreamHandler {
   }
 }
 
-/// `serious` is where iOS says performance is affected, the nearest to Android's MODERATE and
-/// HarmonyOS's WARM: `fair` is ordinary on a phone that's charging. Once light it stays light
-/// until 30 seconds of being cool, in system uptime: product hysteresis, not a cooling time.
+/// 4-level thermal hysteresis state machine (spec section 7):
+/// - nominal/fair -> `full_local`
+/// - serious (or lowPowerMode) -> `hybrid_cool` (30s monotonic uptime debounce to recover)
+/// - critical -> `cloud_safe` (evicts all MLX weights; 60s debounce to step back to `hybrid_cool`)
 private struct ThermalPolicy {
   static let recovery: TimeInterval = 30
+  static let criticalRecovery: TimeInterval = 60
 
   private(set) var state: ProcessInfo.ThermalState?
   private(set) var lightweight = false
+  private(set) var criticalLocked = false
   private(set) var coolSince: TimeInterval?
+
+  var activeRecoveryInterval: TimeInterval {
+    criticalLocked ? Self.criticalRecovery : Self.recovery
+  }
+
+  var mlxThermalMode: String {
+    if criticalLocked { return "cloud_safe" }
+    if lightweight { return "hybrid_cool" }
+    return "full_local"
+  }
 
   var level: String {
     switch state {
@@ -141,13 +159,37 @@ private struct ThermalPolicy {
 
   /// Whether anything observable changed.
   mutating func update(_ value: ProcessInfo.ThermalState, now: TimeInterval) -> Bool {
-    let before = (state, lightweight, coolSince)
+    let before = (state, lightweight, criticalLocked, coolSince)
     switch value {
-    case .serious, .critical:
+    case .critical:
       lightweight = true
+      criticalLocked = true
       coolSince = nil
+    case .serious:
+      lightweight = true
+      if criticalLocked {
+        if let since = coolSince {
+          if now - since >= Self.criticalRecovery {
+            criticalLocked = false
+            coolSince = nil
+          }
+        } else {
+          coolSince = now
+        }
+      } else {
+        coolSince = nil
+      }
     case .nominal, .fair:
-      if lightweight {
+      if criticalLocked {
+        if let since = coolSince {
+          if now - since >= Self.criticalRecovery {
+            criticalLocked = false
+            coolSince = now
+          }
+        } else {
+          coolSince = now
+        }
+      } else if lightweight {
         if let since = coolSince {
           if now - since >= Self.recovery {
             lightweight = false
@@ -158,10 +200,9 @@ private struct ThermalPolicy {
         }
       }
     @unknown default:
-      // Not evidence of cooling.
       return false
     }
     state = value
-    return before.0 != state || before.1 != lightweight || before.2 != coolSince
+    return before.0 != state || before.1 != lightweight || before.2 != criticalLocked || before.3 != coolSince
   }
 }

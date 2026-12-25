@@ -211,11 +211,13 @@ class RealCompanionSocialController extends CompanionSocialController {
   /// started it, whether or not she is shown right now.
   bool get _ownGeneration => (Zone.current[this] ?? _generation) == _generation;
 
-  bool _isCurrent(int? epoch) =>
-      _ownGeneration &&
-      ref.mounted &&
-      ref.read(slimModeProvider).shows(SlimFeature.companion) &&
-      (epoch == null || epoch == _rosterEpoch);
+  bool _isCurrent(int? epoch) {
+    if (!_ownGeneration || !ref.mounted) return false;
+    final slim = ref.read(slimModeProvider);
+    return slim.shows(SlimFeature.companion) &&
+        slim.shows(SlimFeature.porch) &&
+        (epoch == null || epoch == _rosterEpoch);
+  }
 
   void _checkLive([int? epoch]) {
     if (!_isCurrent(epoch)) throw const _SocialActionCancelled();

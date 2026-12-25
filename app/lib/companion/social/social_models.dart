@@ -38,11 +38,15 @@ final companionSocialProvider = NotifierProvider<CompanionSocialController, Comp
 Future<void> resumeExistingSocial(WidgetRef ref) async {
   try {
     await ref.read(slimModeProvider.notifier).ready;
-    if (!ref.context.mounted || !ref.read(slimModeProvider).shows(SlimFeature.companion)) return;
+    bool porchEnabled() {
+      final slim = ref.read(slimModeProvider);
+      return slim.shows(SlimFeature.companion) && slim.shows(SlimFeature.porch);
+    }
+    if (!ref.context.mounted || !porchEnabled()) return;
     final storage = ref.read(socialIdentityStoreProvider);
     final identity = await storage.read(socialIdentityKey);
     // Put away while that was read: leave it be.
-    if (identity != null && ref.context.mounted && ref.read(slimModeProvider).shows(SlimFeature.companion)) {
+    if (identity != null && ref.context.mounted && porchEnabled()) {
       ref.read(companionSocialProvider.notifier);
     }
   } on Exception {

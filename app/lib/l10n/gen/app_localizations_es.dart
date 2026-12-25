@@ -30880,6 +30880,24 @@ class L10nEs extends L10n {
   String get slimPickConfirm => 'Ocultar selección';
 
   @override
+  String get slimPorch => 'Porche social';
+
+  @override
+  String get slimPorchDetail => 'Buzón ciego y sincronización social';
+
+  @override
+  String get slimWorkshop => 'Taller';
+
+  @override
+  String get slimWorkshopDetail => 'Taller en línea de temas y mascotas';
+
+  @override
+  String get slimFamilySimple => 'Modo familiar simple';
+
+  @override
+  String get slimFamilySimpleDetail => 'Oculta Taberna, noticias tech, ajustes de modelo y taller de imágenes';
+
+  @override
   String get porchTab => 'Porche';
 
   @override

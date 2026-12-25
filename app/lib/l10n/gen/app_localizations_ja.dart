@@ -29166,6 +29166,24 @@ class L10nJa extends L10n {
   String get slimPickConfirm => '選択した機能を非表示';
 
   @override
+  String get slimPorch => 'ポーチ交流';
+
+  @override
+  String get slimPorchDetail => 'ブラインドポストとオーシャンパルスの同期';
+
+  @override
+  String get slimWorkshop => 'ワークショップ';
+
+  @override
+  String get slimWorkshopDetail => 'オンラインテーマとペット素材の工房';
+
+  @override
+  String get slimFamilySimple => 'ファミリーシンプルモード';
+
+  @override
+  String get slimFamilySimpleDetail => '酒場・テック情報・モデル調整・画像工房を隠し、家族チャットと知識検索のみ表示';
+
+  @override
   String get porchTab => 'ポーチ';
 
   @override

@@ -93,6 +93,7 @@ final class DshPlugin: NSObject, FlutterPlugin, FlutterSceneLifeCycleDelegate {
       NativeFilesChannel(messenger: messenger),
       NativeMediaChannel(messenger: messenger),
       IslandsChannel(registrar: registrar),
+      MlxChannel(messenger: messenger),
       // In a build without the engine, the runtime controller subscribes before it learns
       // there is none, and activating a stream with no handler reports an error to Flutter.
       EngineChannel.isBundled

@@ -1,0 +1,206 @@
+import Foundation
+import UIKit
+#if canImport(MLX)
+import MLX
+#endif
+
+enum BrainSlot: String, CaseIterable {
+  case none = "none"
+  case qwen35_4b = "qwen35_4b"
+  case gemma4_e4b = "gemma4_e4b"
+  case flux2_klein = "flux2_klein"
+
+  /// Approximate resident footprint in MB on 8 GB A18/A18 Pro.
+  var estimatedMb: Int {
+    switch self {
+    case .none: return 0
+    case .qwen35_4b: return 2500
+    case .gemma4_e4b: return 3200
+    case .flux2_klein: return 2900
+    }
+  }
+}
+
+/// Exclusive 8 GB unified-memory slot state machine with crash-loop circuit breaker (`loading_guard`)
+/// and 30-second background eviction to avoid iOS Jetsam and Metal background submission crashes.
+final class MlxSlotManager {
+  static let shared = MlxSlotManager()
+  static let loadingGuardKey = "familypocket.mlx.loading_guard"
+  static let backgroundEvictionDelay: TimeInterval = 30.0
+
+  private let queue = DispatchQueue(label: "app.familypocket.mlx.slot")
+  private let defaults: UserDefaults
+
+  private(set) var activeSlot: BrainSlot = .none
+  private(set) var activeModelPath: String?
+  private(set) var asrLoaded: Bool = false
+  private(set) var ttsLoaded: Bool = false
+  private(set) var safeModeTripped: String?
+  private(set) var cacheLimitBytes: Int = 512 * 1024 * 1024
+
+  private var backgroundTimer: DispatchWorkItem?
+  private var inFlightGeneration: Task<Void, Never>?
+  var onSlotEvicted: ((String) -> Void)?
+
+  init(defaults: UserDefaults = .standard) {
+    self.defaults = defaults
+    if let stuckSlot = defaults.string(forKey: Self.loadingGuardKey), !stuckSlot.isEmpty {
+      // Previous launch crashed mid-load: trip Safe Mode and skip local weight auto-load.
+      safeModeTripped = stuckSlot
+      defaults.removeObject(forKey: Self.loadingGuardKey)
+      defaults.synchronize()
+    }
+    observeLifecycle()
+  }
+
+  private func observeLifecycle() {
+    let center = NotificationCenter.default
+    center.addObserver(self, selector: #selector(handleDidEnterBackground), name: UIApplication.didEnterBackgroundNotification, object: nil)
+    center.addObserver(self, selector: #selector(handleWillEnterForeground), name: UIApplication.willEnterForegroundNotification, object: nil)
+    center.addObserver(self, selector: #selector(handleMemoryWarning), name: UIApplication.didReceiveMemoryWarningNotification, object: nil)
+  }
+
+  func resetSafeMode() {
+    queue.sync { safeModeTripped = nil }
+  }
+
+  func currentFootprintMb() -> Int {
+    queue.sync {
+      activeSlot.estimatedMb + (asrLoaded ? 450 : 0) + (ttsLoaded ? 480 : 0)
+    }
+  }
+
+  func registerInFlightTask(_ task: Task<Void, Never>) {
+    queue.sync {
+      inFlightGeneration?.cancel()
+      inFlightGeneration = task
+    }
+  }
+
+  func cancelInFlight() {
+    queue.sync {
+      inFlightGeneration?.cancel()
+      inFlightGeneration = nil
+    }
+  }
+
+  /// Switches the exclusive brain slot, always evicting the previous slot and clearing GPU cache first.
+  func switchBrainSlot(to target: BrainSlot, modelPath: String?) -> (ok: Bool, loadMs: Int) {
+    let start = ProcessInfo.processInfo.systemUptime
+    return queue.sync {
+      if target != .none, let tripped = safeModeTripped, tripped == target.rawValue {
+        return (false, 0)
+      }
+      if activeSlot == target && activeModelPath == modelPath {
+        return (true, 0)
+      }
+
+      // Evict previous slot before allocating next weights to guarantee zero overlap in 8 GB RAM.
+      inFlightGeneration?.cancel()
+      inFlightGeneration = nil
+      activeSlot = .none
+      activeModelPath = nil
+      clearGpuCacheLocked()
+
+      if target == .none {
+        let elapsed = Int((ProcessInfo.processInfo.systemUptime - start) * 1000)
+        return (true, elapsed)
+      }
+
+      // Set loading_guard before weight mmap/load; cleared only after load succeeds.
+      defaults.set(target.rawValue, forKey: Self.loadingGuardKey)
+      defaults.synchronize()
+
+      if target == .flux2_klein {
+        setCacheLimitLocked(32 * 1024 * 1024)
+      } else {
+        setCacheLimitLocked(512 * 1024 * 1024)
+      }
+
+      activeSlot = target
+      activeModelPath = modelPath
+
+      defaults.removeObject(forKey: Self.loadingGuardKey)
+      defaults.synchronize()
+
+      let elapsed = Int((ProcessInfo.processInfo.systemUptime - start) * 1000)
+      return (true, elapsed)
+    }
+  }
+
+  /// Temporarily evicts the 4B brain slot while running a memory-sensitive stage (e.g. 4s voicepack encode).
+  func withBrainEvicted<T>(_ body: () throws -> T) rethrows -> T {
+    let previous = queue.sync { (activeSlot, activeModelPath) }
+    _ = switchBrainSlot(to: .none, modelPath: nil)
+    defer {
+      if previous.0 != .none {
+        _ = switchBrainSlot(to: previous.0, modelPath: previous.1)
+      }
+    }
+    return try body()
+  }
+
+  func evictAll(reason: String) {
+    var didEvict = false
+    queue.sync {
+      inFlightGeneration?.cancel()
+      inFlightGeneration = nil
+      if activeSlot != .none || asrLoaded || ttsLoaded {
+        didEvict = true
+      }
+      activeSlot = .none
+      activeModelPath = nil
+      asrLoaded = false
+      ttsLoaded = false
+      clearGpuCacheLocked()
+    }
+    if didEvict {
+      onSlotEvicted?(reason)
+    }
+  }
+
+  func setAsrLoaded(_ loaded: Bool) {
+    queue.sync { asrLoaded = loaded }
+  }
+
+  func setTtsLoaded(_ loaded: Bool) {
+    queue.sync { ttsLoaded = loaded }
+  }
+
+  func setCacheLimit(_ bytes: Int) {
+    queue.sync { setCacheLimitLocked(bytes) }
+  }
+
+  private func setCacheLimitLocked(_ bytes: Int) {
+    cacheLimitBytes = bytes
+    #if canImport(MLX)
+    MLX.GPU.set(cacheLimit: bytes)
+    #endif
+  }
+
+  private func clearGpuCacheLocked() {
+    #if canImport(MLX)
+    MLX.GPU.clearCache()
+    #endif
+  }
+
+  @objc private func handleDidEnterBackground() {
+    // Cancel in-flight GPU work immediately so Metal never submits from background.
+    cancelInFlight()
+    backgroundTimer?.cancel()
+    let item = DispatchWorkItem { [weak self] in
+      self?.evictAll(reason: "background_timeout")
+    }
+    backgroundTimer = item
+    DispatchQueue.main.asyncAfter(deadline: .now() + Self.backgroundEvictionDelay, execute: item)
+  }
+
+  @objc private func handleWillEnterForeground() {
+    backgroundTimer?.cancel()
+    backgroundTimer = nil
+  }
+
+  @objc private func handleMemoryWarning() {
+    evictAll(reason: "memory_warning")
+  }
+}

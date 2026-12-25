@@ -273,7 +273,7 @@ class FamilyKbStore {
     );
   }
 
-  /// Layer 2 ASR <2ms near-homophone hint: checks wrong_aliases and normalized pinyin Levenshtein <= 1.
+  /// Layer 2 ASR <2ms near-homophone hint: checks wrong_aliases and sliding-window pinyin Levenshtein <= 1.
   List<String> nearHomophoneHints(String transcript, String transcriptPinyinNorm) {
     final rows = _db.select('SELECT term, pinyin_norm, wrong_aliases FROM lexicon_entries');
     final hints = <String>[];
@@ -291,12 +291,30 @@ class FamilyKbStore {
       }
       if (!matched) {
         final targetPinyin = r['pinyin_norm'] as String;
-        if (targetPinyin.isNotEmpty && _levenshtein(transcriptPinyinNorm, targetPinyin) <= 1) {
+        if (targetPinyin.isNotEmpty && _containsNearPinyin(transcriptPinyinNorm, targetPinyin)) {
           hints.add('[ASR近音候选: "$transcript" 可能指家庭词条 "$term"]');
         }
       }
     }
     return hints;
+  }
+
+  static bool _containsNearPinyin(String haystack, String needle) {
+    if (haystack.isEmpty || needle.isEmpty) return false;
+    if (haystack.contains(needle)) return true;
+    final n = needle.length;
+    if (haystack.length <= n + 1) {
+      return _levenshtein(haystack, needle) <= 1;
+    }
+    for (var winLen = (n > 1 ? n - 1 : 1); winLen <= n + 1; winLen++) {
+      if (winLen > haystack.length) continue;
+      for (var i = 0; i <= haystack.length - winLen; i++) {
+        if (_levenshtein(haystack.substring(i, i + winLen), needle) <= 1) {
+          return true;
+        }
+      }
+    }
+    return false;
   }
 
   void enqueueMcpOutbox({

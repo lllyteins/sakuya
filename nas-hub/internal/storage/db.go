@@ -15,6 +15,7 @@ const schemaDDL = `
 CREATE TABLE IF NOT EXISTS raw_events (
     device_id       TEXT NOT NULL,
     seq             INTEGER NOT NULL,
+    hub_seq         INTEGER NOT NULL DEFAULT 0,
     event_id        TEXT NOT NULL UNIQUE,
     scope           TEXT NOT NULL,
     kind            TEXT NOT NULL,
@@ -24,6 +25,7 @@ CREATE TABLE IF NOT EXISTS raw_events (
     PRIMARY KEY (device_id, seq)
 );
 CREATE INDEX IF NOT EXISTS idx_raw_events_unacked ON raw_events(nas_acked, created_at_ms);
+CREATE INDEX IF NOT EXISTS idx_raw_events_hub_seq ON raw_events(hub_seq);
 
 CREATE TABLE IF NOT EXISTS memory_cards (
     card_id             TEXT PRIMARY KEY,
@@ -176,9 +178,17 @@ func Open(dbPath string) (*Store, error) {
 		_ = db.Close()
 		return nil, fmt.Errorf("init schema: %w", err)
 	}
+	// Idempotent migration for pre-Spec-5 databases missing raw_events.hub_seq.
+	_, _ = db.Exec(`ALTER TABLE raw_events ADD COLUMN hub_seq INTEGER NOT NULL DEFAULT 0`)
+	_, _ = db.Exec(`CREATE INDEX IF NOT EXISTS idx_raw_events_hub_seq ON raw_events(hub_seq)`)
+
 	if _, err := db.Exec(`INSERT OR IGNORE INTO hub_meta(key, value) VALUES ('kb_revision', '0')`); err != nil {
 		_ = db.Close()
 		return nil, fmt.Errorf("init kb_revision: %w", err)
+	}
+	if _, err := db.Exec(`INSERT OR IGNORE INTO hub_meta(key, value) VALUES ('next_hub_seq', '0')`); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("init next_hub_seq: %w", err)
 	}
 	return &Store{DB: db, DBPath: dbPath}, nil
 }
@@ -216,6 +226,34 @@ func (s *Store) BumpKBRevisionTx(ctx context.Context, tx *sql.Tx) (int64, error)
 	var rev int64
 	err := tx.QueryRowContext(ctx, `SELECT CAST(value AS INTEGER) FROM hub_meta WHERE key = 'kb_revision'`).Scan(&rev)
 	return rev, err
+}
+
+// NextHubSeqTx allocates a globally monotonic NAS ingestion sequence number (Spec-5).
+func (s *Store) NextHubSeqTx(ctx context.Context, tx *sql.Tx) (int64, error) {
+	if _, err := tx.ExecContext(ctx, `UPDATE hub_meta SET value = CAST(CAST(value AS INTEGER) + 1 AS TEXT) WHERE key = 'next_hub_seq'`); err != nil {
+		return 0, err
+	}
+	var seq int64
+	err := tx.QueryRowContext(ctx, `SELECT CAST(value AS INTEGER) FROM hub_meta WHERE key = 'next_hub_seq'`).Scan(&seq)
+	return seq, err
+}
+
+func (s *Store) GetMeta(ctx context.Context, key string) (string, error) {
+	var val string
+	err := s.DB.QueryRowContext(ctx, `SELECT value FROM hub_meta WHERE key = ?`, key).Scan(&val)
+	if err == sql.ErrNoRows {
+		return "", nil
+	}
+	return val, err
+}
+
+func (s *Store) SetMeta(ctx context.Context, key, value string) error {
+	return s.WithWriteTx(ctx, func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx, `
+			INSERT INTO hub_meta(key, value) VALUES (?, ?)
+			ON CONFLICT(key) DO UPDATE SET value = excluded.value`, key, value)
+		return err
+	})
 }
 
 // CheckpointAndVacuum zeroes the WAL file and reclaims incremental pages.

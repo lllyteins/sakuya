@@ -151,3 +151,50 @@ func TestTrimAckedRawEvents14Days(t *testing.T) {
 		t.Fatalf("expected 1 remaining recent event, got %d", remaining)
 	}
 }
+
+func TestMultiDeviceHubSeqCausality(t *testing.T) {
+	store, svc := openTestService(t)
+	ctx := context.Background()
+	now := time.Now().UnixMilli()
+
+	// Husband has high device seq=500 yesterday; wife has low device seq=20 today.
+	if _, err := svc.Push(ctx, syncfeed.PushRequest{
+		DeviceID: "dev_husband",
+		Events: []syncfeed.RawEvent{{
+			DeviceID: "dev_husband", Seq: 500, EventID: "h-500",
+			Scope: "real:family", Kind: "voice_note", PayloadJSON: `{"text":"奶粉1段"}`, CreatedAtMs: now - 86400_000,
+		}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.Push(ctx, syncfeed.PushRequest{
+		DeviceID: "dev_wife",
+		Events: []syncfeed.RawEvent{{
+			DeviceID: "dev_wife", Seq: 20, EventID: "w-20",
+			Scope: "real:family", Kind: "voice_note", PayloadJSON: `{"text":"今天换奶粉2段"}`, CreatedAtMs: now,
+		}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	var hHubSeq, wHubSeq int64
+	_ = store.DB.QueryRow(`SELECT hub_seq FROM raw_events WHERE event_id = 'h-500'`).Scan(&hHubSeq)
+	_ = store.DB.QueryRow(`SELECT hub_seq FROM raw_events WHERE event_id = 'w-20'`).Scan(&wHubSeq)
+	if !(hHubSeq > 0 && wHubSeq > hHubSeq) {
+		t.Fatalf("expected monotonic hub_seq (wife > husband > 0), got husband=%d wife=%d", hHubSeq, wHubSeq)
+	}
+
+	// Wife's newer card (hub_seq=2) cleanly overwrites husband's older card (hub_seq=1).
+	if ok, err := svc.UpsertMemoryCard(ctx, syncfeed.MemoryCard{
+		CardID: "card-formula", Scope: "real:family", Kind: "fact", Status: "current",
+		CurrentBasisSeq: hHubSeq, Title: "奶粉", BodyText: "1段", KeywordsJSON: "[]", EvidenceJSON: "[]",
+	}); err != nil || !ok {
+		t.Fatalf("husband initial upsert failed: ok=%v err=%v", ok, err)
+	}
+	if ok, err := svc.UpsertMemoryCard(ctx, syncfeed.MemoryCard{
+		CardID: "card-formula", Scope: "real:family", Kind: "fact", Status: "current",
+		CurrentBasisSeq: wHubSeq, Title: "奶粉", BodyText: "2段", KeywordsJSON: "[]", EvidenceJSON: "[]",
+	}); err != nil || !ok {
+		t.Fatalf("wife newer hub_seq upsert should succeed, got ok=%v err=%v", ok, err)
+	}
+}

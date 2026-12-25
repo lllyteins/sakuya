@@ -45,12 +45,15 @@ class AppErrorLog {
 
   final DateTime Function() _clock;
   final DiagnosticsChannel _diagnostics;
-  final RingLogStore? _ringLog;
+  RingLogStore? _ringLog;
   final ValueNotifier<int> revision = ValueNotifier(0);
   bool _notificationPending = false;
   bool _notifying = false;
   final Queue<AppErrorRecord> _records = Queue();
   bool _recording = false;
+
+  /// Attaches the 2x5MB rotating diagnostic log store once app directories are ready.
+  void configureRingLog(RingLogStore store) => _ringLog = store;
 
   List<AppErrorRecord> snapshot() => List.unmodifiable(_records);
 

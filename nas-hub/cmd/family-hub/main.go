@@ -75,9 +75,9 @@ func main() {
 	}
 }
 
-// runMaintenanceLoop handles nightly distill, GC, cold HDD flush (using configured cron
-// minute/hour with a >= daily latch so slow MCP calls never skip a run), and optional
-// 15-minute single-disk write coalescing checkpoint.
+// runMaintenanceLoop handles nightly distill, GC, cold HDD flush (persisting completion
+// latches in hub_meta and bounding execution to a 60-minute window so daytime container
+// restarts never misfire 03:15 batch jobs), plus optional 15-minute write coalescing.
 func runMaintenanceLoop(ctx context.Context, cfg *config.Config, store *storage.Store, feed *syncfeed.Service, dist *distiller.Distiller, gate *mcpgate.Gate) {
 	ticker := time.NewTicker(1 * time.Minute)
 	defer ticker.Stop()
@@ -85,8 +85,10 @@ func runMaintenanceLoop(ctx context.Context, cfg *config.Config, store *storage.
 	distillH, distillM := parseCronHourMin(cfg.DeepSeek.DistillCron, 3, 15)
 	flushH, flushM := parseCronHourMin(cfg.Storage.DailyColdFlushCron, 3, 30)
 
-	var lastDistillDay, lastGCDay, lastFlushDay string
 	var lastCoalesce time.Time
+	inWindow := func(curMins, targetMins int) bool {
+		return curMins >= targetMins && curMins < targetMins+60
+	}
 
 	for {
 		select {
@@ -107,35 +109,48 @@ func runMaintenanceLoop(ctx context.Context, cfg *config.Config, store *storage.
 			}
 
 			// Nightly DeepSeek 09s memory distillation (default 03:15).
-			if curMins >= distillH*60+distillM && lastDistillDay != day {
-				lastDistillDay = day
-				sinceMs := now.Add(-24 * time.Hour).UnixMilli()
-				nowMs := now.UnixMilli()
-				_, _ = dist.ExpirePastCards(ctx, nowMs)
-				if cfg.DeepSeek.APIKey != "" {
-					for _, scope := range []string{"real:family", "real:husband", "real:wife"} {
-						if _, _, _, err := dist.DistillScope(ctx, scope, sinceMs, nowMs); err != nil {
-							_ = store.RecordError(ctx, "distiller", err.Error(), nowMs)
+			if inWindow(curMins, distillH*60+distillM) {
+				if done, _ := store.GetMeta(ctx, "last_distill_day"); done != day {
+					sinceMs := now.Add(-24 * time.Hour).UnixMilli()
+					nowMs := now.UnixMilli()
+					_, _ = dist.ExpirePastCards(ctx, nowMs)
+					allOK := true
+					if cfg.DeepSeek.APIKey != "" {
+						for _, scope := range []string{"real:family", "real:husband", "real:wife"} {
+							if _, _, _, err := dist.DistillScope(ctx, scope, sinceMs, nowMs); err != nil {
+								allOK = false
+								_ = store.RecordError(ctx, "distiller", err.Error(), nowMs)
+							}
 						}
+					}
+					if allOK {
+						_ = store.SetMeta(ctx, "last_distill_day", day)
 					}
 				}
 			}
 
 			// Billing fold + acked L0 14-day trim (03:25).
-			if curMins >= 3*60+25 && lastGCDay != day {
-				lastGCDay = day
-				_, _ = store.FoldBillingOlderThan30Days(ctx, now)
-				_, _ = feed.TrimAckedRawEvents(ctx, now.AddDate(0, 0, -14).UnixMilli())
+			if inWindow(curMins, 3*60+25) {
+				if done, _ := store.GetMeta(ctx, "last_gc_day"); done != day {
+					_, err1 := store.FoldBillingOlderThan30Days(ctx, now)
+					_, err2 := feed.TrimAckedRawEvents(ctx, now.AddDate(0, 0, -14).UnixMilli())
+					if err1 == nil && err2 == nil {
+						_ = store.SetMeta(ctx, "last_gc_day", day)
+					}
+				}
 			}
 
 			// Cold HDD zstd flush + GFS snapshot pruning (default 03:30).
-			if curMins >= flushH*60+flushM && lastFlushDay != day {
-				lastFlushDay = day
-				if _, err := store.ColdFlush(ctx, cfg.Storage.ColdHDDDir, now); err != nil {
-					_ = store.RecordError(ctx, "cold_flush", err.Error(), now.UnixMilli())
+			if inWindow(curMins, flushH*60+flushM) {
+				if done, _ := store.GetMeta(ctx, "last_flush_day"); done != day {
+					if _, err := store.ColdFlush(ctx, cfg.Storage.ColdHDDDir, now); err != nil {
+						_ = store.RecordError(ctx, "cold_flush", err.Error(), now.UnixMilli())
+					} else {
+						_, _ = storage.PruneSnapshotsGFS(filepath.Join(cfg.Storage.ColdHDDDir, "snapshots"), now)
+						_ = store.CheckpointAndVacuum(ctx)
+						_ = store.SetMeta(ctx, "last_flush_day", day)
+					}
 				}
-				_, _ = storage.PruneSnapshotsGFS(filepath.Join(cfg.Storage.ColdHDDDir, "snapshots"), now)
-				_ = store.CheckpointAndVacuum(ctx)
 			}
 		}
 	}

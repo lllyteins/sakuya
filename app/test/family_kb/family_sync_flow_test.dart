@@ -157,12 +157,15 @@ void main() {
     expect(store.rawEventCount(deviceId: 'dev_husband'), 30);
     expect(store.queuedMcpOutbox(), isEmpty);
 
-    // Verify FTS5 search and <2ms pinyin homophone hint + negative feedback learning.
+    // Verify FTS5 search and <2ms pinyin homophone hint (both alias and multi-word sliding window).
     final hits = store.searchCardsFts('伊可新', scopes: const ['real:family']);
     expect(hits, hasLength(1));
     final hints = store.nearHomophoneHints('今天给宝宝吃了一棵心', 'yikexin');
     expect(hints, isNotEmpty);
     expect(hints.first, contains('伊可新'));
+    final sentenceHints = store.nearHomophoneHints('今天晚上给宝宝吃一颗新维生素', 'jintianwanshanggeibaobaochiyikexinweishengsu');
+    expect(sentenceHints, isNotEmpty);
+    expect(sentenceHints.first, contains('伊可新'));
 
     store.recordLexiconCorrection(
       wrongTerm: '波特姆斯',

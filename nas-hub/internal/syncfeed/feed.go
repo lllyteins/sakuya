@@ -15,6 +15,7 @@ import (
 type RawEvent struct {
 	DeviceID    string `json:"device_id"`
 	Seq         int64  `json:"seq"`
+	HubSeq      int64  `json:"hub_seq,omitempty"`
 	EventID     string `json:"event_id"`
 	Scope       string `json:"scope"`
 	Kind        string `json:"kind"`
@@ -171,13 +172,21 @@ func (s *Service) Push(ctx context.Context, req PushRequest) (PushResponse, erro
 				return fmt.Errorf("event seq must be positive, got %d", ev.Seq)
 			}
 			res, err := tx.ExecContext(ctx, `
-				INSERT OR IGNORE INTO raw_events(device_id, seq, event_id, scope, kind, payload_json, created_at_ms, nas_acked)
-				VALUES (?, ?, ?, ?, ?, ?, ?, 1)`,
+				INSERT OR IGNORE INTO raw_events(device_id, seq, hub_seq, event_id, scope, kind, payload_json, created_at_ms, nas_acked)
+				VALUES (?, ?, 0, ?, ?, ?, ?, ?, 1)`,
 				req.DeviceID, ev.Seq, ev.EventID, ev.Scope, ev.Kind, ev.PayloadJSON, ev.CreatedAtMs)
 			if err != nil {
 				return err
 			}
 			if n, _ := res.RowsAffected(); n > 0 {
+				hubSeq, err := s.store.NextHubSeqTx(ctx, tx)
+				if err != nil {
+					return err
+				}
+				if _, err := tx.ExecContext(ctx, `UPDATE raw_events SET hub_seq = ? WHERE device_id = ? AND seq = ?`,
+					hubSeq, req.DeviceID, ev.Seq); err != nil {
+					return err
+				}
 				resp.AcceptedCount++
 				if ev.Kind == "lexicon_fix" {
 					_ = applyLexiconFixTx(ctx, tx, ev.Scope, ev.PayloadJSON, nowMs)

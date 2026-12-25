@@ -50,3 +50,16 @@ jobs:
             test/diagnostics/phase5_thermal_storage_test.dart \
             test/modes/slim_mode_test.dart \
             test/arch/
+
+  macos-ios-compile:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+      - name: Flutter analyze & iOS simulator compile gate
+        working-directory: app
+        run: |
+          flutter pub get
+          flutter build ios --simulator --no-codesign

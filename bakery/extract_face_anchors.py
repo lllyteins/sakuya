@@ -29,13 +29,31 @@ def pack_embedding_f32(vec: Sequence[float]) -> bytes:
     return struct.pack(f"<{EMBEDDING_DIM}f", *normed)
 
 
-def extract_embedding_insightface(image_path: Path) -> list[float]:
+def _load_bgr_image(image_path: Path):
     import cv2  # type: ignore
+    import numpy as np  # type: ignore
+
+    img = cv2.imread(str(image_path))
+    if img is not None:
+        return img
+    # Fallback for iPhone .heic / .heif images via Pillow + pillow_heif.
+    try:
+        import pillow_heif  # type: ignore
+        pillow_heif.register_heif_opener()
+    except ImportError:
+        pass
+    from PIL import Image  # type: ignore
+
+    rgb = np.asarray(Image.open(image_path).convert("RGB"))
+    return cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
+
+
+def extract_embedding_insightface(image_path: Path) -> list[float]:
     from insightface.app import FaceAnalysis  # type: ignore
 
     app = FaceAnalysis(name="buffalo_sc", providers=["CoreMLExecutionProvider", "CPUExecutionProvider"])
     app.prepare(ctx_id=0, det_size=(640, 640))
-    img = cv2.imread(str(image_path))
+    img = _load_bgr_image(image_path)
     faces = app.get(img)
     if not faces:
         raise RuntimeError(f"No face detected in {image_path}")
@@ -59,6 +77,28 @@ def pack_anchors_bin(records: Sequence[dict]) -> bytes:
     return b"".join(chunks)
 
 
+def unpack_anchors_bin(data: bytes) -> list[dict]:
+    """Reads existing FPFA binary records so incremental runs merge instead of overwriting."""
+    if len(data) < 8 or data[:4] != b"FPFA":
+        return []
+    count = struct.unpack("<I", data[4:8])[0]
+    offset = 8
+    emb_bytes = EMBEDDING_DIM * 4
+    records: list[dict] = []
+    for _ in range(count):
+        if offset + 2 > len(data):
+            break
+        meta_len = struct.unpack("<H", data[offset : offset + 2])[0]
+        offset += 2
+        meta = json.loads(data[offset : offset + meta_len].decode("utf-8"))
+        offset += meta_len
+        emb = data[offset : offset + emb_bytes]
+        offset += emb_bytes
+        meta["embedding_f32_b64"] = base64.b64encode(emb).decode("ascii")
+        records.append(meta)
+    return records
+
+
 def upload_to_nas(nas_url: str, token: str, records: Sequence[dict]) -> None:
     import urllib.request
 
@@ -80,7 +120,7 @@ def main() -> None:
     parser.add_argument("--display-name", required=True)
     parser.add_argument("--age-stage-tag", default=None, help="Baby stage tag, e.g. day_20")
     parser.add_argument("--output", required=True, type=Path)
-    parser.add_argument("--pack-bin", type=Path, default=None, help="Optional face_anchors.bin output path")
+    parser.add_argument("--pack-bin", type=Path, default=None, help="Optional face_anchors.bin output path (merges if exists)")
     parser.add_argument("--nas-url", default=None, help="Optional NAS hub URL for direct import")
     parser.add_argument("--token", default="", help="Device Bearer token for NAS upload")
     args = parser.parse_args()
@@ -98,7 +138,10 @@ def main() -> None:
     }
     args.output.write_text(json.dumps(record, ensure_ascii=False, indent=2), encoding="utf-8")
     if args.pack_bin:
-        args.pack_bin.write_bytes(pack_anchors_bin([record]))
+        existing = unpack_anchors_bin(args.pack_bin.read_bytes()) if args.pack_bin.exists() else []
+        by_id = {r["anchor_id"]: r for r in existing}
+        by_id[record["anchor_id"]] = record
+        args.pack_bin.write_bytes(pack_anchors_bin(list(by_id.values())))
     if args.nas_url:
         upload_to_nas(args.nas_url, args.token, [record])
     print(f"Extracted {len(raw)}-byte face anchor -> {args.output}")

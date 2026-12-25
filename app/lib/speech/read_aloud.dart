@@ -41,6 +41,12 @@ EmotionDirective parseEmotionDirective(String raw) {
   );
 }
 
+/// Strips the hidden `[emo:<tag> | style:...]` directive before rendering chat bubbles.
+String stripEmotionDirective(String raw) => parseEmotionDirective(raw).cleanText;
+
+/// Active local `.voicepack` directory path for Qwen3-TTS (override in character/companion state).
+final mlxVoicepackPathProvider = Provider<String?>((ref) => null);
+
 /// Splits text for streaming TTS: first chunk emits at the first sentence boundary
 /// once >= [firstChunkMinChars] (8 chars) for <100ms first audio, then 100-150 chars per chunk.
 List<String> chunkForStreamingTts(
@@ -124,8 +130,10 @@ class ReadAloudController extends Notifier<ReadAloudState> {
     final run = ++_run;
     final mlx = await MlxChannel.getStatus();
     if (run != _run || !ref.mounted) return;
-    if (mlx != null && mlx.ttsLoaded) {
+    // Do not gate on mlx.ttsLoaded (chicken-and-egg deadlock, P1-3): route whenever MLX bridge is live.
+    if (mlx != null && mlx.loopbackPort > 0 && mlx.safeModeTripped != 'qwen3_tts') {
       final preferSystem = mlx.thermalLevel == 'serious' || mlx.thermalLevel == 'critical';
+      final voicepackPath = ref.read(mlxVoicepackPathProvider);
       final chunks = chunkForStreamingTts(text);
       state = ReadAloudState(id: messageId, phase: ReadAloudPhase.playing);
       for (var i = 0; i < chunks.length; i++) {
@@ -133,6 +141,7 @@ class ReadAloudController extends Notifier<ReadAloudState> {
         await MlxChannel.speakTtsChunk(
           utteranceId: '${messageId}_$i',
           text: chunks[i],
+          voicepackPath: voicepackPath,
           emotion: directive.emotion,
           styleInstruction: directive.styleInstruction,
           preferSystemFallback: preferSystem,

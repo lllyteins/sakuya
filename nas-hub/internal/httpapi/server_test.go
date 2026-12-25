@@ -20,7 +20,11 @@ import (
 func TestHTTPAPISyncCASAndRange(t *testing.T) {
 	dir := t.TempDir()
 	cfg := config.Default()
-	cfg.Server.AuthTokens = map[string]string{"dev_husband": "tok-h"}
+	cfg.Server.ReviewPasscode = "lan-pass-2026"
+	cfg.Server.AuthTokens = map[string]config.DeviceAuth{
+		"dev_husband": {Token: "tok-h", AllowedScopes: []string{"real:family", "real:husband"}},
+		"dev_wife":    {Token: "tok-w", AllowedScopes: []string{"real:family", "real:wife"}},
+	}
 	cfg.Storage.HotSSDDir = filepath.Join(dir, "hot")
 	cfg.Storage.ColdHDDDir = filepath.Join(dir, "cold")
 	cfg.Storage.ModelsStaticDir = filepath.Join(dir, "models")
@@ -36,7 +40,8 @@ func TestHTTPAPISyncCASAndRange(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	srv := httptest.NewServer(httpapi.NewServer(cfg, store, cas, syncfeed.NewService(store)).Handler())
+	feed := syncfeed.NewService(store)
+	srv := httptest.NewServer(httpapi.NewServer(cfg, store, cas, feed).Handler())
 	defer srv.Close()
 
 	// Missing token -> 401
@@ -106,16 +111,83 @@ func TestHTTPAPISyncCASAndRange(t *testing.T) {
 		t.Fatalf("expected 403 Forbidden on spoofed device_id, got %d", res4.StatusCode)
 	}
 
-	// Review API requires auth (401 without token, 200 with ?token=)
+	// Scope ACL (Spec-6 / P0-5): seed a real:wife private card and verify dev_husband cannot pull or push it.
+	_, _ = feed.UpsertMemoryCard(t.Context(), syncfeed.MemoryCard{
+		CardID: "wife-secret", Scope: "real:wife", Kind: "fact", Status: "current",
+		CurrentBasisSeq: 1, Title: "Private", BodyText: "Wife secret", KeywordsJSON: "[]", EvidenceJSON: "[]",
+	})
+	_, _ = feed.UpsertMemoryCard(t.Context(), syncfeed.MemoryCard{
+		CardID: "fam-shared", Scope: "real:family", Kind: "fact", Status: "current",
+		CurrentBasisSeq: 2, Title: "Shared", BodyText: "Family card", KeywordsJSON: "[]", EvidenceJSON: "[]",
+	})
+
+	crossPull, _ := http.NewRequest(http.MethodGet, srv.URL+"/family/v1/sync/pull?scopes=real:wife", nil)
+	crossPull.Header.Set("Authorization", "Bearer tok-h")
+	crossRes, err := http.DefaultClient.Do(crossPull)
+	if err != nil {
+		t.Fatal(err)
+	}
+	crossRes.Body.Close()
+	if crossRes.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 when dev_husband pulls real:wife, got %d", crossRes.StatusCode)
+	}
+
+	// Empty scopes query must default to device allowed_scopes (never leak real:wife).
+	defPull, _ := http.NewRequest(http.MethodGet, srv.URL+"/family/v1/sync/pull", nil)
+	defPull.Header.Set("Authorization", "Bearer tok-h")
+	defRes, err := http.DefaultClient.Do(defPull)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var pullBody syncfeed.PullResponse
+	_ = json.NewDecoder(defRes.Body).Decode(&pullBody)
+	defRes.Body.Close()
+	for _, c := range pullBody.MemoryCards {
+		if c.Scope == "real:wife" {
+			t.Fatalf("default pull leaked private wife card: %+v", c)
+		}
+	}
+
+	// Cross-scope push must return 403.
+	crossPush, _ := http.NewRequest(http.MethodPost, srv.URL+"/family/v1/sync/push",
+		bytes.NewReader([]byte(`{"device_id":"dev_husband","events":[{"device_id":"dev_husband","seq":1,"event_id":"e1","scope":"real:wife","kind":"voice_note","payload_json":"{}","created_at_ms":1}]}`)))
+	crossPush.Header.Set("Authorization", "Bearer tok-h")
+	crossPushRes, _ := http.DefaultClient.Do(crossPush)
+	crossPushRes.Body.Close()
+	if crossPushRes.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 on cross-scope push, got %d", crossPushRes.StatusCode)
+	}
+
+	// Review API requires auth (401 without cookie, 401 with legacy ?token=, 200 after POST /api/review/login HttpOnly cookie).
 	res5, _ := http.Get(srv.URL + "/api/review/faces")
 	res5.Body.Close()
 	if res5.StatusCode != http.StatusUnauthorized {
 		t.Fatalf("expected 401 on unauthenticated /api/review/faces, got %d", res5.StatusCode)
 	}
-	res6, _ := http.Get(srv.URL + "/api/review/faces?token=tok-h")
+	resLegacy, _ := http.Get(srv.URL + "/api/review/faces?token=tok-h")
+	resLegacy.Body.Close()
+	if resLegacy.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 when passing ?token= in URL query, got %d", resLegacy.StatusCode)
+	}
+	loginRes, err := http.Post(srv.URL+"/api/review/login", "application/json",
+		bytes.NewReader([]byte(`{"passcode":"lan-pass-2026"}`)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cookies := loginRes.Cookies()
+	loginRes.Body.Close()
+	if loginRes.StatusCode != http.StatusOK || len(cookies) == 0 || !cookies[0].HttpOnly {
+		t.Fatalf("expected 200 + HttpOnly cookie from /api/review/login, got %d cookies=%v", loginRes.StatusCode, cookies)
+	}
+	cookieReq, _ := http.NewRequest(http.MethodGet, srv.URL+"/api/review/faces", nil)
+	cookieReq.AddCookie(cookies[0])
+	res6, err := http.DefaultClient.Do(cookieReq)
+	if err != nil {
+		t.Fatal(err)
+	}
 	res6.Body.Close()
 	if res6.StatusCode != http.StatusOK {
-		t.Fatalf("expected 200 on ?token= /api/review/faces, got %d", res6.StatusCode)
+		t.Fatalf("expected 200 on cookie-authed /api/review/faces, got %d", res6.StatusCode)
 	}
 
 	// Admin import endpoint
@@ -131,5 +203,30 @@ func TestHTTPAPISyncCASAndRange(t *testing.T) {
 	res7.Body.Close()
 	if res7.StatusCode != http.StatusOK || impResp["lexicon_imported"] != float64(1) {
 		t.Fatalf("expected admin import ok, got %d %v", res7.StatusCode, impResp)
+	}
+}
+
+func TestFailClosedWhenAuthTokensEmpty(t *testing.T) {
+	dir := t.TempDir()
+	cfg := config.Default()
+	cfg.Storage.HotSSDDir = filepath.Join(dir, "hot")
+	cfg.Storage.ColdHDDDir = filepath.Join(dir, "cold")
+	cfg.Storage.ModelsStaticDir = filepath.Join(dir, "models")
+	store, err := storage.Open(cfg.HotDBPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	cas, _ := storage.NewCASStore(cfg.CASDir())
+	srv := httptest.NewServer(httpapi.NewServer(cfg, store, cas, syncfeed.NewService(store)).Handler())
+	defer srv.Close()
+
+	res, err := http.Get(srv.URL + "/family/v1/sync/pull")
+	if err != nil {
+		t.Fatal(err)
+	}
+	res.Body.Close()
+	if res.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("expected 503 Fail-Closed when AuthTokens empty, got %d", res.StatusCode)
 	}
 }

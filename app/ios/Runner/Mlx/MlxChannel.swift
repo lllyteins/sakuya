@@ -6,6 +6,7 @@ import Foundation
 final class MlxChannel: NSObject, FlutterStreamHandler {
   private let methods: FlutterMethodChannel
   private let events: FlutterEventChannel
+  private let workQueue = DispatchQueue(label: "app.familypocket.mlx.work", qos: .userInitiated)
   private var sink: FlutterEventSink?
   private static var nightlySyncRegistered = false
 
@@ -36,9 +37,25 @@ final class MlxChannel: NSObject, FlutterStreamHandler {
     Self.nightlySyncRegistered = true
     let taskId = "\(bundleId).nightly-sync"
     BGTaskScheduler.shared.register(forTaskWithIdentifier: taskId, using: nil) { [weak self] task in
+      self?.scheduleNextNightlySync(taskId: taskId)
+      task.expirationHandler = {
+        task.setTaskCompleted(success: false)
+      }
       self?.emit(["type": "nightly_sync_due"])
-      task.setTaskCompleted(success: true)
+      // Give Dart sync loop a bounded window before completing the background processing task.
+      DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 20.0) {
+        task.setTaskCompleted(success: true)
+      }
     }
+    scheduleNextNightlySync(taskId: taskId)
+  }
+
+  private func scheduleNextNightlySync(taskId: String) {
+    let req = BGProcessingTaskRequest(identifier: taskId)
+    req.requiresExternalPower = true
+    req.requiresNetworkConnectivity = true
+    req.earliestBeginDate = Date(timeIntervalSinceNow: 4 * 3600)
+    try? BGTaskScheduler.shared.submit(req)
   }
 
   func onListen(withArguments arguments: Any?, eventSink events: @escaping FlutterEventSink) -> FlutterError? {
@@ -59,28 +76,32 @@ final class MlxChannel: NSObject, FlutterStreamHandler {
     let args = arguments(call)
     switch call.method {
     case "getStatus":
-      let lb = MlxLoopbackServer.shared.startIfNeeded()
-      let thermal = Self.thermalString(ProcessInfo.processInfo.thermalState)
-      var payload: [String: Any] = [
-        "loopbackPort": lb.port,
-        "loopbackToken": lb.token,
-        "activeBrainSlot": MlxSlotManager.shared.activeSlot.rawValue,
-        "asrLoaded": MlxSlotManager.shared.asrLoaded,
-        "ttsLoaded": MlxSlotManager.shared.ttsLoaded,
-        "memoryFootprintMb": MlxSlotManager.shared.currentFootprintMb(),
-        "thermalLevel": thermal,
-      ]
-      if let tripped = MlxSlotManager.shared.safeModeTripped {
-        payload["safeModeTripped"] = tripped
+      workQueue.async {
+        let lb = MlxLoopbackServer.shared.startIfNeeded()
+        let thermal = Self.thermalString(ProcessInfo.processInfo.thermalState)
+        var payload: [String: Any] = [
+          "loopbackPort": lb.port,
+          "loopbackToken": lb.token,
+          "activeBrainSlot": MlxSlotManager.shared.activeSlot.rawValue,
+          "asrLoaded": MlxSlotManager.shared.asrLoaded,
+          "ttsLoaded": MlxSlotManager.shared.ttsLoaded,
+          "memoryFootprintMb": MlxSlotManager.shared.currentFootprintMb(),
+          "thermalLevel": thermal,
+        ]
+        if let tripped = MlxSlotManager.shared.safeModeTripped {
+          payload["safeModeTripped"] = tripped
+        }
+        onMain { result(payload) }
       }
-      result(payload)
 
     case "switchBrainSlot":
       let slotName = (args["slot"] as? String) ?? "none"
       let slot = BrainSlot(rawValue: slotName) ?? .none
       let modelPath = args["modelPath"] as? String
-      let res = MlxSlotManager.shared.switchBrainSlot(to: slot, modelPath: modelPath)
-      result(["ok": res.ok, "loadMs": res.loadMs])
+      workQueue.async {
+        let res = MlxSlotManager.shared.switchBrainSlot(to: slot, modelPath: modelPath)
+        onMain { result(["ok": res.ok, "loadMs": res.loadMs]) }
+      }
 
     case "startQuickVoiceCapture":
       let hotwords = (args["hotwords"] as? [String]) ?? []
@@ -95,12 +116,16 @@ final class MlxChannel: NSObject, FlutterStreamHandler {
 
     case "stopQuickVoiceCapture":
       let captureId = (args["captureId"] as? String) ?? ""
-      let res = MlxAsrEngine.shared.stopQuickCapture(captureId: captureId)
-      result([
-        "transcript": res.transcript,
-        "pinyinCandidates": res.pinyinCandidates,
-        "durationMs": res.durationMs,
-      ])
+      workQueue.async {
+        let res = MlxAsrEngine.shared.stopQuickCapture(captureId: captureId)
+        onMain {
+          result([
+            "transcript": res.transcript,
+            "pinyinCandidates": res.pinyinCandidates,
+            "durationMs": res.durationMs,
+          ])
+        }
+      }
 
     case "speakTtsChunk":
       let utteranceId = (args["utteranceId"] as? String) ?? UUID().uuidString
@@ -127,12 +152,14 @@ final class MlxChannel: NSObject, FlutterStreamHandler {
       let rawPcmPath = (args["rawPcmPath"] as? String) ?? ""
       let emotionTag = (args["emotionTag"] as? String) ?? "neutral"
       let outputVoicepackPath = (args["outputVoicepackPath"] as? String) ?? ""
-      let ok = MlxTtsEngine.shared.encodeCustomVoicepack(
-        rawPcmPath: rawPcmPath,
-        emotionTag: emotionTag,
-        outputVoicepackPath: outputVoicepackPath
-      )
-      result(["ok": ok])
+      workQueue.async {
+        let ok = MlxTtsEngine.shared.encodeCustomVoicepack(
+          rawPcmPath: rawPcmPath,
+          emotionTag: emotionTag,
+          outputVoicepackPath: outputVoicepackPath
+        )
+        onMain { result(["ok": ok]) }
+      }
 
     case "generateImage":
       let prompt = (args["prompt"] as? String) ?? ""
@@ -140,27 +167,33 @@ final class MlxChannel: NSObject, FlutterStreamHandler {
       let width = (args["width"] as? Int) ?? 512
       let height = (args["height"] as? Int) ?? 512
       let steps = (args["steps"] as? Int) ?? 4
-      if let out = MlxFluxEngine.shared.generateImage(
-        prompt: prompt,
-        refImagePaths: refImagePaths,
-        width: width,
-        height: height,
-        steps: steps
-      ) {
-        result(["imagePath": out.imagePath, "sha256": out.sha256, "elapsedMs": out.elapsedMs])
-      } else {
-        result(FlutterError(code: "FLUX_INTERRUPTED", message: "Image generation paused or interrupted", details: nil))
+      workQueue.async {
+        if let out = MlxFluxEngine.shared.generateImage(
+          prompt: prompt,
+          refImagePaths: refImagePaths,
+          width: width,
+          height: height,
+          steps: steps
+        ) {
+          onMain { result(["imagePath": out.imagePath, "sha256": out.sha256, "elapsedMs": out.elapsedMs]) }
+        } else {
+          onMain { result(FlutterError(code: "FLUX_INTERRUPTED", message: "Image generation paused or interrupted", details: nil)) }
+        }
       }
 
     case "embedAndDetectFaces":
-      var resp: [String: Any] = [:]
-      if let texts = args["texts"] as? [String] {
-        resp["embeddings"] = CoreMlEmbedFace.shared.embedTexts(texts)
+      let texts = args["texts"] as? [String]
+      let imagePath = args["imagePath"] as? String
+      workQueue.async {
+        var resp: [String: Any] = [:]
+        if let texts {
+          resp["embeddings"] = CoreMlEmbedFace.shared.embedTexts(texts)
+        }
+        if let imagePath {
+          resp["detectedPersons"] = CoreMlEmbedFace.shared.detectFaces(imagePath: imagePath)
+        }
+        onMain { result(resp) }
       }
-      if let imagePath = args["imagePath"] as? String {
-        resp["detectedPersons"] = CoreMlEmbedFace.shared.detectFaces(imagePath: imagePath)
-      }
-      result(resp)
 
     case "runNativeTool":
       let tool = (args["tool"] as? String) ?? ""

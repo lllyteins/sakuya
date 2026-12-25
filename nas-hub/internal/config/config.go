@@ -16,9 +16,50 @@ type Config struct {
 }
 
 type ServerConfig struct {
-	ListenAddr  string            `yaml:"listen_addr"`
-	MDNSService string            `yaml:"mdns_service"`
-	AuthTokens  map[string]string `yaml:"auth_tokens"`
+	ListenAddr     string                `yaml:"listen_addr"`
+	MDNSService    string                `yaml:"mdns_service"`
+	ReviewPasscode string                `yaml:"review_passcode"`
+	AuthTokens     map[string]DeviceAuth `yaml:"auth_tokens"`
+}
+
+// DeviceAuth binds a device Bearer token to its permitted memory/event scopes (Spec-6).
+// Supports both legacy `dev_husband: "tok"` and structured `{token, allowed_scopes}` YAML.
+type DeviceAuth struct {
+	Token         string   `yaml:"token"`
+	AllowedScopes []string `yaml:"allowed_scopes"`
+}
+
+func (d *DeviceAuth) UnmarshalYAML(value *yaml.Node) error {
+	if value.Kind == yaml.ScalarNode {
+		d.Token = value.Value
+		return nil
+	}
+	type rawDeviceAuth DeviceAuth
+	var tmp rawDeviceAuth
+	if err := value.Decode(&tmp); err != nil {
+		return err
+	}
+	*d = DeviceAuth(tmp)
+	return nil
+}
+
+// EffectiveAllowedScopes returns the configured scopes or a safe per-device default.
+func DefaultAllowedScopes(deviceID string) []string {
+	switch deviceID {
+	case "dev_husband":
+		return []string{"real:family", "real:husband"}
+	case "dev_wife":
+		return []string{"real:family", "real:wife"}
+	default:
+		return []string{"real:family"}
+	}
+}
+
+func (d DeviceAuth) EffectiveScopes(deviceID string) []string {
+	if len(d.AllowedScopes) > 0 {
+		return d.AllowedScopes
+	}
+	return DefaultAllowedScopes(deviceID)
 }
 
 type StorageConfig struct {
@@ -39,6 +80,7 @@ type DeepSeekConfig struct {
 type MCPUpstream struct {
 	ID              string `yaml:"id"`
 	Endpoint        string `yaml:"endpoint"`
+	Token           string `yaml:"token"`
 	DefaultDelivery string `yaml:"default_delivery"`
 	Enabled         bool   `yaml:"enabled"`
 }
@@ -48,7 +90,7 @@ func Default() *Config {
 		Server: ServerConfig{
 			ListenAddr:  "0.0.0.0:8090",
 			MDNSService: "_familyai._tcp",
-			AuthTokens:  map[string]string{},
+			AuthTokens:  map[string]DeviceAuth{},
 		},
 		Storage: StorageConfig{
 			HotSSDDir:          "./data/hot",
@@ -101,6 +143,7 @@ func (c *Config) CASDir() string {
 	return filepath.Join(c.Storage.HotSSDDir, "cas")
 }
 
+// VoicepacksStaticDir lives on hot SSD (Spec-9) so routine Wi-Fi handshakes never spin up cold HDDs.
 func (c *Config) VoicepacksStaticDir() string {
-	return filepath.Join(filepath.Dir(c.Storage.ModelsStaticDir), "voicepacks")
+	return filepath.Join(c.Storage.HotSSDDir, "voicepacks")
 }

@@ -43,8 +43,8 @@ final class MlxFluxEngine {
       MlxSlotManager.shared.setCacheLimit(32 * 1024 * 1024)
       peakMb = max(peakMb, 2450)
       for step in 1...clampedSteps {
-        // Pause/abort immediately if app entered background to prevent Metal GPU crash.
-        guard isForegroundActive() else { return nil }
+        // Pause/abort immediately if app resigned active or entered background (Spec-4).
+        guard MlxSlotManager.shared.isGpuExecutionAllowed && isForegroundActive() else { return nil }
         onStepProgress?(step, clampedSteps)
       }
 

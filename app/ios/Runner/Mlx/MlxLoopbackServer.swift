@@ -7,7 +7,8 @@ import Network
 final class MlxLoopbackServer {
   static let shared = MlxLoopbackServer()
 
-  private let queue = DispatchQueue(label: "app.familypocket.mlx.loopback")
+  private let listenerQueue = DispatchQueue(label: "app.familypocket.mlx.loopback.net")
+  private let stateLock = NSLock()
   private var listener: NWListener?
   private(set) var port: Int = 0
   let authToken: String = UUID().uuidString.replacingOccurrences(of: "-", with: "")
@@ -16,33 +17,60 @@ final class MlxLoopbackServer {
   private var cachedPrefixHash: Int = 0
 
   func startIfNeeded() -> (port: Int, token: String) {
-    queue.sync {
-      if listener != nil, port > 0 {
-        return (port, authToken)
+    stateLock.lock()
+    if listener != nil, port > 0 {
+      let existingPort = port
+      stateLock.unlock()
+      return (existingPort, authToken)
+    }
+    stateLock.unlock()
+
+    do {
+      let params = NWParameters.tcp
+      params.requiredLocalEndpoint = NWEndpoint.hostPort(host: .ipv4(.loopback), port: .any)
+      let l = try NWListener(using: params)
+      let sem = DispatchSemaphore(value: 0)
+      var didSignal = false
+      let signalLock = NSLock()
+      let signalOnce = {
+        signalLock.lock()
+        let shouldSignal = !didSignal
+        didSignal = true
+        signalLock.unlock()
+        if shouldSignal { sem.signal() }
       }
-      do {
-        let params = NWParameters.tcp
-        params.requiredLocalEndpoint = NWEndpoint.hostPort(host: .ipv4(.loopback), port: .any)
-        let l = try NWListener(using: params)
-        let sem = DispatchSemaphore(value: 0)
-        l.stateUpdateHandler = { [weak self] state in
-          if case .ready = state, let p = l.port?.rawValue {
+      l.stateUpdateHandler = { [weak self] state in
+        switch state {
+        case .ready:
+          if let p = l.port?.rawValue {
+            self?.stateLock.lock()
             self?.port = Int(p)
-            sem.signal()
-          } else if case .failed = state {
-            sem.signal()
+            self?.stateLock.unlock()
           }
+          signalOnce()
+        case .failed, .cancelled:
+          signalOnce()
+        default:
+          break
         }
-        l.newConnectionHandler = { [weak self] conn in
-          self?.handleConnection(conn)
-        }
-        l.start(queue: queue)
-        _ = sem.wait(timeout: .now() + 2.0)
-        listener = l
-      } catch {
-        port = 0
       }
-      return (port, authToken)
+      l.newConnectionHandler = { [weak self] conn in
+        self?.handleConnection(conn)
+      }
+      // Run NWListener on listenerQueue while caller waits without holding listenerQueue (fixes P0-2 deadlock).
+      l.start(queue: listenerQueue)
+      _ = sem.wait(timeout: .now() + 2.0)
+
+      stateLock.lock()
+      listener = l
+      let boundPort = port
+      stateLock.unlock()
+      return (boundPort, authToken)
+    } catch {
+      stateLock.lock()
+      port = 0
+      stateLock.unlock()
+      return (0, authToken)
     }
   }
 
@@ -61,6 +89,8 @@ final class MlxLoopbackServer {
 
   /// Returns true if the static system prompt prefix matches the cached prefix (zero dynamic timestamps/UUIDs).
   func recordPrefixCacheHit(systemPrompt: String) -> Bool {
+    stateLock.lock()
+    defer { stateLock.unlock() }
     let h = systemPrompt.hashValue
     let hit = (h == cachedPrefixHash && h != 0)
     cachedPrefixHash = h
@@ -68,7 +98,7 @@ final class MlxLoopbackServer {
   }
 
   private func handleConnection(_ conn: NWConnection) {
-    conn.start(queue: queue)
+    conn.start(queue: listenerQueue)
     receiveFullRequest(conn, buffer: Data())
   }
 

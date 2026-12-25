@@ -9,6 +9,7 @@ import unittest
 import wave
 from pathlib import Path
 
+from convert_kokoro_zh_mlx import UPSTREAM_REPO, convert_kokoro_zh
 from encode_voicepack import REQUIRED_EMOTIONS, build_voicepack, validate_wav
 from extract_face_anchors import EMBEDDING_DIM, l2_normalize, pack_embedding_f32
 from prune_flux2_klein import filter_weight_keys, prune_config
@@ -89,6 +90,18 @@ class BakeryTests(unittest.TestCase):
         first, second = struct.unpack("<2f", packed[:8])
         self.assertAlmostEqual(first, 0.6, places=5)
         self.assertAlmostEqual(second, 0.8, places=5)
+
+    def test_convert_kokoro_zh_mlx(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "src"
+            dst = Path(tmp) / "dst"
+            src.mkdir()
+            (src / "config.json").write_text(json.dumps({"vocab_size": 178}), encoding="utf-8")
+            out = convert_kokoro_zh(src, dst, dtype="bf16", dry_run=True)
+            manifest = json.loads((out / "manifest.json").read_text(encoding="utf-8"))
+            self.assertEqual(manifest["upstreamRepo"], UPSTREAM_REPO)
+            self.assertEqual(manifest["sampleRate"], 24000)
+            self.assertEqual(manifest["dtype"], "bf16")
 
 
 if __name__ == "__main__":

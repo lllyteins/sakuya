@@ -9,13 +9,29 @@ final class MlxSlotAndAsrTests: XCTestCase {
     let r1 = mgr.switchBrainSlot(to: .qwen35_4b, modelPath: "/models/qwen35-4b")
     XCTAssertTrue(r1.ok)
     XCTAssertEqual(mgr.activeSlot, .qwen35_4b)
-    XCTAssertEqual(mgr.currentFootprintMb(), 2500)
+    XCTAssertEqual(mgr.estimatedFootprintMb(), 2500)
 
     let r2 = mgr.switchBrainSlot(to: .gemma4_e4b, modelPath: "/models/gemma4-e4b")
     XCTAssertTrue(r2.ok)
     XCTAssertEqual(mgr.activeSlot, .gemma4_e4b)
     // Must not stack 2500 + 3200; previous slot was evicted first.
-    XCTAssertEqual(mgr.currentFootprintMb(), 3200)
+    XCTAssertEqual(mgr.estimatedFootprintMb(), 3200)
+  }
+
+  func testWillResignActiveHaltsGpuBeforeBackground() {
+    let suite = UserDefaults(suiteName: "test.mlx.resign.\(UUID().uuidString)")!
+    let mgr = MlxSlotManager(defaults: suite)
+    XCTAssertTrue(mgr.isGpuExecutionAllowed)
+    mgr.handleWillResignActive()
+    XCTAssertFalse(mgr.isGpuExecutionAllowed)
+    mgr.handleDidBecomeActive()
+    XCTAssertTrue(mgr.isGpuExecutionAllowed)
+  }
+
+  func testLoopbackServerStartsWithoutDeadlock() {
+    let res = MlxLoopbackServer.shared.startIfNeeded()
+    XCTAssertGreaterThan(res.port, 0)
+    XCTAssertFalse(res.token.isEmpty)
   }
 
   func testLoadingGuardTripsSafeModeAfterCrash() {

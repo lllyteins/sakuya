@@ -22,24 +22,26 @@
 ### 1.2 已锁定的架构边界（Do & Don't）
 1. **网络连通**：一期**不依赖 Tailscale**。在外使用走「手机本地离线模型 + 4G/5G 直连公网 `api.deepseek.com`」；回家连上局域网 Wi-Fi（Bonjour/mDNS 自动发现 + 静态 IP 回退）自动与绿联 NAS 双向同步并回放离线任务队列。所有 NAS 请求必须统一经过 `EndpointResolver`，预留配置项以便未来填入 Tailscale 地址即可零代码改造升级为异地实时直连。
 2. **视觉生成边界**：**只做手机端本地生图（`FLUX.2 [klein] 4B`），不做生视频**。生图既可从日常助手跳转完成小任务，也可在酒馆对话内直接触发生成角色/场景插画。
-3. **合规与私有自用**：`dsh-go` 核心为 AGPL-3.0 协议，衍生构建仅供家庭内部自签/TestFlight 使用；按上游 `ASSETS.md` 规范替换自有应用名、Bundle ID、App Group 与图标，不保留原项目品牌标识与吉祥物素材，并彻底关闭匿名统计上报。
+3. **合规、付费签名与私有自用**：`dsh-go` 核心为 AGPL-3.0 协议，衍生构建仅供家庭内部自签/TestFlight 使用；**必须使用 \$99/年 付费 Apple Developer Program 账号签名**（免费 Apple ID 个人签名无法开启 `increased-memory-limit`、`AlarmKit` 与跨 Widget 的 `App Groups`，会导致 8 GB 机型被系统锁死在 ~3 GB 内存上限而必然 Jetsam 崩溃）；按规范替换自有应用名、Bundle ID、App Group 与图标，不保留原项目品牌标识与吉祥物素材，并彻底关闭匿名统计上报。
 
 ---
 
 ## 2. 全栈模型选型总表（含本地 TTS 详细规格与精确仓库 ID）
 
-所有端侧模型**严禁打入 iOS IPA 安装包**（保持 IPA 净体积 `< 45 MB`）。模型统一存放在绿联 NAS 的 `/family_ai/models/` 静态分发目录，手机连家庭 Wi-Fi 按需拉取（老婆手机可跳过酒馆与生图模型，仅占 ~3.4 GB 存储）。
+所有端侧模型**严禁打入 iOS IPA 安装包**（保持 IPA 净体积 `< 45 MB`）。大模型权重存放在绿联 NAS `/family_ai/models/`，轻量 `.voicepack` 与 `manifest.json` 存放在 SSD 热区以保机械盘休眠；手机连家庭 Wi-Fi 按需拉取（老婆手机跳过酒馆与生图，搭配 `Kokoro-82M` 约占 ~3.7 GB，若启用 `Qwen3-TTS` 约占 ~5.3 GB）。
 
-### 2.1 移动端本地与云端模型矩阵
+### 2.1 移动端本地与云端模型矩阵（实测 Hugging Face 权重体积与 8 GB 内存红线）
 
-| 模块角色 | 首选模型名称 | 精确权重 ID (Hugging Face) | 量化与推理运行时 | iPhone 活跃内存 | 核心职责与选型依据 |
+> **8 GB 内存并发铁律**：iPhone 16 / 16 Pro 开启 `increased-memory-limit` 后可用上限约 ~4.8–5.2 GB。**严禁同时驻留 4B LLM + ASR + Qwen3-TTS**；语音对话模式采用分时互斥（ASR 转写完毕释放后再跑 LLM，或日常朗读优先用 ~150 MB `Kokoro-82M` / 系统 `.premium` 语音），酒馆 8 GB 机型默认推荐 `gemma-4-e2b-it-4bit`（`gemma-4-e4b-it-4bit` 实重 4.91 GB，仅在剥离 PLE 至纯 CPU POSIX `mmap` 后可选启用）。
+
+| 模块角色 | 首选模型名称 | 精确权重 ID (Hugging Face) | 量化与推理运行时 | 实测权重 / 活跃内存 | 核心职责与选型依据 |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| **日常助手主脑** | **`Qwen3.5-4B`** *(极速备选: `Qwen3.5-2B`)* | `mlx-community/Qwen3.5-4B-4bit` | MLX 4-bit (`mlx-swift-lm`) | **~2.5 GB** *(2B 约 1.4GB)* | 默认 Non-Thinking 秒回；中文口语最地道无翻译腔；`3:1` Gated DeltaNet 混合线性注意力省 70%+ KV Cache；原生支持图文理解与并行 Tool Calling |
-| **酒馆 RP 主脑** | **`Gemma 4 E4B`** *(轻量备选: `Gemma 4 E2B`)* | `mlx-community/gemma-4-E4B-it-4bit` *(支持挂载社区 RP 微调同构权重)* | MLX 4-bit (`mlx-swift-lm`) | **~3.2 GB** *(PLE 走 mmap)* | 小说级细腻文笔、心理与氛围渲染极强，无机械说教感；进入酒馆时由槽位管理器自动卸载 Qwen 切入 |
+| **日常助手主脑** | **`Qwen3.5-4B`** *(语音低内存备选: `Qwen3.5-2B`)* | `mlx-community/Qwen3.5-4B-4bit` | MLX 4-bit (`mlx-swift-lm`) | **~2.89 GB** *(2B 约 1.4 GB)* | 默认 Non-Thinking 秒回；中文口语最地道无翻译腔；`3:1` Gated DeltaNet 混合线性注意力省 70%+ KV Cache；原生支持图文理解与并行 Tool Calling |
+| **酒馆 RP 主脑** | **`Gemma 4 E2B`** *(进阶拆 PLE: `Gemma 4 E4B`)* | `mlx-community/gemma-4-e2b-it-4bit` *(进阶: `mlx-community/gemma-4-e4b-it-4bit`)* | MLX 4-bit (`mlx-swift-lm`) | **~2.2 GB** *(E4B 权重 4.91 GB 需 PLE 走 POSIX mmap)* | 小说级细腻文笔、心理与氛围渲染极强，无机械说教感；进入酒馆时由槽位管理器自动卸载 Qwen 切入 |
 | **语音检测 (VAD)** | **`Silero VAD v5`** | `snakers4/silero-vad` (CoreML/ONNX) | CPU 推理 | **~10 MB** | 按键 0.15s 瞬时启动人声切分与静音判停 (`1.0s`)，防静音段触发 ASR 幻觉 |
-| **上下文语音识别 (ASR)** | **`Qwen3-ASR-0.6B`** | `mlx-community/Qwen3-ASR-0.6B-4bit` *(或 `6bit`)* | MLX 4/6-bit (`mlx-audio-swift` / `speech-swift`) | **~450 MB** | LLM-Decoder 架构，原生支持 System Prompt 上下文注入 + 解码期 Token-ID Trie 动态热词偏置；覆盖普通话、中英混说及 22 种中文方言 |
-| **本地情感克隆 TTS (主力)** | **`Qwen3-TTS-12Hz-0.6B`** | 克隆版: `mlx-community/Qwen3-TTS-12Hz-0.6B-Base-5bit` *(或 `4bit`/`8bit`)*；指令版: `Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice` | MLX 5-bit (`mlx-audio-swift` / `MLXAudioTTS`) | **~480 MB** | **3~5 秒零样本音色克隆 + 自然语言情绪/副语言风格控制**；12Hz 多码本流式解码首包延迟 `~97ms`，输出 `24kHz` 单声道 PCM，完美胜任酒馆多情绪角色扮演 |
-| **本地超轻 TTS (备选)** | **`Kokoro-82M v1.1 中文版`** | `mlx-community/Kokoro-82M-v1.1-zh-bf16` | MLX / CoreML ANE | **~150 MB** | 仅 82M 参数（StyleTTS2 架构），无需克隆时的低功耗高自然度中英朗读备选（生成速度 >10× 实时） |
+| **上下文语音识别 (ASR)** | **`Qwen3-ASR-0.6B`** | `mlx-community/Qwen3-ASR-0.6B-4bit` *(或 `6bit`)* | MLX 4/6-bit (`mlx-audio-swift`) | **~675 MB** | LLM-Decoder 架构，原生支持 System Prompt 上下文注入 + 解码期 Token-ID Trie 动态热词偏置；覆盖普通话、中英混说及 22 种中文方言 |
+| **本地情感克隆 TTS (酒馆主力)** | **`Qwen3-TTS-12Hz-0.6B`** | 克隆版: `mlx-community/Qwen3-TTS-12Hz-0.6B-Base-5bit`（支持 `.voicepack` 克隆，**无 `style` 自然语言分支**）；指令版: `Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice`（9 个内置说话人支持 `style:`） | MLX 5-bit (`mlx-audio-swift` / `MLXAudioTTS`) | **权重 1.69 GB** *(仅挂解码器 ~1.2 GB，分时互斥)* | 3~5 秒零样本音色克隆靠切换 5 个预编码情绪 `.safetensors` 控制情绪；12Hz 多码本流式解码首包 `<100ms`，输出 `24kHz` 单声道 PCM |
+| **本地超轻 TTS (日常主力)** | **`Kokoro-82M v1.1 中文版`** | 原版 `hexgrad/Kokoro-82M-v1.1-zh`（经 `bakery/convert_kokoro_zh_mlx.py` 导出至 NAS `/family_ai/models/kokoro-82m-v1.1-zh/`） | MLX / CoreML ANE | **~150 MB** | 仅 82M 参数（StyleTTS2 架构），日常问答低功耗高自然度中英朗读（生成速度 >10× 实时），可与 4B 主脑安全共存 |
 | **零功耗温控兜底 TTS** | **iOS 原生增强语音** | `AVSpeechSynthesizer` (筛选 `.premium`/`.enhanced`) | iOS 系统守护进程 | **0 MB** | 系统进程托管，0 App 内存与 0 GPU 发热；当机身温控 `>= .serious` 或夜间极简确认时自动无感接管 |
 | **本地图像生成** | **`FLUX.2 [klein] 4B`** | `black-forest-labs/FLUX.2-klein-4B` (自烘焙 MLX `int4` + 27 层剪枝编码器) | MLX `int4` (`flux-2-swift-mlx` 改造) | **峰值 ≤ 2.9 GB** *(三段串行)* | Apache 2.0；4 步蒸馏直出高清图并支持参考图编辑；助手与酒馆共用，运行时暂卸聊天主脑确保绝不 OOM |
 | **端侧语义向量** | **`bge-small-zh-v1.5`** *(或 `Qwen3-Embedding-0.6B`)* | `BAAI/bge-small-zh-v1.5` (CoreML FP16) | CoreML ANE | **~48 MB** | 走 ANE 不占 GPU，专供本地 SQLite `sqlite-vec` 语义检索与 MCP 工具 Top-K 动态路由匹配 |
@@ -47,14 +49,14 @@
 | **云端委派与联网模型** | **DeepSeek API** | `deepseek-flash` / `deepseek-reasoner` (`https://api.deepseek.com/anthropic`) | HTTPS SSE 直连 | **0 MB** | 复杂推理委派、内置联网检索 (`deepseek_web_search` / `deepseek_read_url`)、酒馆后台异步总结辅助模型、以及 NAS 夜间家庭记忆蒸馏 |
 
 ### 2.2 本地情感克隆 TTS（`Qwen3-TTS-12Hz-0.6B`）深度定制与防爆内存规范
-1. **为什么选 `Qwen3-TTS-12Hz-0.6B`**：相比 `CosyVoice 2` 或 `Fish Speech` 在 iOS 端繁重的依赖链，`Qwen3-TTS-12Hz-0.6B` 已原生接入 `mlx-audio-swift`（`MLXAudioTTS`），支持 3~5 秒零样本克隆与情感韵律引导，5-bit 量化后仅 ~480MB，在 A18 上流式首包 `<100ms`。
+1. **能力边界澄清（Base 克隆 vs CustomVoice 指令）**：`Qwen3-TTS-12Hz-0.6B-Base` 支持 3~5 秒零样本克隆但**架构上不含自然语言 `instruct/style` 分支**；因此自定义克隆音色（`.voicepack`）完全通过 `[emo:<tag>]` 切换 5 个预编码情绪锚点 `.safetensors` 控制情绪，仅当选用内置 `CustomVoice` 说话人时才透传 `style:` 指令。
 2. **核心防 OOM 铁律 —— 预编码多情绪 `.voicepack` 特征包**：
-   * 在 8GB iPhone 上，若一边驻留 `3.2GB` 的 `Gemma 4 E4B`（外加 Flutter 引擎 ~150MB），一边调用 `Qwen3-TTS` 的参考音频编码器实时编码 `.wav` 音频，瞬时计算图尖峰会冲上 4.5GB 触发 Jetsam 闪退。
-   * **标准流程**：每个角色卡（或家庭自定义音色，如克隆爸妈声音给宝宝读故事）准备 **5 段各 3.5 ~ 4.5 秒（严禁 >5 秒）**、24kHz 无伴奏无混响的纯净情绪锚点干音：`neutral`（平静日常）、`gentle_whisper`（温柔耳语/深夜哄睡）、`cheerful`（轻快带笑意）、`teasing`（傲娇吐槽）、`emotional`（委屈/深情）。在家里 Mac 的 `family-bakery` 工具上预先通过 `Qwen3-TTS` Audio Encoder 提取出条件特征张量，打包为 `.voicepack`（每个情绪锚点仅几十 KB）同步到 NAS 与手机。手机运行时**跳过音频编码器**，直接加载 `.voicepack` 条件张量流式解码。
-   * **手机端低频现场录音保护流程**：在 App「音色设置」页保留“现场录 4 秒声音生成音色”功能。点击生成时，`MlxSlotManager` **必须先自动卸载当前 4B 主脑模型并执行 `MLX.GPU.clearCache()`** → 单独加载 `Qwen3-TTS` 编码器花 1 秒把刚录的 PCM 编成 `.voicepack` 落盘（下次回家顺便上传 NAS 备份）→ 重新加载主脑模型。
+   * 在 8GB iPhone 上，若一边驻留 4B 主脑一边调用 `Qwen3-TTS` 参考音频编码器实时编码 `.wav`，瞬时计算图尖峰会触发 Jetsam 闪退。
+   * **标准流程**：每个角色卡准备 **5 段各 3.5 ~ 4.5 秒（严禁 >5 秒）**、24kHz 单声道无伴奏干音：`neutral`、`gentle_whisper`、`cheerful`、`teasing`、`emotional`。在 Mac 的 `bakery/encode_voicepack.py` 上预编码打包为 `.voicepack` 同步至 NAS SSD 热区与手机。手机运行时**跳过音频编码器**，直接加载 `.voicepack` 条件张量流式解码。
+   * **手机端低频现场录音保护流程**：点击现场录 4 秒造音色时，`MlxSlotManager` **先卸载当前主脑并 `MLX.GPU.clearCache()`** → 编码落盘 `.voicepack` → 恢复主脑。
 3. **酒馆与有声助手动态情绪路由**：
-   * 在角色 Prompt 中注入轻量格式约定：每段回复或对白前输出隐藏情绪头 `[emo:teasing | style:语速稍快，尾音轻笑]`（UI 渲染与历史文本自动剥离该标签）。
-   * 复用并增强 `dsh-go` 的 `app/lib/speech/read_aloud.dart`：先经 `speakable()` 剔除代码块/URL/Markdown 表格，拦截 `[emo:...]` 选定对应 `.voicepack` 锚点，**首片满 8 个汉字且遇分句标点（`，。！？…`）立即送入 `MLXAudioTTS` 流式合成**，后续按 100~150 字分片、最多预取 2 片，并强制在每片结束后将 `MLXArray` 显式转为 Swift 原生 `Float32/Int16` PCM 字节释放惰性计算图（防止 MLX Lazy Graph 引用累积泄漏内存）。
+   * 在角色 Prompt 中约定段首输出隐藏情绪头 `[emo:teasing]`（或 `CustomVoice` 模式 `[emo:teasing | style:语速稍快，尾音轻笑]`），UI 渲染与历史文本必须调用 `stripEmotionDirective()` 自动剥离该标签。
+   * 复用并增强 `app/lib/speech/read_aloud.dart`：先经 `parseEmotionDirective()` 与 `speakable()` 清洗，**首片满 8 个汉字且遇分句标点（`，。！？…`）立即送入 `MlxChannel.speakTtsChunk` 流式合成**（不可用 `ttsLoaded` 作为首次调用门控，须传 `voicepackPath`），后续按 100~150 字分片。
 
 ---
 
@@ -69,9 +71,9 @@
 2. **默认冻结并隐藏泛社交与游戏化模块**：
    * 在 `app/lib/state/slim_mode_state.dart` 中将 **门廊盲信箱社交（`porch`）、3D 鲸屿盒庭（`whale_island`）、社区论坛（`forum`）、创意工坊（`workshop`）、悬浮桌宠 PiP（`pets`）** 默认硬关闭，不初始化其后台轮询与 Cloudflare `share-worker` 请求；关闭 `usage_stats.dart` 外部遥测上报。
    * **女主手机预设**：在设置中提供一键切换「家人极简视图」，进一步隐藏酒馆、科技资讯分区、模型参数调试与生图工坊，首页仅呈现清爽对话流、家庭知识速查卡片与输入框上方的 `dock_stack` 任务提示条。
-3. **新增必备 iOS Entitlements（`app/ios/Runner/Runner.entitlements`）**：
-   * 必须新增 `<key>com.apple.developer.kernel.increased-memory-limit</key><true/>` 与 `<key>com.apple.developer.kernel.extended-virtual-addressing</key><true/>`（解锁 iPhone 16 / 16 Pro ~4.8GB 可用内存上限）；
-   * 新增 `NSAlarmKitUsageDescription`、`NSCalendarsFullAccessUsageDescription`、`NSRemindersFullAccessUsageDescription`、`NSLocalNetworkUsageDescription` 与 Bonjour 服务声明 `_familyai._tcp`。
+3. **新增必备 iOS Entitlements 与 `Info.plist` 权限声明（严格分离）**：
+   * **`app/ios/Runner/Runner.entitlements`**（需付费 Apple Developer 账号）：`<key>com.apple.developer.kernel.increased-memory-limit</key><true/>`、`<key>com.apple.developer.kernel.extended-virtual-addressing</key><true/>`（解锁 iPhone 16 / 16 Pro ~4.8GB 可用内存上限）、`com.apple.developer.alarmkit`、`com.apple.developer.networking.multicast` 与 `com.apple.security.application-groups`；
+   * **`app/ios/Runner/Info.plist`**（严禁写入 `.entitlements` 否则签名失败）：`NSAlarmKitUsageDescription`、`NSCalendarsFullAccessUsageDescription`、`NSRemindersFullAccessUsageDescription`、`NSLocalNetworkUsageDescription` 与 `NSBonjourServices` 声明 `_familyai._tcp`。
 
 ### 3.2 超越原版 `dsh-go` 的 8 项机智架构优化
 
@@ -85,8 +87,8 @@
 * **巧思**：直接利用 `app/lib/tavern/tavern_provider.dart` 现成设计好的 **`auxiliary`（辅助模型，默认 `thinking: false`）双通道机制**！主通道（`activeChannel`）指向本地 `127.0.0.1` 的 **`Gemma 4 E4B`** 负责即时文学对白（保护隐私与文风）；而 `auxiliary` 辅助通道自动指向云端超便宜的 **`deepseek-flash`**（无网离线时则推迟到累计 10 轮或连 Wi-Fi 后批处理）——**让手机 GPU 每回合严格只跑一次短解码，发热直降一半！**
 
 #### 优化 3：Action Button `<150ms` 原生环形缓冲抢先录音（`Record-While-Loading`）
-* **改造 `app/ios/Runner/SiriIntents.swift` 与 `VoiceChannel.swift`**：原版 `VoiceInputIntent` 只跳转打开输入框不自动开麦。我们新增专属 `QuickCaptureIntent`（绑定 iPhone 16 侧边 Action Button 与锁屏 `ControlWidget`）：
-  * 按下瞬间（`t = 0.15s`），不等 Flutter 页面渲染完、更不等 3GB 模型加载，Swift 原生层**立刻触发轻震动（夜间静音时段用双轻震代替提示音）并启动 `AVAudioEngine` 将 `16kHz` 单声道 PCM 写入内存 `60 秒环形缓冲区（RingBuffer）`**；
+* **改造 `app/ios/Runner/SiriIntents.swift` 与 `VoiceChannel.swift`**：原版 `VoiceInputIntent` 只跳转打开输入框不自动开麦。我们新增专属 `QuickCaptureIntent`（iOS 18+ 遵循 `AudioRecordingIntent` 协议，实现锁屏免解锁绑定 iPhone 16 侧边 Action Button 与锁屏 `ControlWidget`）：
+  * 按下瞬间（`t = 0.15s`），不等 Flutter 页面渲染完、更不等 3GB 模型加载，Swift 原生层**立刻触发轻震动（夜间静音时段用双轻震代替提示音）并启动 `AVAudioEngine`（经 `AVAudioConverter` 重采样为 `16kHz` 单声道 PCM）写入内存 `60 秒环形缓冲区（RingBuffer）`**；
   * 同时后台异步并发加载 `Qwen3-ASR-0.6B`（`~0.4s` 就绪后立刻从 RingBuffer 头部追赶流式转写，零丢字）与 `Qwen3.5-4B`（`~1.3s` 就绪后趁用户还在说话，提前把固定的 `[System Prompt + 1200字家庭记忆块]` 做完 **`PromptCache` 预热 Prefill**）；
   * 用户第 3 秒说完松口时，`Qwen3.5-4B` 只需算最后二十个字，`0.3s` 内即刻响应！
 
@@ -101,7 +103,7 @@
 * 触发 `HEADER-V1`（`〔生成图像 · 1:1 · 1 张 · FLUX.2-klein〕`）或酒馆内嵌画图指令时，`MlxSlotManager` 执行严格串行流水线：
   1) 保存当前聊天 `PromptCache` 元数据并卸载聊天 LLM → `MLX.GPU.clearCache()`；
   2) 加载 `1.5GB` 剪枝版文本编码器算完 Prompt Embedding（几 MB）→ 立即销毁并清缓存；
-  3) 设置 `MLX.Memory.cacheLimit = 32 * 1024 * 1024`，加载 `2.3GB` 4-bit DiT 跑完 **4 步去噪**（每步间隙检查 `scenePhase == .active`，切后台即刻挂起防 Metal 后台崩溃）→ 立即销毁 DiT 并清缓存；
+  3) 设置 `MLX.Memory.cacheLimit = 32 * 1024 * 1024`，加载 `2.3GB` 4-bit DiT 跑完 **4 步去噪**（每步间隙检查原子 `isGpuExecutionAllowed` 与 `scenePhase == .active`，在 `willResignActive` 即刻中断并同步 `MLX.Stream.synchronize()` 排空防 Metal 后台崩溃）→ 立即销毁 DiT 并清缓存；
   4) 加载 VAE 执行 **`512×512` Tiled 分块解码**输出原图 → 恢复聊天主脑。全程峰值内存死锁在 `< 2.9 GB`。
 
 #### 优化 6：升级 `09s` 证据锚定记忆库支持家庭三分区（`family` / `husband` / `wife`）+ 新生儿滑动人脸锚点
@@ -209,6 +211,7 @@ PRAGMA foreign_keys = ON;
 CREATE TABLE IF NOT EXISTS raw_events (
     device_id       TEXT NOT NULL,               -- 'dev_husband' | 'dev_wife' | 'hub_nas'
     seq             INTEGER NOT NULL,            -- 单设备严格单调递增序号 1, 2, 3...
+    hub_seq         INTEGER NOT NULL DEFAULT 0,  -- NAS 全局单调入库序号（消除多端 seq 大小不一的因果倒置）
     event_id        TEXT NOT NULL UNIQUE,        -- UUIDv7
     scope           TEXT NOT NULL,               -- 'real:family' | 'real:husband' | 'real:wife'
     kind            TEXT NOT NULL,               -- 'voice_note' | 'chat_turn' | 'share_url' | 'photo_note' | 'lexicon_fix'
@@ -218,6 +221,7 @@ CREATE TABLE IF NOT EXISTS raw_events (
     PRIMARY KEY (device_id, seq)
 );
 CREATE INDEX IF NOT EXISTS idx_raw_events_unacked ON raw_events(nas_acked, created_at_ms);
+CREATE INDEX IF NOT EXISTS idx_raw_events_hub_seq ON raw_events(hub_seq);
 
 -- 2. L2 09s 证据锚定家庭知识记忆卡（由 NAS 夜间蒸馏或本地明确口令更新）
 CREATE TABLE IF NOT EXISTS memory_cards (
@@ -226,7 +230,7 @@ CREATE TABLE IF NOT EXISTS memory_cards (
     kind                TEXT NOT NULL,           -- 'fact' | 'preference' | 'episode'
     status              TEXT NOT NULL DEFAULT 'current', -- 'current' | 'past' | 'withdrawn'
     row_rev             INTEGER NOT NULL DEFAULT 1,
-    current_basis_seq   INTEGER NOT NULL,        -- 防旧事件晚到覆写新决定的单调依据
+    current_basis_seq   INTEGER NOT NULL,        -- 绑定 NAS 全局单调 hub_seq，防旧事件晚到覆写新决定
     title               TEXT NOT NULL,
     body_text           TEXT NOT NULL,
     keywords_json       TEXT NOT NULL,           -- JSON string array (同时供 ASR 话题热词激活)
@@ -372,7 +376,9 @@ stateDiagram-v2
 
 ### 7.1 必须落实的 6 条防发热与省电代码不变量
 1. **静态前缀零动态字符**：System Prompt 严禁包含当前时分秒或随机 UUID，确保同一会话驻留期内 `mlx-swift-lm` 的 `PromptCache` 100% 命中，多轮对话每轮仅 Prefill 新增的几十个 Token。
-2. **后台 30 秒自动卸模回落 `~45MB` 空壳**：监听 `didEnterBackground`，申请后台宽限任务：若 30 秒内未回到前台，立即取消在途 `MLX` 惰性求值（防后台提交 Metal Command Buffer 触发 `kIOGPUCommandBufferCallbackErrorBackgroundExecutionNotPermitted` 崩溃），释放主脑与语音模型权重并 `MLX.GPU.clearCache()`，让 App 被 iOS 冻结在 **0% CPU / 0mW 耗电** 且不易被 Jetsam 杀后台。
+2. **`willResignActive` 同步排空 GPU + 后台 25 秒 `beginBackgroundTask` 纯 CPU 卸模回落 `~45MB` 空壳**：
+   * 在 **`willResignActiveNotification`（`scenePhase == .inactive`）** 阶段立刻置位原子中断标志（`isGpuExecutionAllowed = false`）并同步等待当前单个 Token / DiT step 的 `MLX.Stream.synchronize()` 排空，确保进入 `didEnterBackground` 时 Metal GPU 队列 100% 空闲（杜绝 `kIOGPUCommandBufferCallbackErrorBackgroundExecutionNotPermitted` `SIGABRT` 闪退）；
+   * 在 `didEnterBackground` 中调用 `UIApplication.shared.beginBackgroundTask(withName:expirationHandler:)`，在 25 秒或 `expirationHandler` 回调时执行权重纯 CPU 内存释放（严禁在后台触发任何 Metal Kernel）并 `endBackgroundTask`，让 App 被 iOS 冻结在 **0% CPU / 0mW 耗电** 且不易被 Jetsam 杀后台。
 3. **33ms (30fps) 流式 UI 节流**：模型每秒吐 40+ Token 时，UI 层按 `33ms` 帧窗口合并文本增量，配合 `ChatRowsCache` 仅重绘末行气泡；`120Hz` ProMotion 仅在手指滚动与转场动画时激活。
 4. **音频硬件即用即停**：严禁后台常驻麦克风监听；松手且 VAD 静音 `1.0s` 后立即 `audioEngine.stop()` 并释放硬件会话；**蓝牙耳机断开（`routeChangeNotification == .oldDeviceUnavailable`）毫秒级暂停 TTS 外放**（防半夜惊醒宝宝）。
 5. **复读死循环硬熔断**：本地解码循环检测连续 3 次 6-gram 重复立即终止生成；助手 `max_tokens` 默认锁 `300`，酒馆锁 `600`。
@@ -388,7 +394,7 @@ stateDiagram-v2
 | **手机 SQLite `raw_events` (L0)** | 满足 `nas_acked = 1` 且满 **14 天** 的历史原始流水自动 `DELETE` | 夜间充电 `BGProcessingTask` 同步完成后 |
 | **手机本地图片/生图缓存** | **`1 GB` LRU 上限**；已同步 NAS 且满 **30 天** 的原图自动降级为 `30 KB` 的 `256px` WebP 缩略图 | 夜间 `BGProcessingTask` 收尾 |
 | **手机 SQLite WAL 与碎片** | 执行 `PRAGMA wal_checkpoint(TRUNCATE);`（强制 `-wal` 归零）+ `PRAGMA incremental_vacuum(500);` | 每次夜间同步收尾自动执行 |
-| **绿联 NAS 热区 vs 冷区** | 若配置双路径：活跃 DB/同步流/日志全走 **SSD 热路径**；**HDD 冷路径**仅每天 `03:30` 批量刷盘一次保机械盘休眠（若仅单盘则启用内存写缓冲每 15 分钟聚合刷盘） | `family-hub` 存储层定时调度 |
+| **绿联 NAS 热区 vs 冷区** | 若配置双路径：活跃 DB/同步流/日志/`.voicepack` 与 `manifest.json` 全走 **SSD 热路径**；**HDD 冷路径**仅存大模型冷文件并在每天 `03:30` 批量刷盘一次保机械盘休眠（若仅单盘则启用内存写缓冲每 15 分钟聚合刷盘） | `family-hub` 存储层定时调度 |
 | **绿联 NAS Docker 容器日志** | `docker-compose` 强制 `max-size: "10m"`, `max-file: "3"`（单容器封顶 `30 MB`） | Docker 守护进程自动轮转 |
 | **绿联 NAS 内部报错与账单明细** | 报错按 `fingerprint` 哈希去重计数；Token 与同步流水满 **30 天** 折叠为月度汇总行 | 每日 `03:25` 定时 GC 协程 |
 | **绿联 NAS 冷备份快照** | `.sqlite.zst` 按 **GFS（7 日 + 4 周 + 12 月）** 保留，超期自动清理；附件按 `SHA-256` CAS 单份去重存储 | 每日 `03:35` 归档收尾 |
@@ -401,12 +407,17 @@ stateDiagram-v2
 server:
   listen_addr: "0.0.0.0:8090"
   mdns_service: "_familyai._tcp"
+  review_passcode: "${REVIEW_ADMIN_PASSCODE}" # :8090 审核微页独立口令，登录签发 HttpOnly Cookie
   auth_tokens:
-    dev_husband: "${HUSBAND_DEVICE_TOKEN}"
-    dev_wife: "${WIFE_DEVICE_TOKEN}"
+    dev_husband:
+      token: "${HUSBAND_DEVICE_TOKEN}"
+      allowed_scopes: ["real:family", "real:husband"]
+    dev_wife:
+      token: "${WIFE_DEVICE_TOKEN}"
+      allowed_scopes: ["real:family", "real:wife"]
 
 storage:
-  # 若绿联 NAS 有 M.2 SSD 存储池，指向 SSD 路径；若单机械盘则指向同一路径并开启 coalesce_writes
+  # 若绿联 NAS 有 M.2 SSD 存储池，指向 SSD 路径（.voicepack 与 manifest.json 同样落在 hot_ssd_dir 下防唤醒 HDD）
   hot_ssd_dir: "/volume_ssd/family_ai/hot"
   cold_hdd_dir: "/volume_hdd/family_ai/archive"
   models_static_dir: "/volume_hdd/family_ai/models"
@@ -421,7 +432,8 @@ deepseek:
 
 mcp_upstreams:
   - id: "agy"
-    endpoint: "http://dsh-agent-host:7890/mcp/agy"
+    endpoint: "http://127.0.0.1:7890/mcp/agy"
+    token: "${DSH_AGENT_HOST_MCP_TOKEN}"
     default_delivery: "nas_queueable"
     enabled: true
   - id: "baby_album"

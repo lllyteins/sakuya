@@ -114,10 +114,11 @@ func (g *Gate) DispatchQueued(ctx context.Context) (dispatched int, err error) {
 
 	for _, p := range list {
 		u, ok := g.upstreams[p.serverID]
-		if !ok || !u.Enabled || u.Endpoint == "" {
+		// DB query already enforces c.enabled = 1 so `familyctl mcp enable` takes effect live without restart.
+		if !ok || u.Endpoint == "" {
 			continue
 		}
-		state, summary := g.invokeUpstream(ctx, u.Endpoint, p.toolName, p.argsJSON)
+		state, summary := g.invokeUpstream(ctx, u.Endpoint, u.Token, p.toolName, p.argsJSON)
 		nowMs := time.Now().UnixMilli()
 		if err := g.store.WithWriteTx(ctx, func(tx *sql.Tx) error {
 			_, err := tx.ExecContext(ctx, `
@@ -132,7 +133,7 @@ func (g *Gate) DispatchQueued(ctx context.Context) (dispatched int, err error) {
 	return dispatched, nil
 }
 
-func (g *Gate) invokeUpstream(ctx context.Context, endpoint, toolName, argsJSON string) (state, summary string) {
+func (g *Gate) invokeUpstream(ctx context.Context, endpoint, token, toolName, argsJSON string) (state, summary string) {
 	body, _ := json.Marshal(map[string]any{
 		"tool": toolName,
 		"args": json.RawMessage(argsJSON),
@@ -142,6 +143,9 @@ func (g *Gate) invokeUpstream(ctx context.Context, endpoint, toolName, argsJSON 
 		return "failed", err.Error()
 	}
 	req.Header.Set("Content-Type", "application/json")
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
 	resp, err := g.client.Do(req)
 	if err != nil {
 		return "failed", err.Error()

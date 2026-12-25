@@ -20,6 +20,15 @@
   <h1>FamilyPocket NAS 审核面板</h1>
   <div class="sub">仅用于局域网确认人脸锚点与试听 .voicepack 情绪音色包</div>
 
+  <section id="login-box" style="display:none">
+    <h2>管理员登录</h2>
+    <div class="row">
+      <input id="passcode" type="password" placeholder="输入管理口令（review_passcode）" style="flex:1;padding:6px 10px;border-radius:6px;border:1px solid #8886">
+      <button id="login-btn">登录</button>
+    </div>
+    <div id="login-err" style="color:#d33;font-size:.85rem;margin-top:6px"></div>
+  </section>
+
   <section>
     <h2>人脸锚点确认（爸妈 / 宝宝半月龄阶段）</h2>
     <div id="faces">加载中…</div>
@@ -31,42 +40,90 @@
   </section>
 
 <script>
-const _tok = new URLSearchParams(location.search).get('token') || '';
-const _qs = _tok ? `?token=${encodeURIComponent(_tok)}` : '';
+function showLogin(msg) {
+  document.getElementById('login-box').style.display = 'block';
+  if (msg) document.getElementById('login-err').textContent = msg;
+}
+document.getElementById('login-btn').onclick = async () => {
+  const passcode = document.getElementById('passcode').value;
+  const res = await fetch('/api/review/login', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ passcode })
+  });
+  if (!res.ok) { showLogin('口令不正确'); return; }
+  document.getElementById('login-box').style.display = 'none';
+  document.getElementById('login-err').textContent = '';
+  loadFaces();
+  loadVoicepacks();
+};
 async function loadFaces() {
-  const res = await fetch('/api/review/faces' + _qs);
-  if (!res.ok) { document.getElementById('faces').textContent = '请在 URL 后附带 ?token=<设备Token> 访问。'; return; }
+  const res = await fetch('/api/review/faces');
+  if (res.status === 401) { showLogin(); document.getElementById('faces').textContent = '请先输入管理口令登录。'; return; }
+  if (!res.ok) { document.getElementById('faces').textContent = '加载失败'; return; }
   const list = await res.json();
   const el = document.getElementById('faces');
+  el.textContent = '';
   if (!list.length) { el.textContent = '暂无人脸锚点，请用 bakery/extract_face_anchors.py 导入。'; return; }
-  el.innerHTML = '';
   for (const f of list) {
     const row = document.createElement('div');
     row.className = 'row';
-    const stage = f.age_stage_tag ? ` (${f.age_stage_tag})` : '';
-    row.innerHTML = `<div><strong>${f.display_name}</strong>${stage} <span class="badge">${f.person_id}</span></div>`;
+    const info = document.createElement('div');
+    const name = document.createElement('strong');
+    name.textContent = f.display_name || '';
+    info.appendChild(name);
+    if (f.age_stage_tag) {
+      info.appendChild(document.createTextNode(' (' + f.age_stage_tag + ') '));
+    } else {
+      info.appendChild(document.createTextNode(' '));
+    }
+    const badge = document.createElement('span');
+    badge.className = 'badge';
+    badge.textContent = f.person_id || '';
+    info.appendChild(badge);
     const btn = document.createElement('button');
     btn.textContent = f.active ? '已启用 · 点击停用' : '已停用 · 点击启用';
     btn.onclick = async () => {
-      await fetch(`/api/review/faces/${encodeURIComponent(f.anchor_id)}/toggle${_qs}`, { method: 'POST' });
+      await fetch(`/api/review/faces/${encodeURIComponent(f.anchor_id)}/toggle`, { method: 'POST' });
       loadFaces();
     };
+    row.appendChild(info);
     row.appendChild(btn);
     el.appendChild(row);
   }
 }
 async function loadVoicepacks() {
-  const res = await fetch('/api/review/voicepacks' + _qs);
-  if (!res.ok) { document.getElementById('voicepacks').textContent = '鉴权失败，请附带 ?token=<设备Token>。'; return; }
+  const res = await fetch('/api/review/voicepacks');
+  if (res.status === 401) { showLogin(); document.getElementById('voicepacks').textContent = '请先输入管理口令登录。'; return; }
+  if (!res.ok) { document.getElementById('voicepacks').textContent = '加载失败'; return; }
   const list = await res.json();
   const el = document.getElementById('voicepacks');
+  el.textContent = '';
   if (!list.length) { el.textContent = '暂无 .voicepack，请用 bakery/encode_voicepack.py 烘焙并上传。'; return; }
-  el.innerHTML = '';
   for (const v of list) {
     const row = document.createElement('div');
     row.className = 'row';
-    const preview = v.preview_wav ? `<audio controls src="${v.preview_wav}"></audio>` : '<span class="badge">无试听干音</span>';
-    row.innerHTML = `<div><strong>${v.display_name || v.speaker_id}</strong> <span class="badge">${(v.emotions || []).join(', ')}</span></div>${preview}`;
+    const info = document.createElement('div');
+    const title = document.createElement('strong');
+    title.textContent = v.display_name || v.speaker_id || '';
+    info.appendChild(title);
+    info.appendChild(document.createTextNode(' '));
+    const emos = document.createElement('span');
+    emos.className = 'badge';
+    emos.textContent = (v.emotions || []).join(', ');
+    info.appendChild(emos);
+    row.appendChild(info);
+    if (v.preview_wav) {
+      const audio = document.createElement('audio');
+      audio.controls = true;
+      audio.src = v.preview_wav;
+      row.appendChild(audio);
+    } else {
+      const none = document.createElement('span');
+      none.className = 'badge';
+      none.textContent = '无试听干音';
+      row.appendChild(none);
+    }
     el.appendChild(row);
   }
 }

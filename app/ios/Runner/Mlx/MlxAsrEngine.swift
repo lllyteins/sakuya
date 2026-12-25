@@ -69,6 +69,7 @@ final class MlxAsrEngine {
     contextPrompt: String,
     silentFeedback: Bool
   ) -> String {
+    stopMicEngine()
     let captureId = UUID().uuidString
     activeCaptureId = captureId
     captureStartTime = ProcessInfo.processInfo.systemUptime

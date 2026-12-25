@@ -91,6 +91,28 @@ struct QuickCaptureIntent: AppIntent {
   }
 }
 
+#if compiler(>=6.0)
+/// Spec-8: iOS 18+ lock-screen Action Button / Control Center audio recording intent.
+@available(iOS 18.0, *)
+struct QuickCaptureRecordingIntent: AudioRecordingIntent {
+  static var title: LocalizedStringResource = "Lock-Screen Quick Capture"
+  static var description = IntentDescription("Starts lock-screen ring-buffer voice capture via Action Button without unlocking.")
+
+  @MainActor
+  func perform() async throws -> some IntentResult {
+    let hour = Calendar.current.component(.hour, from: Date())
+    let silentNight = hour >= 22 || hour < 7
+    let captureId = MlxAsrEngine.shared.startQuickCapture(
+      hotwords: [],
+      contextPrompt: "",
+      silentFeedback: silentNight
+    )
+    SystemEntries.send(["kind": "quick_capture", "captureId": captureId])
+    return .result()
+  }
+}
+#endif
+
 /// What Siri and the Shortcuts app offer without any setup. A free-text message can't be part
 /// of a spoken phrase, so Siri asks for it after "Ask DSH Go".
 @available(iOS 16.0, *)

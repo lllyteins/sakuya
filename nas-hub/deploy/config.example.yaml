@@ -1,12 +1,18 @@
 server:
   listen_addr: "0.0.0.0:8090"
   mdns_service: "_familyai._tcp"
+  review_passcode: "${FAMILY_HUB_REVIEW_PASSCODE}"
   auth_tokens:
-    dev_husband: "${HUSBAND_DEVICE_TOKEN}"
-    dev_wife: "${WIFE_DEVICE_TOKEN}"
+    dev_husband:
+      token: "${HUSBAND_DEVICE_TOKEN}"
+      allowed_scopes: ["real:family", "real:husband"]
+    dev_wife:
+      token: "${WIFE_DEVICE_TOKEN}"
+      allowed_scopes: ["real:family", "real:wife"]
 
 storage:
   # Point both to the same dir and set coalesce_writes_single_disk: true on single-HDD setups.
+  # Small .voicepack files live under hot_ssd_dir/voicepacks to keep cold HDD asleep.
   hot_ssd_dir: "/volume_ssd/family_ai/hot"
   cold_hdd_dir: "/volume_hdd/family_ai/archive"
   models_static_dir: "/volume_hdd/family_ai/models"
@@ -22,9 +28,11 @@ deepseek:
 mcp_upstreams:
   - id: "agy"
     endpoint: "http://127.0.0.1:7890/mcp/agy"
+    token: "${DSH_AGENT_HOST_MCP_TOKEN}"
     default_delivery: "nas_queueable"
     enabled: true
   - id: "baby_album"
-    endpoint: "http://baby-album-app:3000/mcp"
+    endpoint: "http://127.0.0.1:3000/mcp"
+    token: "${BABY_ALBUM_MCP_TOKEN}"
     default_delivery: "nas_queueable"
     enabled: false

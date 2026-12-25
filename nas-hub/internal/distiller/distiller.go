@@ -85,31 +85,28 @@ func (d *Distiller) ExpirePastCards(ctx context.Context, nowMs int64) (int64, er
 	return affected, err
 }
 
+const distillBatchSize = 50
+
 // DistillScope distills raw_events in [sinceMs, nowMs] for a given scope via DeepSeek API,
-// enforcing 09s verbatim quote evidence validation before persisting any card.
+// batching at most 50 events per call, binding current_basis_seq to NAS monotonic hub_seq (Spec-5),
+// and enforcing 09s verbatim quote evidence validation before persisting any card.
 func (d *Distiller) DistillScope(ctx context.Context, scope string, sinceMs, nowMs int64) (appliedCards int, rejectedCards int, lexAdded int, err error) {
 	rows, err := d.store.DB.QueryContext(ctx, `
-		SELECT device_id, seq, event_id, scope, kind, payload_json, created_at_ms
+		SELECT device_id, seq, hub_seq, event_id, scope, kind, payload_json, created_at_ms
 		FROM raw_events
 		WHERE scope = ? AND created_at_ms >= ? AND created_at_ms <= ?
-		ORDER BY created_at_ms ASC`, scope, sinceMs, nowMs)
+		ORDER BY created_at_ms ASC, hub_seq ASC`, scope, sinceMs, nowMs)
 	if err != nil {
 		return 0, 0, 0, err
 	}
 	var events []syncfeed.RawEvent
-	eventMap := map[string]syncfeed.RawEvent{}
-	var maxSeq int64
 	for rows.Next() {
 		var ev syncfeed.RawEvent
-		if err := rows.Scan(&ev.DeviceID, &ev.Seq, &ev.EventID, &ev.Scope, &ev.Kind, &ev.PayloadJSON, &ev.CreatedAtMs); err != nil {
+		if err := rows.Scan(&ev.DeviceID, &ev.Seq, &ev.HubSeq, &ev.EventID, &ev.Scope, &ev.Kind, &ev.PayloadJSON, &ev.CreatedAtMs); err != nil {
 			rows.Close()
 			return 0, 0, 0, err
 		}
 		events = append(events, ev)
-		eventMap[ev.EventID] = ev
-		if ev.Seq > maxSeq {
-			maxSeq = ev.Seq
-		}
 	}
 	rows.Close()
 
@@ -117,75 +114,95 @@ func (d *Distiller) DistillScope(ctx context.Context, scope string, sinceMs, now
 		return 0, 0, 0, nil
 	}
 
-	out, err := d.callDeepSeek(ctx, scope, events)
-	if err != nil {
-		return 0, 0, 0, err
-	}
-
-	for _, c := range out.Cards {
-		if !validateEvidence(c.Evidence, eventMap) {
-			rejectedCards++
-			continue
+	for start := 0; start < len(events); start += distillBatchSize {
+		end := start + distillBatchSize
+		if end > len(events) {
+			end = len(events)
 		}
-		basisSeq := c.CurrentBasisSeq
-		if basisSeq <= 0 {
-			basisSeq = maxSeq
-		}
-		kwBytes, _ := json.Marshal(c.Keywords)
-		evBytes, _ := json.Marshal(c.Evidence)
-		pinned := 0
-		if c.Pinned {
-			pinned = 1
-		}
-		applied, err := d.feed.UpsertMemoryCard(ctx, syncfeed.MemoryCard{
-			CardID:          c.CardID,
-			Scope:           scope,
-			Kind:            c.Kind,
-			Status:          c.Status,
-			CurrentBasisSeq: basisSeq,
-			Title:           c.Title,
-			BodyText:        c.BodyText,
-			KeywordsJSON:    string(kwBytes),
-			EvidenceJSON:    string(evBytes),
-			Pinned:          pinned,
-			ExpiresAtMs:     c.ExpiresAtMs,
-			UpdatedAtMs:     nowMs,
-		})
-		if err != nil {
-			return appliedCards, rejectedCards, lexAdded, err
-		}
-		if applied {
-			appliedCards++
-		}
-	}
-
-	if len(out.Lexicon) > 0 {
-		err = d.store.WithWriteTx(ctx, func(tx *sql.Tx) error {
-			for _, l := range out.Lexicon {
-				if l.Term == "" || l.PinyinNorm == "" {
-					continue
-				}
-				cat := l.Category
-				if cat == "" {
-					cat = "custom"
-				}
-				aliasesBytes, _ := json.Marshal(l.WrongAliases)
-				_, err := tx.ExecContext(ctx, `
-					INSERT INTO lexicon_entries(term, scope, category, pinyin_norm, wrong_aliases, logit_boost, hit_count, updated_at_ms)
-					VALUES (?, ?, ?, ?, ?, 2.0, 1, ?)
-					ON CONFLICT(term) DO UPDATE SET
-						hit_count = lexicon_entries.hit_count + 1,
-						updated_at_ms = excluded.updated_at_ms`,
-					l.Term, scope, cat, l.PinyinNorm, string(aliasesBytes), nowMs)
-				if err != nil {
-					return err
-				}
-				lexAdded++
+		batch := events[start:end]
+		eventMap := make(map[string]syncfeed.RawEvent, len(batch))
+		var maxBasisSeq int64
+		for _, ev := range batch {
+			eventMap[ev.EventID] = ev
+			basis := ev.HubSeq
+			if basis <= 0 {
+				basis = ev.Seq
 			}
-			return nil
-		})
+			if basis > maxBasisSeq {
+				maxBasisSeq = basis
+			}
+		}
+
+		out, err := d.callDeepSeek(ctx, scope, batch)
 		if err != nil {
 			return appliedCards, rejectedCards, lexAdded, err
+		}
+
+		for _, c := range out.Cards {
+			if !validateEvidence(c.Evidence, eventMap) {
+				rejectedCards++
+				continue
+			}
+			basisSeq := c.CurrentBasisSeq
+			if basisSeq <= 0 {
+				basisSeq = maxBasisSeq
+			}
+			kwBytes, _ := json.Marshal(c.Keywords)
+			evBytes, _ := json.Marshal(c.Evidence)
+			pinned := 0
+			if c.Pinned {
+				pinned = 1
+			}
+			applied, err := d.feed.UpsertMemoryCard(ctx, syncfeed.MemoryCard{
+				CardID:          c.CardID,
+				Scope:           scope,
+				Kind:            c.Kind,
+				Status:          c.Status,
+				CurrentBasisSeq: basisSeq,
+				Title:           c.Title,
+				BodyText:        c.BodyText,
+				KeywordsJSON:    string(kwBytes),
+				EvidenceJSON:    string(evBytes),
+				Pinned:          pinned,
+				ExpiresAtMs:     c.ExpiresAtMs,
+				UpdatedAtMs:     nowMs,
+			})
+			if err != nil {
+				return appliedCards, rejectedCards, lexAdded, err
+			}
+			if applied {
+				appliedCards++
+			}
+		}
+
+		if len(out.Lexicon) > 0 {
+			err = d.store.WithWriteTx(ctx, func(tx *sql.Tx) error {
+				for _, l := range out.Lexicon {
+					if l.Term == "" || l.PinyinNorm == "" {
+						continue
+					}
+					cat := l.Category
+					if cat == "" {
+						cat = "custom"
+					}
+					aliasesBytes, _ := json.Marshal(l.WrongAliases)
+					_, err := tx.ExecContext(ctx, `
+						INSERT INTO lexicon_entries(term, scope, category, pinyin_norm, wrong_aliases, logit_boost, hit_count, updated_at_ms)
+						VALUES (?, ?, ?, ?, ?, 2.0, 1, ?)
+						ON CONFLICT(term) DO UPDATE SET
+							hit_count = lexicon_entries.hit_count + 1,
+							updated_at_ms = excluded.updated_at_ms`,
+						l.Term, scope, cat, l.PinyinNorm, string(aliasesBytes), nowMs)
+					if err != nil {
+						return err
+					}
+					lexAdded++
+				}
+				return nil
+			})
+			if err != nil {
+				return appliedCards, rejectedCards, lexAdded, err
+			}
 		}
 	}
 
@@ -193,7 +210,8 @@ func (d *Distiller) DistillScope(ctx context.Context, scope string, sinceMs, now
 }
 
 // validateEvidence enforces the 09s invariant: every card must cite at least one
-// verbatim quote that actually appears in the referenced source event.
+// verbatim quote that actually appears in the referenced source event (checking both
+// raw payload_json and unescaped decoded JSON string values so \n or \" never false-fail).
 func validateEvidence(evidence []Evidence, events map[string]syncfeed.RawEvent) bool {
 	if len(evidence) == 0 {
 		return false
@@ -207,11 +225,42 @@ func validateEvidence(evidence []Evidence, events map[string]syncfeed.RawEvent) 
 		if !ok {
 			return false
 		}
-		if !strings.Contains(src.PayloadJSON, q) {
+		if !payloadContainsQuote(src.PayloadJSON, q) {
 			return false
 		}
 	}
 	return true
+}
+
+func payloadContainsQuote(payloadJSON, quote string) bool {
+	if strings.Contains(payloadJSON, quote) {
+		return true
+	}
+	var parsed any
+	if err := json.Unmarshal([]byte(payloadJSON), &parsed); err != nil {
+		return false
+	}
+	return jsonValueContains(parsed, quote)
+}
+
+func jsonValueContains(v any, quote string) bool {
+	switch x := v.(type) {
+	case string:
+		return strings.Contains(x, quote)
+	case map[string]any:
+		for _, child := range x {
+			if jsonValueContains(child, quote) {
+				return true
+			}
+		}
+	case []any:
+		for _, child := range x {
+			if jsonValueContains(child, quote) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func (d *Distiller) callDeepSeek(ctx context.Context, scope string, events []syncfeed.RawEvent) (DistillOutput, error) {

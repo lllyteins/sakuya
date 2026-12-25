@@ -26,7 +26,7 @@ enum BrainSlot: String, CaseIterable {
 final class MlxSlotManager {
   static let shared = MlxSlotManager()
   static let loadingGuardKey = "familypocket.mlx.loading_guard"
-  static let backgroundEvictionDelay: TimeInterval = 30.0
+  static let backgroundEvictionDelay: TimeInterval = 25.0
 
   private let queue = DispatchQueue(label: "app.familypocket.mlx.slot")
   private let defaults: UserDefaults
@@ -37,10 +37,16 @@ final class MlxSlotManager {
   private(set) var ttsLoaded: Bool = false
   private(set) var safeModeTripped: String?
   private(set) var cacheLimitBytes: Int = 512 * 1024 * 1024
+  private var gpuExecutionAllowed: Bool = true
 
   private var backgroundTimer: DispatchWorkItem?
+  private var backgroundTaskId: UIBackgroundTaskIdentifier = .invalid
   private var inFlightGeneration: Task<Void, Never>?
   var onSlotEvicted: ((String) -> Void)?
+
+  var isGpuExecutionAllowed: Bool {
+    queue.sync { gpuExecutionAllowed }
+  }
 
   init(defaults: UserDefaults = .standard) {
     self.defaults = defaults
@@ -55,6 +61,8 @@ final class MlxSlotManager {
 
   private func observeLifecycle() {
     let center = NotificationCenter.default
+    center.addObserver(self, selector: #selector(handleWillResignActive), name: UIApplication.willResignActiveNotification, object: nil)
+    center.addObserver(self, selector: #selector(handleDidBecomeActive), name: UIApplication.didBecomeActiveNotification, object: nil)
     center.addObserver(self, selector: #selector(handleDidEnterBackground), name: UIApplication.didEnterBackgroundNotification, object: nil)
     center.addObserver(self, selector: #selector(handleWillEnterForeground), name: UIApplication.willEnterForegroundNotification, object: nil)
     center.addObserver(self, selector: #selector(handleMemoryWarning), name: UIApplication.didReceiveMemoryWarningNotification, object: nil)
@@ -62,6 +70,13 @@ final class MlxSlotManager {
 
   func resetSafeMode() {
     queue.sync { safeModeTripped = nil }
+  }
+
+  /// Deterministic slot-mutex memory estimate (MB) used by unit tests and pre-load checks.
+  func estimatedFootprintMb() -> Int {
+    queue.sync {
+      activeSlot.estimatedMb + (asrLoaded ? 675 : 0) + (ttsLoaded ? 480 : 0)
+    }
   }
 
   /// Returns actual process physical memory footprint (MB) via Mach `task_vm_info`,
@@ -77,9 +92,7 @@ final class MlxSlotManager {
     if kr == KERN_SUCCESS && info.phys_footprint > 0 {
       return Int(info.phys_footprint / (1024 * 1024))
     }
-    return queue.sync {
-      activeSlot.estimatedMb + (asrLoaded ? 450 : 0) + (ttsLoaded ? 480 : 0)
-    }
+    return estimatedFootprintMb()
   }
 
   func registerInFlightTask(_ task: Task<Void, Never>) {
@@ -152,7 +165,7 @@ final class MlxSlotManager {
     return try body()
   }
 
-  func evictAll(reason: String) {
+  func evictAll(reason: String, allowGpuCalls: Bool = true) {
     var didEvict = false
     queue.sync {
       inFlightGeneration?.cancel()
@@ -164,7 +177,9 @@ final class MlxSlotManager {
       activeModelPath = nil
       asrLoaded = false
       ttsLoaded = false
-      clearGpuCacheLocked()
+      if allowGpuCalls {
+        clearGpuCacheLocked()
+      }
     }
     if didEvict {
       onSlotEvicted?(reason)
@@ -196,12 +211,36 @@ final class MlxSlotManager {
     #endif
   }
 
+  /// Spec-4: Must halt new GPU submissions and drain active Metal command buffers in
+  /// `willResignActive` BEFORE iOS enters `didEnterBackground` (otherwise Metal SIGABRT).
+  @objc func handleWillResignActive() {
+    queue.sync {
+      gpuExecutionAllowed = false
+      inFlightGeneration?.cancel()
+      inFlightGeneration = nil
+      #if canImport(MLX)
+      Stream.gpu.synchronize()
+      #endif
+    }
+  }
+
+  @objc func handleDidBecomeActive() {
+    queue.sync {
+      gpuExecutionAllowed = true
+    }
+  }
+
   @objc private func handleDidEnterBackground() {
-    // Cancel in-flight GPU work immediately so Metal never submits from background.
-    cancelInFlight()
     backgroundTimer?.cancel()
+    endBackgroundTaskIfNeeded()
+    backgroundTaskId = UIApplication.shared.beginBackgroundTask(withName: "familypocket.mlx.evict") { [weak self] in
+      // Expiration handler: CPU-only eviction (never submit Metal kernels in background).
+      self?.evictAll(reason: "background_expired", allowGpuCalls: false)
+      self?.endBackgroundTaskIfNeeded()
+    }
     let item = DispatchWorkItem { [weak self] in
-      self?.evictAll(reason: "background_timeout")
+      self?.evictAll(reason: "background_timeout", allowGpuCalls: false)
+      self?.endBackgroundTaskIfNeeded()
     }
     backgroundTimer = item
     DispatchQueue.main.asyncAfter(deadline: .now() + Self.backgroundEvictionDelay, execute: item)
@@ -210,9 +249,20 @@ final class MlxSlotManager {
   @objc private func handleWillEnterForeground() {
     backgroundTimer?.cancel()
     backgroundTimer = nil
+    endBackgroundTaskIfNeeded()
+    queue.sync { gpuExecutionAllowed = true }
   }
 
   @objc private func handleMemoryWarning() {
-    evictAll(reason: "memory_warning")
+    let inFg = UIApplication.shared.applicationState == .active
+    evictAll(reason: "memory_warning", allowGpuCalls: inFg)
+  }
+
+  private func endBackgroundTaskIfNeeded() {
+    if backgroundTaskId != .invalid {
+      let id = backgroundTaskId
+      backgroundTaskId = .invalid
+      UIApplication.shared.endBackgroundTask(id)
+    }
   }
 }

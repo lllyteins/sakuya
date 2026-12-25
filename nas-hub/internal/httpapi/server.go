@@ -2,10 +2,12 @@ package httpapi
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/subtle"
 	"database/sql"
 	"embed"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -13,6 +15,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/familypocket/nas-hub/internal/config"
@@ -22,26 +25,34 @@ import (
 
 type ctxKey int
 
-const ctxDeviceIDKey ctxKey = 1
+const (
+	ctxDeviceIDKey      ctxKey = 1
+	ctxAllowedScopesKey ctxKey = 2
+	reviewCookieName           = "fp_review_session"
+	reviewSessionTTL           = 12 * time.Hour
+)
 
 //go:embed web/index.html
 var reviewWebFS embed.FS
 
 type Server struct {
-	cfg   *config.Config
-	store *storage.Store
-	cas   *storage.CASStore
-	feed  *syncfeed.Service
-	mux   *http.ServeMux
+	cfg        *config.Config
+	store      *storage.Store
+	cas        *storage.CASStore
+	feed       *syncfeed.Service
+	mux        *http.ServeMux
+	sessionMu  sync.RWMutex
+	reviewSess map[string]time.Time
 }
 
 func NewServer(cfg *config.Config, store *storage.Store, cas *storage.CASStore, feed *syncfeed.Service) *Server {
 	s := &Server{
-		cfg:   cfg,
-		store: store,
-		cas:   cas,
-		feed:  feed,
-		mux:   http.NewServeMux(),
+		cfg:        cfg,
+		store:      store,
+		cas:        cas,
+		feed:       feed,
+		mux:        http.NewServeMux(),
+		reviewSess: map[string]time.Time{},
 	}
 	s.registerRoutes()
 	return s
@@ -56,7 +67,7 @@ func (s *Server) registerRoutes() {
 		writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 	})
 
-	// Sync protocol endpoints (/family/v1/*) protected by device-bound Bearer token.
+	// Sync protocol endpoints (/family/v1/*) protected by device-bound Bearer token + scope ACL.
 	s.mux.Handle("POST /family/v1/sync/handshake", s.requireAuth(http.HandlerFunc(s.handleHandshake)))
 	s.mux.Handle("POST /family/v1/sync/push", s.requireAuth(http.HandlerFunc(s.handlePush)))
 	s.mux.Handle("GET /family/v1/sync/pull", s.requireAuth(http.HandlerFunc(s.handlePull)))
@@ -67,47 +78,136 @@ func (s *Server) registerRoutes() {
 	modelsFS := http.StripPrefix("/family/v1/static/models/", http.FileServer(http.Dir(s.cfg.Storage.ModelsStaticDir)))
 	vpFS := http.StripPrefix("/family/v1/static/voicepacks/", http.FileServer(http.Dir(s.cfg.VoicepacksStaticDir())))
 	s.mux.Handle("GET /family/v1/static/models/", s.requireAuth(modelsFS))
-	s.mux.Handle("GET /family/v1/static/voicepacks/", s.requireAuth(vpFS))
+	// Voicepacks accept Bearer token (iOS sync) OR HttpOnly review cookie (browser <audio> preview).
+	s.mux.Handle("GET /family/v1/static/voicepacks/", s.requireReviewAuth(vpFS))
 
-	// LAN-local embedded review micro-page (:8090); APIs require Bearer or ?token= auth.
+	// LAN-local embedded review micro-page (:8090); authenticated via HttpOnly session cookie or Bearer token.
 	s.mux.HandleFunc("GET /", s.handleReviewPage)
 	s.mux.HandleFunc("GET /review", s.handleReviewPage)
-	s.mux.Handle("GET /api/review/faces", s.requireAuth(http.HandlerFunc(s.handleReviewFaces)))
-	s.mux.Handle("POST /api/review/faces/{id}/toggle", s.requireAuth(http.HandlerFunc(s.handleReviewFaceToggle)))
-	s.mux.Handle("GET /api/review/voicepacks", s.requireAuth(http.HandlerFunc(s.handleReviewVoicepacks)))
+	s.mux.HandleFunc("POST /api/review/login", s.handleReviewLogin)
+	s.mux.Handle("GET /api/review/faces", s.requireReviewAuth(http.HandlerFunc(s.handleReviewFaces)))
+	s.mux.Handle("POST /api/review/faces/{id}/toggle", s.requireReviewAuth(http.HandlerFunc(s.handleReviewFaceToggle)))
+	s.mux.Handle("GET /api/review/voicepacks", s.requireReviewAuth(http.HandlerFunc(s.handleReviewVoicepacks)))
 }
 
+func (s *Server) matchBearerToken(token string) (string, []string) {
+	if token == "" {
+		return "", nil
+	}
+	for devID, auth := range s.cfg.Server.AuthTokens {
+		if auth.Token != "" && subtle.ConstantTimeCompare([]byte(token), []byte(auth.Token)) == 1 {
+			return devID, auth.EffectiveScopes(devID)
+		}
+	}
+	return "", nil
+}
+
+// requireAuth is strictly Fail-Closed (P0-5): empty AuthTokens returns 503, never unauthenticated access.
 func (s *Server) requireAuth(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if len(s.cfg.Server.AuthTokens) == 0 {
-			next.ServeHTTP(w, r)
+			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "server auth_tokens not configured"})
 			return
 		}
-		var token string
-		if hdr := r.Header.Get("Authorization"); strings.HasPrefix(hdr, "Bearer ") {
-			token = strings.TrimPrefix(hdr, "Bearer ")
-		} else if qtok := r.URL.Query().Get("token"); qtok != "" {
-			// Allows browser <audio> tags on LAN :8090 review page to authenticate.
-			token = qtok
-		}
-		if token == "" {
+		hdr := r.Header.Get("Authorization")
+		if !strings.HasPrefix(hdr, "Bearer ") {
 			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "missing bearer token"})
 			return
 		}
-		var matchedDevice string
-		for devID, expected := range s.cfg.Server.AuthTokens {
-			if expected != "" && subtle.ConstantTimeCompare([]byte(token), []byte(expected)) == 1 {
-				matchedDevice = devID
-				break
-			}
-		}
+		token := strings.TrimPrefix(hdr, "Bearer ")
+		matchedDevice, allowedScopes := s.matchBearerToken(token)
 		if matchedDevice == "" {
 			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "invalid token"})
 			return
 		}
 		ctx := context.WithValue(r.Context(), ctxDeviceIDKey, matchedDevice)
+		ctx = context.WithValue(ctx, ctxAllowedScopesKey, allowedScopes)
 		next.ServeHTTP(w, r.WithContext(ctx))
 	})
+}
+
+func (s *Server) requireReviewAuth(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if len(s.cfg.Server.AuthTokens) == 0 && s.cfg.Server.ReviewPasscode == "" {
+			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "server auth not configured"})
+			return
+		}
+		if hdr := r.Header.Get("Authorization"); strings.HasPrefix(hdr, "Bearer ") {
+			if dev, scopes := s.matchBearerToken(strings.TrimPrefix(hdr, "Bearer ")); dev != "" {
+				ctx := context.WithValue(r.Context(), ctxDeviceIDKey, dev)
+				ctx = context.WithValue(ctx, ctxAllowedScopesKey, scopes)
+				next.ServeHTTP(w, r.WithContext(ctx))
+				return
+			}
+		}
+		if c, err := r.Cookie(reviewCookieName); err == nil && s.validateReviewSession(c.Value) {
+			next.ServeHTTP(w, r)
+			return
+		}
+		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "review login required"})
+	})
+}
+
+func (s *Server) validateReviewSession(sid string) bool {
+	if sid == "" {
+		return false
+	}
+	s.sessionMu.RLock()
+	exp, ok := s.reviewSess[sid]
+	s.sessionMu.RUnlock()
+	if !ok || time.Now().After(exp) {
+		return false
+	}
+	return true
+}
+
+func (s *Server) handleReviewLogin(w http.ResponseWriter, r *http.Request) {
+	if len(s.cfg.Server.AuthTokens) == 0 && s.cfg.Server.ReviewPasscode == "" {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "server auth not configured"})
+		return
+	}
+	var req struct {
+		Passcode string `json:"passcode"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.Passcode == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "passcode required"})
+		return
+	}
+	authed := false
+	if s.cfg.Server.ReviewPasscode != "" {
+		authed = subtle.ConstantTimeCompare([]byte(req.Passcode), []byte(s.cfg.Server.ReviewPasscode)) == 1
+	} else {
+		dev, _ := s.matchBearerToken(req.Passcode)
+		authed = dev != ""
+	}
+	if !authed {
+		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "invalid passcode"})
+		return
+	}
+	var raw [24]byte
+	_, _ = rand.Read(raw[:])
+	sid := hex.EncodeToString(raw[:])
+	s.sessionMu.Lock()
+	s.reviewSess[sid] = time.Now().Add(reviewSessionTTL)
+	s.sessionMu.Unlock()
+	http.SetCookie(w, &http.Cookie{
+		Name:     reviewCookieName,
+		Value:    sid,
+		Path:     "/",
+		HttpOnly: true,
+		SameSite: http.SameSiteStrictMode,
+		MaxAge:   int(reviewSessionTTL.Seconds()),
+	})
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func scopeAllowed(scope string, allowed []string) bool {
+	for _, a := range allowed {
+		if a == scope {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *Server) handleHandshake(w http.ResponseWriter, r *http.Request) {
@@ -138,6 +238,13 @@ func (s *Server) handlePush(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusForbidden, map[string]string{"error": "device_id does not match token"})
 		return
 	}
+	allowed, _ := r.Context().Value(ctxAllowedScopesKey).([]string)
+	for _, ev := range req.Events {
+		if !scopeAllowed(ev.Scope, allowed) {
+			writeJSON(w, http.StatusForbidden, map[string]string{"error": "scope not allowed for device"})
+			return
+		}
+	}
 	resp, err := s.feed.Push(r.Context(), req)
 	if err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
@@ -157,13 +264,22 @@ func (s *Server) handlePull(w http.ResponseWriter, r *http.Request) {
 		}
 		sinceRev = v
 	}
+	allowed, _ := r.Context().Value(ctxAllowedScopesKey).([]string)
 	var scopes []string
 	if raw := strings.TrimSpace(q.Get("scopes")); raw != "" {
 		for _, sc := range strings.Split(raw, ",") {
 			if t := strings.TrimSpace(sc); t != "" {
+				if !scopeAllowed(t, allowed) {
+					writeJSON(w, http.StatusForbidden, map[string]string{"error": "scope not allowed for device"})
+					return
+				}
 				scopes = append(scopes, t)
 			}
 		}
+	}
+	// Empty scopes query defaults strictly to the device's allowed_scopes (never full-table dump).
+	if len(scopes) == 0 {
+		scopes = allowed
 	}
 	resp, err := s.feed.Pull(r.Context(), sinceRev, scopes)
 	if err != nil {
@@ -383,7 +499,6 @@ func (s *Server) handleReviewVoicepacks(w http.ResponseWriter, r *http.Request) 
 		writeJSON(w, http.StatusOK, out)
 		return
 	}
-	qtok := r.URL.Query().Get("token")
 	for _, e := range entries {
 		if !e.IsDir() || !strings.HasSuffix(e.Name(), ".voicepack") {
 			continue
@@ -401,11 +516,7 @@ func (s *Server) handleReviewVoicepacks(w http.ResponseWriter, r *http.Request) 
 		if json.Unmarshal(raw, &m) == nil {
 			info := vpInfo{SpeakerID: m.SpeakerID, DisplayName: m.DisplayName, Emotions: m.Emotions}
 			if _, err := os.Stat(filepath.Join(vpDir, e.Name(), "preview.wav")); err == nil {
-				url := "/family/v1/static/voicepacks/" + e.Name() + "/preview.wav"
-				if qtok != "" {
-					url += "?token=" + qtok
-				}
-				info.PreviewWav = url
+				info.PreviewWav = "/family/v1/static/voicepacks/" + e.Name() + "/preview.wav"
 			}
 			out = append(out, info)
 		}

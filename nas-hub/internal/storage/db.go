@@ -90,6 +90,7 @@ CREATE TABLE IF NOT EXISTS mcp_outbox (
     args_json       TEXT NOT NULL,
     state           TEXT NOT NULL DEFAULT 'queued',
     result_summary  TEXT,
+    session_key     TEXT NOT NULL DEFAULT '',
     created_at_ms   INTEGER NOT NULL,
     updated_at_ms   INTEGER NOT NULL
 );
@@ -195,6 +196,19 @@ func Open(dbPath string) (*Store, error) {
 		_ = db.Close()
 		return nil, fmt.Errorf("create raw_events hub_seq index: %w", err)
 	}
+	// Idempotent migration for pre-Audit-4 databases: long MCP turns keep their
+	// agent session key so DispatchQueued can poll GET /mcp/:backend/jobs/:key.
+	hasSessionKey, err := tableHasColumn(db, "mcp_outbox", "session_key")
+	if err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("inspect mcp_outbox schema: %w", err)
+	}
+	if !hasSessionKey {
+		if _, err := db.Exec(`ALTER TABLE mcp_outbox ADD COLUMN session_key TEXT NOT NULL DEFAULT ''`); err != nil {
+			_ = db.Close()
+			return nil, fmt.Errorf("migrate mcp_outbox.session_key: %w", err)
+		}
+	}
 
 	if _, err := db.Exec(`INSERT OR IGNORE INTO hub_meta(key, value) VALUES ('kb_revision', '0')`); err != nil {
 		_ = db.Close()
@@ -215,11 +229,11 @@ func tableHasColumn(db *sql.DB, table, column string) (bool, error) {
 	defer rows.Close()
 	for rows.Next() {
 		var (
-			cid       int
-			name      string
-			colType   string
-			notNull   int
-			defaultV  sql.NullString
+			cid        int
+			name       string
+			colType    string
+			notNull    int
+			defaultV   sql.NullString
 			primaryKey int
 		)
 		if err := rows.Scan(&cid, &name, &colType, &notNull, &defaultV, &primaryKey); err != nil {

@@ -1,10 +1,37 @@
+import 'dart:io';
+
 import 'package:dsh_app/companion/companion_family_tools.dart';
 import 'package:dsh_app/companion/companion_light.dart';
+import 'package:dsh_app/companion/companion_mind.dart';
 import 'package:dsh_app/family_kb/family_kb_store.dart';
 import 'package:dsh_app/family_kb/family_providers.dart';
+import 'package:dsh_app/mlx/mlx_channel.dart';
+import 'package:dsh_app/network/endpoint_resolver.dart';
 import 'package:dsh_app/state/family_presets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
+
+MlxStatus _mlxStatus(String activeSlot) => MlxStatus(
+  loopbackPort: 51234,
+  loopbackToken: 'loopback-token',
+  activeBrainSlot: activeSlot,
+  asrLoaded: false,
+  ttsLoaded: false,
+  memoryFootprintMb: 120,
+  thermalLevel: 'nominal',
+);
+
+Future<CompanionMind?> _localMindFor(Directory root, MlxStatus status) async {
+  final container = ProviderContainer(
+    overrides: [
+      familyStorageRootProvider.overrideWithValue(root),
+      familyMlxStatusProvider.overrideWith((ref) async => status),
+    ],
+  );
+  addTearDown(container.dispose);
+  await container.read(familyMlxStatusProvider.future);
+  return container.read(familyLocalMindProvider);
+}
 
 void main() {
   test('normalizeNasUrl validates http(s) base URLs', () {
@@ -111,5 +138,66 @@ void main() {
     );
     expect(label, '待回家同步执行 (1)');
     expect(container.read(familyOutboxProvider), hasLength(1));
+  });
+
+  test('on-device companion defaults off and requires qwen35 slot plus verified model files', () async {
+    final root = Directory.systemTemp.createTempSync('family-qwen-model-');
+    addTearDown(() {
+      if (root.existsSync()) root.deleteSync(recursive: true);
+    });
+    final defaults = ProviderContainer(overrides: [familyStorageRootProvider.overrideWithValue(root)]);
+    addTearDown(defaults.dispose);
+    expect(defaults.read(familyPreferOnDeviceProvider), isFalse);
+
+    // No model files yet, even with the correct active slot.
+    expect(await _localMindFor(root, _mlxStatus('qwen35_4b')), isNull);
+
+    final modelDir = Directory(
+      [root.path, 'models', 'mlx-community', 'Qwen3.5-4B-4bit'].join(Platform.pathSeparator),
+    )..createSync(recursive: true);
+    File('${modelDir.path}${Platform.pathSeparator}config.json').writeAsStringSync('{"model_type":"qwen"}');
+    // Config alone or a zero-byte shard is not a complete download.
+    expect(await _localMindFor(root, _mlxStatus('qwen35_4b')), isNull);
+    final shard = File('${modelDir.path}${Platform.pathSeparator}model.safetensors')
+      ..writeAsBytesSync(const []);
+    expect(await _localMindFor(root, _mlxStatus('qwen35_4b')), isNull);
+    shard.writeAsBytesSync(const [1, 2, 3, 4]);
+    // Verified weights still require the Qwen slot to be active.
+    expect(await _localMindFor(root, _mlxStatus('none')), isNull);
+    expect(await _localMindFor(root, _mlxStatus('gemma4_e2b')), isNull);
+    final mind = await _localMindFor(root, _mlxStatus('qwen35_4b'));
+    expect(mind, isNotNull);
+    expect(mind!.provider, 'mlx_local');
+    expect(mind.model, 'qwen35_4b');
+    expect(mind.baseUrl, 'http://127.0.0.1:51234/anthropic');
+  });
+
+  test('EndpointResolver prefers Bonjour discovery over the static LAN endpoint', () async {
+    final discovered = Uri.parse('http://192.168.1.50:8090');
+    final staticLan = Uri.parse('http://192.168.1.20:8090');
+    final probed = <Uri>[];
+    final resolver = EndpointResolver(
+      staticLanUri: staticLan,
+      discover: () async => discovered,
+      probe: (uri) async {
+        probed.add(uri);
+        return uri == discovered;
+      },
+    );
+    expect(await resolver.resolve(), discovered);
+    expect(resolver.candidates.first, discovered);
+    expect(probed, [discovered]);
+
+    final fallbackProbed = <Uri>[];
+    final fallback = EndpointResolver(
+      staticLanUri: staticLan,
+      discover: () async => null,
+      probe: (uri) async {
+        fallbackProbed.add(uri);
+        return uri == staticLan;
+      },
+    );
+    expect(await fallback.resolve(), staticLan);
+    expect(fallbackProbed, [staticLan]);
   });
 }

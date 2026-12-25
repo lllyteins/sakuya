@@ -391,13 +391,13 @@ func (s *Server) handleAdminImport(w http.ResponseWriter, r *http.Request) {
 		Cards       []syncfeed.MemoryCard   `json:"cards"`
 		Lexicon     []syncfeed.LexiconEntry `json:"lexicon"`
 		FaceAnchors []struct {
-			AnchorID       string  `json:"anchor_id"`
-			PersonID       string  `json:"person_id"`
-			DisplayName    string  `json:"display_name"`
-			AgeStageTag    *string `json:"age_stage_tag,omitempty"`
-			EmbeddingF32B64 string `json:"embedding_f32_b64"`
-			CreatedAtMs    int64   `json:"created_at_ms"`
-			Active         int     `json:"active"`
+			AnchorID        string  `json:"anchor_id"`
+			PersonID        string  `json:"person_id"`
+			DisplayName     string  `json:"display_name"`
+			AgeStageTag     *string `json:"age_stage_tag,omitempty"`
+			EmbeddingF32B64 string  `json:"embedding_f32_b64"`
+			CreatedAtMs     int64   `json:"created_at_ms"`
+			Active          int     `json:"active"`
 		} `json:"face_anchors"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
@@ -425,6 +425,10 @@ func (s *Server) handleAdminImport(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusForbidden, map[string]string{"error": "scope not allowed for device"})
 			return
 		}
+	}
+	if len(req.FaceAnchors) > 0 && !scopeAllowed("real:family", allowed) {
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": "scope not allowed for device"})
+		return
 	}
 	nowMs := time.Now().UnixMilli()
 	cardsImported := 0

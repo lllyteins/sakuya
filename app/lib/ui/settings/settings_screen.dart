@@ -258,12 +258,13 @@ class SettingsScreen extends ConsumerWidget {
               value: text(newApi == null ? null : (newApi ? l10n.engineSearchNewApiBadge : l10n.commonDefault)),
               onTap: () => _push(context, const WebSearchSettingsPage()),
             ),
-            SettingsTile(
-              icon: AppIcons.generateMedia,
-              tint: SettingsHues.abilities,
-              spot: SettingsIndex.entry(SettingsPageId.media),
-              onTap: () => _push(context, const MediaSettingsPage()),
-            ),
+            if (!slim.hidesImageWorkshop)
+              SettingsTile(
+                icon: AppIcons.generateMedia,
+                tint: SettingsHues.abilities,
+                spot: SettingsIndex.entry(SettingsPageId.media),
+                onTap: () => _push(context, const MediaSettingsPage()),
+              ),
             if (ref.watch(operatingSystemProvider) == 'ohos') const LinuxEnvironmentTile(tint: SettingsHues.abilities),
             SettingsTile(
               icon: AppIcons.plugin,
@@ -399,13 +400,14 @@ class SettingsScreen extends ConsumerWidget {
               value: ssh == 0 ? null : Text(l10n.hubValueHosts(ssh)),
               onTap: () => _push(context, const RemoteScreen()),
             ),
-            SettingsTile(
-              icon: AppIcons.configure,
-              tint: SettingsHues.hosts,
-              spot: SettingsIndex.entry(SettingsPageId.engineParams),
-              value: Text(hostName),
-              onTap: () => _push(context, const EngineSettingsHubPage()),
-            ),
+            if (!slim.hidesModelDebug)
+              SettingsTile(
+                icon: AppIcons.configure,
+                tint: SettingsHues.hosts,
+                spot: SettingsIndex.entry(SettingsPageId.engineParams),
+                value: Text(hostName),
+                onTap: () => _push(context, const EngineSettingsHubPage()),
+              ),
             ...nativeSettingsItems(context, ref, groups: const ['host'], tint: SettingsHues.hosts),
           ],
         ),

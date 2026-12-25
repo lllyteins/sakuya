@@ -240,3 +240,31 @@ func TestMultiDeviceHubSeqCausality(t *testing.T) {
 		t.Fatalf("wife newer hub_seq upsert should succeed, got ok=%v err=%v", ok, err)
 	}
 }
+
+func TestHandshakeAndPullIncludeRunningOutboxSessionKey(t *testing.T) {
+	store, svc := openTestService(t)
+	ctx := context.Background()
+	if _, err := store.DB.ExecContext(ctx, `
+		INSERT INTO mcp_outbox(job_id, tool_name, args_json, state, result_summary, session_key, created_at_ms, updated_at_ms)
+		VALUES ('job-running', 'agy.dispatch_coding_task', '{}', 'running', 'working', 'acp:agy/sess/1', 10, 20)`); err != nil {
+		t.Fatal(err)
+	}
+	hs, err := svc.Handshake(ctx, syncfeed.HandshakeRequest{DeviceID: "dev_husband"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if hs.OutboxUpdatesCount != 1 || !hs.NeedsPull {
+		t.Fatalf("handshake outbox updates=%d needs_pull=%v", hs.OutboxUpdatesCount, hs.NeedsPull)
+	}
+	pull, err := svc.Pull(ctx, 0, []string{"real:family"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(pull.MCPOutbox) != 1 {
+		t.Fatalf("pull outbox len=%d", len(pull.MCPOutbox))
+	}
+	job := pull.MCPOutbox[0]
+	if job.State != "running" || job.SessionKey != "acp:agy/sess/1" {
+		t.Fatalf("pull outbox job=%+v", job)
+	}
+}

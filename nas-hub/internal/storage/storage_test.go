@@ -35,7 +35,18 @@ func TestLegacyDatabaseWithoutHubSeqMigrates(t *testing.T) {
 			PRIMARY KEY (device_id, seq)
 		);
 		INSERT INTO raw_events(device_id, seq, event_id, scope, kind, payload_json, created_at_ms)
-		VALUES ('dev_husband', 1, 'old-ev', 'real:family', 'voice_note', '{}', 1);`)
+		VALUES ('dev_husband', 1, 'old-ev', 'real:family', 'voice_note', '{}', 1);
+		CREATE TABLE mcp_outbox (
+			job_id          TEXT PRIMARY KEY,
+			tool_name       TEXT NOT NULL,
+			args_json       TEXT NOT NULL,
+			state           TEXT NOT NULL DEFAULT 'queued',
+			result_summary  TEXT,
+			created_at_ms   INTEGER NOT NULL,
+			updated_at_ms   INTEGER NOT NULL
+		);
+		INSERT INTO mcp_outbox(job_id, tool_name, args_json, state, created_at_ms, updated_at_ms)
+		VALUES ('old-job', 'agy.dispatch_coding_task', '{}', 'queued', 1, 1);`)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -60,6 +71,13 @@ func TestLegacyDatabaseWithoutHubSeqMigrates(t *testing.T) {
 	}
 	if indexCount != 1 {
 		t.Fatalf("expected idx_raw_events_hub_seq to exist, count=%d", indexCount)
+	}
+	var sessionKey string
+	if err := store.DB.QueryRow(`SELECT session_key FROM mcp_outbox WHERE job_id = 'old-job'`).Scan(&sessionKey); err != nil {
+		t.Fatalf("query migrated mcp_outbox.session_key: %v", err)
+	}
+	if sessionKey != "" {
+		t.Fatalf("expected legacy session_key default empty, got %q", sessionKey)
 	}
 	if err := store.Close(); err != nil {
 		t.Fatal(err)

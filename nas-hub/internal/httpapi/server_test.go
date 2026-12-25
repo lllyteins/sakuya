@@ -5,8 +5,10 @@ import (
 	"bytes"
 	"compress/gzip"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -237,8 +239,9 @@ func TestAdminImportScopeAndVoicepackUpload(t *testing.T) {
 	cfg := config.Default()
 	cfg.Server.ReviewPasscode = "lan-pass-2026"
 	cfg.Server.AuthTokens = map[string]config.DeviceAuth{
-		"dev_husband": {Token: "tok-h", AllowedScopes: []string{"real:family", "real:husband"}},
-		"dev_wife":    {Token: "tok-w", AllowedScopes: []string{"real:family", "real:wife"}},
+		"dev_husband":  {Token: "tok-h", AllowedScopes: []string{"real:family", "real:husband"}},
+		"dev_wife":     {Token: "tok-w", AllowedScopes: []string{"real:family", "real:wife"}},
+		"dev_nofamily": {Token: "tok-nf", AllowedScopes: []string{"real:husband"}},
 	}
 	cfg.Storage.HotSSDDir = filepath.Join(dir, "hot")
 	cfg.Storage.ColdHDDDir = filepath.Join(dir, "cold")
@@ -277,6 +280,25 @@ func TestAdminImportScopeAndVoicepackUpload(t *testing.T) {
 	_ = store.DB.QueryRow(`SELECT COUNT(*) FROM lexicon_entries WHERE term = '私密词'`).Scan(&lexCount)
 	if cardCount != 0 || lexCount != 0 {
 		t.Fatalf("cross-scope import wrote rows: cards=%d lexicon=%d", cardCount, lexCount)
+	}
+
+	// Face anchors are family-scoped; a token without real:family must not write them.
+	emb := base64.StdEncoding.EncodeToString(make([]byte, 512*4))
+	faceBody := fmt.Sprintf(`{"face_anchors":[{"anchor_id":"face-1","person_id":"p-mom","display_name":"妈妈","embedding_f32_b64":%q,"created_at_ms":1,"active":1}]}`, emb)
+	faceReq, _ := http.NewRequest(http.MethodPost, srv.URL+"/family/v1/admin/import", bytes.NewReader([]byte(faceBody)))
+	faceReq.Header.Set("Authorization", "Bearer tok-nf")
+	faceRes, err := http.DefaultClient.Do(faceReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	faceRes.Body.Close()
+	if faceRes.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 on face_anchors import without real:family, got %d", faceRes.StatusCode)
+	}
+	var faceCount int
+	_ = store.DB.QueryRow(`SELECT COUNT(*) FROM face_anchors WHERE anchor_id = 'face-1'`).Scan(&faceCount)
+	if faceCount != 0 {
+		t.Fatalf("out-of-scope import wrote face anchor rows: %d", faceCount)
 	}
 
 	// Upload a voicepack tar.gz to the admin endpoint.

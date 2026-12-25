@@ -10,14 +10,15 @@ services:
       - FAMILY_HUB_CONFIG=/etc/family-hub/config.yaml
       - HUSBAND_DEVICE_TOKEN=${HUSBAND_DEVICE_TOKEN}
       - WIFE_DEVICE_TOKEN=${WIFE_DEVICE_TOKEN}
+      - FAMILY_HUB_REVIEW_PASSCODE=${FAMILY_HUB_REVIEW_PASSCODE}
       - DEEPSEEK_API_KEY=${DEEPSEEK_API_KEY}
       - DSH_AGENT_HOST_MCP_TOKEN=${DSH_AGENT_HOST_MCP_TOKEN}
+      - BABY_ALBUM_MCP_TOKEN=${BABY_ALBUM_MCP_TOKEN}
     volumes:
       - ./config.yaml:/etc/family-hub/config.yaml:ro
       - ${HOT_SSD_DIR:-/volume_ssd/family_ai/hot}:/volume_ssd/family_ai/hot
       - ${COLD_HDD_DIR:-/volume_hdd/family_ai/archive}:/volume_hdd/family_ai/archive
       - ${MODELS_DIR:-/volume_hdd/family_ai/models}:/volume_hdd/family_ai/models
-      - ${VOICEPACKS_DIR:-/volume_hdd/family_ai/voicepacks}:/volume_hdd/family_ai/voicepacks
     logging:
       driver: json-file
       options:

@@ -38,13 +38,14 @@ final class MlxChannel: NSObject, FlutterStreamHandler {
     let taskId = "\(bundleId).nightly-sync"
     BGTaskScheduler.shared.register(forTaskWithIdentifier: taskId, using: nil) { [weak self] task in
       self?.scheduleNextNightlySync(taskId: taskId)
+      let completion = TaskCompletionOnce()
       task.expirationHandler = {
-        task.setTaskCompleted(success: false)
+        completion.finish(task, success: false)
       }
       self?.emit(["type": "nightly_sync_due"])
       // Give Dart sync loop a bounded window before completing the background processing task.
       DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 20.0) {
-        task.setTaskCompleted(success: true)
+        completion.finish(task, success: true)
       }
     }
     scheduleNextNightlySync(taskId: taskId)
@@ -235,6 +236,23 @@ final class MlxChannel: NSObject, FlutterStreamHandler {
     case .serious: return "serious"
     case .critical: return "critical"
     @unknown default: return "unknown"
+    }
+  }
+}
+
+/// Ensures a BGTask is completed exactly once even when expiration and the
+/// bounded Dart sync window race.
+private final class TaskCompletionOnce {
+  private let lock = NSLock()
+  private var completed = false
+
+  func finish(_ task: BGTask, success: Bool) {
+    lock.lock()
+    let shouldComplete = !completed
+    completed = true
+    lock.unlock()
+    if shouldComplete {
+      task.setTaskCompleted(success: success)
     }
   }
 }

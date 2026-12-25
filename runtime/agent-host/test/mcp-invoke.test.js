@@ -4,7 +4,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { startAgentHost } from '../lib/server.js';
-import { invokeMcpTool } from '../lib/agents/mcp-invoke.js';
+import { invokeMcpTool, McpJobStore } from '../lib/agents/mcp-invoke.js';
 
 function fakeHub({ start, attach, submit } = {}) {
   const calls = { start: [], attach: [], submit: [], detached: 0 };
@@ -152,6 +152,7 @@ test('invokeMcpTool reports need_decision and running instead of faking done', a
     assert.equal(decision.state, 'need_decision');
     assert.match(decision.summary, /Run shell command/);
 
+    const jobs = new McpJobStore();
     const runningHub = fakeHub({
       attach(_key, listener, calls) { calls.listener = listener; },
     });
@@ -161,12 +162,93 @@ test('invokeMcpTool reports need_decision and running instead of faking done', a
       tool: 'agy.dispatch_coding_task',
       args: { prompt: 'long task', cwd },
       waitMs: 25,
+      jobs,
     });
     assert.equal(running.state, 'running');
     assert.match(running.summary, /still running/);
+    // The listener stays attached so a long turn can still be completed via polling.
+    assert.equal(runningHub.calls.detached, 0);
+    assert.equal(jobs.get(running.sessionKey).state, 'running');
+
+    runningHub.calls.listener({
+      op: 'events',
+      events: [
+        { type: 'assistant.message', blocks: [{ type: 'text', text: 'finished later' }] },
+        { type: 'turn.end', turn: 1, reason: { kind: 'completed' } },
+      ],
+    });
+    assert.equal(jobs.get(running.sessionKey).state, 'done');
+    assert.equal(jobs.get(running.sessionKey).summary, 'finished later');
     assert.equal(runningHub.calls.detached, 1);
   } finally {
     rmSync(cwd, { recursive: true, force: true });
+  }
+});
+
+test('POST /mcp/agy/invoke returns a running job and GET /mcp/agy/jobs/:sessionKey tracks it', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'agent-host-mcp-jobs-'));
+  const jobs = new McpJobStore();
+  const sessionKey = 'acp:agy/session-1';
+  const host = await startAgentHost({
+    host: '127.0.0.1',
+    port: 0,
+    dataRoot: dir,
+    mcpToken: 'mcp-secret-token',
+    mcpJobs: jobs,
+    mcpInvoke: async ({ backend, tool, jobs: jobStore }) => {
+      jobStore.put(sessionKey, {
+        sessionKey,
+        backend,
+        backendId: 'acp:agy',
+        tool,
+        state: 'running',
+        summary: 'working',
+        startedAt: Date.now(),
+        updatedAt: Date.now(),
+      });
+      return { state: 'running', backend, backendId: 'acp:agy', summary: 'working', sessionKey };
+    },
+  });
+  const base = new URL(host.url).origin;
+  const jobUrl = `${base}/mcp/agy/jobs/${encodeURIComponent(sessionKey)}`;
+  try {
+    const unauth = await fetch(jobUrl);
+    assert.equal(unauth.status, 401);
+
+    const invoke = await fetch(`${base}/mcp/agy/invoke`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        authorization: 'Bearer mcp-secret-token',
+      },
+      body: JSON.stringify({ tool: 'agy.dispatch_coding_task', args: { prompt: 'long task' } }),
+    });
+    assert.equal(invoke.status, 200);
+    const invoked = await invoke.json();
+    assert.equal(invoked.state, 'running');
+    assert.equal(invoked.sessionKey, sessionKey);
+
+    const running = await fetch(jobUrl, { headers: { authorization: 'Bearer mcp-secret-token' } });
+    assert.equal(running.status, 200);
+    const runningBody = await running.json();
+    assert.equal(runningBody.state, 'running');
+    assert.equal(runningBody.summary, 'working');
+
+    jobs.update(sessionKey, { state: 'done', summary: 'all done' });
+    const done = await fetch(jobUrl, { headers: { authorization: 'Bearer mcp-secret-token' } });
+    assert.equal(done.status, 200);
+    const doneBody = await done.json();
+    assert.equal(doneBody.state, 'done');
+    assert.equal(doneBody.summary, 'all done');
+
+    const wrongBackend = await fetch(
+      `${base}/mcp/other/jobs/${encodeURIComponent(sessionKey)}`,
+      { headers: { authorization: 'Bearer mcp-secret-token' } },
+    );
+    assert.equal(wrongBackend.status, 404);
+  } finally {
+    await host.close();
+    rmSync(dir, { recursive: true, force: true });
   }
 });
 

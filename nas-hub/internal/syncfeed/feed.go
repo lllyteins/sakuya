@@ -76,17 +76,18 @@ type MCPOutboxJob struct {
 	ArgsJSON      string  `json:"args_json"`
 	State         string  `json:"state"`
 	ResultSummary *string `json:"result_summary,omitempty"`
+	SessionKey    string  `json:"session_key,omitempty"`
 	CreatedAtMs   int64   `json:"created_at_ms"`
 	UpdatedAtMs   int64   `json:"updated_at_ms"`
 }
 
 type HandshakeRequest struct {
-	DeviceID                string `json:"device_id"`
-	LocalHeadSeq            int64  `json:"local_head_seq"`
-	KBRevision              int64  `json:"kb_revision"`
-	LexiconTs               int64  `json:"lexicon_ts"`
-	VoicepacksManifestHash  string `json:"voicepacks_manifest_hash"`
-	PendingOutboxCount      int    `json:"pending_outbox_count"`
+	DeviceID               string `json:"device_id"`
+	LocalHeadSeq           int64  `json:"local_head_seq"`
+	KBRevision             int64  `json:"kb_revision"`
+	LexiconTs              int64  `json:"lexicon_ts"`
+	VoicepacksManifestHash string `json:"voicepacks_manifest_hash"`
+	PendingOutboxCount     int    `json:"pending_outbox_count"`
 }
 
 type HandshakeResponse struct {
@@ -144,7 +145,7 @@ func (s *Service) Handshake(ctx context.Context, req HandshakeRequest) (Handshak
 
 	var outboxUpdates int
 	_ = s.store.DB.QueryRowContext(ctx,
-		`SELECT COUNT(*) FROM mcp_outbox WHERE state IN ('done', 'need_decision', 'failed')`).Scan(&outboxUpdates)
+		`SELECT COUNT(*) FROM mcp_outbox WHERE state IN ('running', 'done', 'need_decision', 'failed')`).Scan(&outboxUpdates)
 
 	return HandshakeResponse{
 		NASKnownSeq:        knownSeq,
@@ -411,14 +412,14 @@ func (s *Service) Pull(ctx context.Context, sinceRev int64, scopes []string) (Pu
 
 	// MCP outbox status receipts
 	jobRows, err := s.store.DB.QueryContext(ctx, `
-		SELECT job_id, tool_name, args_json, state, result_summary, created_at_ms, updated_at_ms
+		SELECT job_id, tool_name, args_json, state, result_summary, session_key, created_at_ms, updated_at_ms
 		FROM mcp_outbox ORDER BY updated_at_ms DESC LIMIT 200`)
 	if err != nil {
 		return PullResponse{}, err
 	}
 	for jobRows.Next() {
 		var j MCPOutboxJob
-		if err := jobRows.Scan(&j.JobID, &j.ToolName, &j.ArgsJSON, &j.State, &j.ResultSummary, &j.CreatedAtMs, &j.UpdatedAtMs); err != nil {
+		if err := jobRows.Scan(&j.JobID, &j.ToolName, &j.ArgsJSON, &j.State, &j.ResultSummary, &j.SessionKey, &j.CreatedAtMs, &j.UpdatedAtMs); err != nil {
 			jobRows.Close()
 			return PullResponse{}, err
 		}

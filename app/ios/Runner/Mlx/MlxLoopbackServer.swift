@@ -9,6 +9,7 @@ final class MlxLoopbackServer {
 
   private let listenerQueue = DispatchQueue(label: "app.familypocket.mlx.loopback.net")
   private let stateLock = NSLock()
+  private let startLock = NSLock()
   private var listener: NWListener?
   private(set) var port: Int = 0
   let authToken: String = UUID().uuidString.replacingOccurrences(of: "-", with: "")
@@ -17,6 +18,10 @@ final class MlxLoopbackServer {
   private var cachedPrefixHash: Int = 0
 
   func startIfNeeded() -> (port: Int, token: String) {
+    // Serialize listener creation without holding stateLock while waiting for NWListener readiness.
+    startLock.lock()
+    defer { startLock.unlock() }
+
     stateLock.lock()
     if listener != nil, port > 0 {
       let existingPort = port
@@ -30,8 +35,9 @@ final class MlxLoopbackServer {
       params.requiredLocalEndpoint = NWEndpoint.hostPort(host: .ipv4(.loopback), port: .any)
       let l = try NWListener(using: params)
       let sem = DispatchSemaphore(value: 0)
-      var didSignal = false
       let signalLock = NSLock()
+      var didSignal = false
+      var readyPort: UInt16?
       let signalOnce = {
         signalLock.lock()
         let shouldSignal = !didSignal
@@ -39,16 +45,24 @@ final class MlxLoopbackServer {
         signalLock.unlock()
         if shouldSignal { sem.signal() }
       }
-      l.stateUpdateHandler = { [weak self] state in
+      l.stateUpdateHandler = { [weak self, weak l] state in
+        guard let l else { return }
         switch state {
         case .ready:
-          if let p = l.port?.rawValue {
-            self?.stateLock.lock()
-            self?.port = Int(p)
-            self?.stateLock.unlock()
-          }
+          signalLock.lock()
+          readyPort = l.port?.rawValue
+          signalLock.unlock()
           signalOnce()
         case .failed, .cancelled:
+          signalLock.lock()
+          readyPort = nil
+          signalLock.unlock()
+          self?.stateLock.lock()
+          if self?.listener === l {
+            self?.listener = nil
+            self?.port = 0
+          }
+          self?.stateLock.unlock()
           signalOnce()
         default:
           break
@@ -59,13 +73,30 @@ final class MlxLoopbackServer {
       }
       // Run NWListener on listenerQueue while caller waits without holding listenerQueue (fixes P0-2 deadlock).
       l.start(queue: listenerQueue)
-      _ = sem.wait(timeout: .now() + 2.0)
+      let finished = sem.wait(timeout: .now() + 2.0) == .success
 
+      signalLock.lock()
+      let bound = readyPort
+      signalLock.unlock()
+      if finished, let bound {
+        stateLock.lock()
+        listener = l
+        port = Int(bound)
+        stateLock.unlock()
+        return (Int(bound), authToken)
+      }
+
+      // Startup timed out or failed: cancel the listener so a later retry cannot leak a stray socket.
+      l.stateUpdateHandler = nil
+      l.newConnectionHandler = nil
+      l.cancel()
       stateLock.lock()
-      listener = l
-      let boundPort = port
+      if listener === l {
+        listener = nil
+        port = 0
+      }
       stateLock.unlock()
-      return (boundPort, authToken)
+      return (0, authToken)
     } catch {
       stateLock.lock()
       port = 0
@@ -161,17 +192,16 @@ final class MlxLoopbackServer {
     let json = (try? JSONSerialization.jsonObject(with: Data(bodyStr.utf8))) as? [String: Any] ?? [:]
     let systemPrompt = (json["system"] as? String) ?? ""
     _ = recordPrefixCacheHit(systemPrompt: systemPrompt)
-    let slot = MlxSlotManager.shared.activeSlot.rawValue
 
-    if reqLine.contains("/v1/chat/completions") {
-      let sse = "data: {\"id\":\"mlx-local\",\"object\":\"chat.completion.chunk\",\"model\":\"\(slot)\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"\"},\"finish_reason\":null}]}\n\n"
-        + "data: {\"id\":\"mlx-local\",\"object\":\"chat.completion.chunk\",\"model\":\"\(slot)\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n"
-        + "data: [DONE]\n\n"
-      sendResponse(conn, status: "200 OK", contentType: "text/event-stream", body: sse)
-    } else if reqLine.contains("/anthropic/v1/messages") {
-      let sse = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"mlx-local\",\"model\":\"\(slot)\"}}\n\n"
-        + "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"
-      sendResponse(conn, status: "200 OK", contentType: "text/event-stream", body: sse)
+    if reqLine.contains("/v1/chat/completions") || reqLine.contains("/anthropic/v1/messages") {
+      // Native MLXLLM/MLXVLM generation is Phase Next; fail loudly instead of
+      // returning an empty 200 SSE that clients surface as a blank reply.
+      sendResponse(
+        conn,
+        status: "503 Service Unavailable",
+        contentType: "application/json",
+        body: "{\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"on-device MLX inference is not wired in this build\"}}"
+      )
     } else {
       sendResponse(conn, status: "404 Not Found", contentType: "application/json", body: "{\"error\":\"not_found\"}")
     }

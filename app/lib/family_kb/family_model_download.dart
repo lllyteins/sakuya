@@ -157,6 +157,9 @@ class FamilyModelDownloadController extends Notifier<Map<String, FamilyModelDown
         receivedBytes: completedBytes,
         totalBytes: totalBytes,
       );
+      if (modelId == familyQwen35ModelId) {
+        ref.invalidate(familyQwen35ModelReadyProvider);
+      }
     } catch (error) {
       _set(modelId, status: FamilyModelDownloadStatus.failed, error: '$error');
     }

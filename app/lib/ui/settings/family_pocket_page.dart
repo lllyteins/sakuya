@@ -11,6 +11,7 @@ import '../../family_kb/family_providers.dart';
 import '../../l10n/l10n.dart';
 import '../../state/family_presets.dart';
 import '../../state/slim_mode_state.dart';
+import '../../tavern/tavern_settings.dart';
 import '../common/brief_notice.dart';
 import '../providers/provider_widgets.dart' show FormFieldBlock, FormFieldGroup;
 import '../shell/page_frame.dart';
@@ -149,6 +150,8 @@ class _FamilyPocketPageState extends ConsumerState<FamilyPocketPage> {
     final preferOnDevice = ref.watch(familyPreferOnDeviceProvider);
     final mlxStatus = ref.watch(familyMlxStatusProvider).asData?.value;
     final localMind = ref.watch(familyLocalMindProvider);
+    final tavernSettings = ref.watch(tavernSettingsProvider);
+    final gemmaReady = ref.watch(familyGemma4ModelReadyProvider);
     final downloads = ref.watch(familyModelDownloadProvider);
     final voicepackPath = ref.watch(familyVoicepackPathProvider);
     final mediaCache = ref.watch(mediaLruCacheProvider);
@@ -262,6 +265,18 @@ class _FamilyPocketPageState extends ConsumerState<FamilyPocketPage> {
               subtitle: localStatus,
               value: preferOnDevice,
               onChanged: (value) => unawaited(ref.read(familyPreferOnDeviceProvider.notifier).set(value)),
+            ),
+            SettingsSwitchTile(
+              key: const ValueKey('family-prefer-local-gemma'),
+              icon: AppIcons.tavern,
+              title: _t('酒馆优先使用端侧 Gemma 4 E2B', 'Prefer on-device Gemma 4 E2B for Tavern'),
+              subtitle: gemmaReady
+                  ? _t('本地模型已就绪；关闭时使用云端模型', 'Local weights verified; cloud used when off')
+                  : _t('请先下载 mlx-community/gemma-4-e2b-it-4bit', 'Download mlx-community/gemma-4-e2b-it-4bit first'),
+              value: tavernSettings.preferLocalGemma,
+              onChanged: (value) => unawaited(
+                ref.read(tavernSettingsProvider.notifier).setPreferLocalGemma(value),
+              ),
             ),
             InfoRow(
               label: _t('语音包目录', 'Voicepack dir'),

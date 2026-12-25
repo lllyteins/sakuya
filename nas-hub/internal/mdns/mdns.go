@@ -434,8 +434,10 @@ func localIPv4s() []net.IP {
 		name := strings.ToLower(ifi.Name)
 		if strings.HasPrefix(name, "docker") || strings.HasPrefix(name, "br-") ||
 			strings.HasPrefix(name, "veth") || strings.HasPrefix(name, "virbr") ||
-			strings.HasPrefix(name, "cni") || strings.HasPrefix(name, "podman") {
-			// Container bridge addresses are not reachable from phones on the LAN.
+			strings.HasPrefix(name, "cni") || strings.HasPrefix(name, "podman") ||
+			strings.HasPrefix(name, "tailscale") || strings.HasPrefix(name, "wg") ||
+			strings.HasPrefix(name, "tun") {
+			// Container bridges and VPN overlays are not LAN addresses for phones.
 			continue
 		}
 		addrs, err := ifi.Addrs()
@@ -450,12 +452,33 @@ func localIPv4s() []net.IP {
 			case *net.IPAddr:
 				ip = v.IP
 			}
-			v4 := ip.To4()
-			if v4 == nil || v4.IsLoopback() || v4.IsLinkLocalUnicast() {
+			if !isLANAdvertisableIP(ifi.Name, ip) {
 				continue
 			}
-			out = append(out, v4)
+			out = append(out, ip.To4())
 		}
 	}
 	return out
+}
+
+// isLANAdvertisableIP excludes loopback, link-local, CGNAT/Tailscale
+// (100.64.0.0/10) and VPN/container interface addresses from _familyai._tcp.
+func isLANAdvertisableIP(ifaceName string, ip net.IP) bool {
+	name := strings.ToLower(ifaceName)
+	if strings.HasPrefix(name, "docker") || strings.HasPrefix(name, "br-") ||
+		strings.HasPrefix(name, "veth") || strings.HasPrefix(name, "virbr") ||
+		strings.HasPrefix(name, "cni") || strings.HasPrefix(name, "podman") ||
+		strings.HasPrefix(name, "tailscale") || strings.HasPrefix(name, "wg") ||
+		strings.HasPrefix(name, "tun") {
+		return false
+	}
+	v4 := ip.To4()
+	if v4 == nil || v4.IsLoopback() || v4.IsLinkLocalUnicast() {
+		return false
+	}
+	// 100.64.0.0/10 carrier-grade NAT (also Tailscale's 100.64.0.0/10 range).
+	if v4[0] == 100 && v4[1] >= 64 && v4[1] <= 127 {
+		return false
+	}
+	return true
 }

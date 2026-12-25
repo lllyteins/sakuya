@@ -8,6 +8,10 @@ import 'dart:async';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+import '../family_kb/family_providers.dart' show familyStorageRootProvider;
+import '../mlx/mlx_channel.dart';
+import '../mlx/mlx_models.dart';
+import '../mlx/mlx_providers.dart';
 import 'tavern_channels.dart';
 
 /// [TavernSettings.auxiliary] for DeepSeek's flash with the app's key.
@@ -76,6 +80,7 @@ class TavernSettings {
     this.islandOffline = false,
     this.canvas = false,
     this.lowPower = false,
+    this.preferLocalGemma = false,
     this.costAlert = 0,
     this.loaded = false,
   });
@@ -129,6 +134,10 @@ class TavernSettings {
   /// and with endless animations played once (tavern_page_perf.dart).
   final bool lowPower;
 
+  /// Explicit opt-in to the on-device Gemma 4 E2B loopback route. Kept false
+  /// until real MLX inference is wired and the weights are verified on disk.
+  final bool preferLocalGemma;
+
   /// 单回合费用提醒: a turn whose reply cost more than this (US dollars, at
   /// DeepSeek's list prices) is said to over the composer. One of
   /// [tavernCostAlerts]; 0 is off.
@@ -176,6 +185,7 @@ class TavernSettings {
     bool? islandOffline,
     bool? canvas,
     bool? lowPower,
+    bool? preferLocalGemma,
     double? costAlert,
   }) => TavernSettings(
     model: model ?? this.model,
@@ -196,6 +206,7 @@ class TavernSettings {
     islandOffline: islandOffline ?? this.islandOffline,
     canvas: canvas ?? this.canvas,
     lowPower: lowPower ?? this.lowPower,
+    preferLocalGemma: preferLocalGemma ?? this.preferLocalGemma,
     costAlert: costAlert ?? this.costAlert,
     loaded: true,
   );
@@ -222,6 +233,7 @@ class TavernSettingsController extends Notifier<TavernSettings> {
   static const islandOfflineKey = 'tavern.islandOffline';
   static const canvasKey = 'tavern.canvas';
   static const lowPowerKey = 'tavern.lowPower';
+  static const preferLocalGemmaKey = 'tavern.preferLocalGemma';
   static const costAlertKey = 'tavern.costAlert';
 
   @override
@@ -261,13 +273,17 @@ class TavernSettingsController extends Notifier<TavernSettings> {
         islandOffline: prefs.getBool(islandOfflineKey) ?? false,
         canvas: prefs.getBool(canvasKey) ?? false,
         lowPower: prefs.getBool(lowPowerKey) ?? false,
+        preferLocalGemma: prefs.getBool(preferLocalGemmaKey) ?? false,
         costAlert: _within(prefs.getDouble(costAlertKey), tavernCostAlertRange, 0),
         loaded: true,
       );
     } catch (_) {
       // No preferences backend (tests): the defaults.
     }
-    if (!state.loaded) state = loaded;
+    if (!state.loaded) {
+      state = loaded;
+      if (loaded.preferLocalGemma) unawaited(_applyLocalGemmaSlot(true));
+    }
   }
 
   Future<void> setModel(String model) async {
@@ -387,6 +403,32 @@ class TavernSettingsController extends Notifier<TavernSettings> {
   Future<void> setCostAlert(double usd) async {
     state = state.copyWith(costAlert: usd);
     await _save((prefs) => prefs.setDouble(costAlertKey, usd));
+  }
+
+  /// Explicit opt-in to local Gemma 4 E2B; switches the exclusive brain slot
+  /// (and evicts the companion slot) so `activeBrainSlot` leaves `'none'`.
+  Future<void> setPreferLocalGemma(bool prefer) async {
+    state = state.copyWith(preferLocalGemma: prefer);
+    await _save((prefs) => prefs.setBool(preferLocalGemmaKey, prefer));
+    await _applyLocalGemmaSlot(prefer);
+  }
+
+  Future<void> _applyLocalGemmaSlot(bool prefer) async {
+    try {
+      if (prefer) {
+        final root = ref.read(familyStorageRootProvider);
+        final path = root == null ? null : mlxModelDirectory(root, mlxGemma4E2bModelId).path;
+        await MlxChannel.switchBrainSlot(slot: 'gemma4_e2b', modelPath: path);
+      } else {
+        final status = await MlxChannel.getStatus();
+        if (status?.activeBrainSlot == 'gemma4_e2b') {
+          await MlxChannel.switchBrainSlot(slot: 'none');
+        }
+      }
+    } catch (_) {
+      // Missing native MLX channel (tests/desktop): preference still persists.
+    }
+    if (ref.mounted) ref.invalidate(mlxStatusProvider);
   }
 
   /// [id]'s headers; none when the secure storage cannot be read (the

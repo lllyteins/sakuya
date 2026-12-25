@@ -6,10 +6,13 @@ import 'package:dsh_app/companion/companion_mind.dart';
 import 'package:dsh_app/family_kb/family_kb_store.dart';
 import 'package:dsh_app/family_kb/family_providers.dart';
 import 'package:dsh_app/mlx/mlx_channel.dart';
+import 'package:dsh_app/mlx/mlx_models.dart';
 import 'package:dsh_app/network/endpoint_resolver.dart';
 import 'package:dsh_app/state/family_presets.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 MlxStatus _mlxStatus(String activeSlot) => MlxStatus(
   loopbackPort: 51234,
@@ -199,5 +202,106 @@ void main() {
     );
     expect(await fallback.resolve(), staticLan);
     expect(fallbackProbed, [staticLan]);
+  });
+
+  test('EndpointResolver clears a stale Bonjour endpoint and rediscovers once before static fallback', () async {
+    final stale = Uri.parse('http://192.168.1.40:8090');
+    final fresh = Uri.parse('http://192.168.1.50:8090');
+    final staticLan = Uri.parse('http://192.168.1.20:8090');
+    var discovers = 0;
+    final probed = <Uri>[];
+    final resolver = EndpointResolver(
+      mdnsDiscoveredUri: stale,
+      staticLanUri: staticLan,
+      discover: () async {
+        discovers++;
+        return fresh;
+      },
+      probe: (uri) async {
+        probed.add(uri);
+        return uri == fresh;
+      },
+    );
+    expect(await resolver.resolve(), fresh);
+    expect(discovers, 1);
+    expect(probed, [stale, fresh]);
+    expect(resolver.mdnsDiscoveredUri, fresh);
+
+    var fallbackDiscovers = 0;
+    final fallbackProbed = <Uri>[];
+    final fallback = EndpointResolver(
+      mdnsDiscoveredUri: stale,
+      staticLanUri: staticLan,
+      discover: () async {
+        fallbackDiscovers++;
+        return null;
+      },
+      probe: (uri) async {
+        fallbackProbed.add(uri);
+        return uri == staticLan;
+      },
+    );
+    expect(await fallback.resolve(), staticLan);
+    expect(fallbackDiscovers, 1);
+    expect(fallbackProbed, [stale, staticLan]);
+    expect(fallback.mdnsDiscoveredUri, isNull);
+  });
+
+  test('hasVerifiedMlxModel verifies the Gemma 4 E2B model directory', () {
+    final root = Directory.systemTemp.createTempSync('family-gemma-model-');
+    addTearDown(() {
+      if (root.existsSync()) root.deleteSync(recursive: true);
+    });
+    final dir = mlxModelDirectory(root, mlxGemma4E2bModelId)..createSync(recursive: true);
+    File('${dir.path}${Platform.pathSeparator}config.json').writeAsStringSync('{"model_type":"gemma4"}');
+    expect(hasVerifiedMlxModel(root, mlxGemma4E2bModelId), isFalse);
+    File('${dir.path}${Platform.pathSeparator}model.safetensors').writeAsBytesSync(const [1, 2, 3]);
+    expect(hasVerifiedMlxModel(root, mlxGemma4E2bModelId), isTrue);
+  });
+
+  test('family prefer-on-device toggles the qwen35 brain slot and invalidates status', () async {
+    TestWidgetsFlutterBinding.ensureInitialized();
+    SharedPreferences.setMockInitialValues({});
+    const channel = MethodChannel('dsh/mlx');
+    final calls = <MethodCall>[];
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger.setMockMethodCallHandler(channel, (call) async {
+      calls.add(call);
+      if (call.method == 'getStatus') {
+        return {
+          'loopbackPort': 51234,
+          'loopbackToken': 'local-token',
+          'activeBrainSlot': 'qwen35_4b',
+          'asrLoaded': false,
+          'ttsLoaded': false,
+          'memoryFootprintMb': 100,
+          'thermalLevel': 'nominal',
+        };
+      }
+      if (call.method == 'switchBrainSlot') return {'ok': true, 'loadMs': 1};
+      return null;
+    });
+    addTearDown(
+      () => TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger.setMockMethodCallHandler(channel, null),
+    );
+    final root = Directory.systemTemp.createTempSync('family-slot-');
+    addTearDown(() {
+      if (root.existsSync()) root.deleteSync(recursive: true);
+    });
+    final container = ProviderContainer(
+      overrides: [familyStorageRootProvider.overrideWithValue(root)],
+    );
+    addTearDown(container.dispose);
+    final controller = container.read(familyPreferOnDeviceProvider.notifier);
+    await controller.set(true);
+    expect(container.read(familyPreferOnDeviceProvider), isTrue);
+    final onCall = calls.lastWhere((c) => c.method == 'switchBrainSlot');
+    expect(onCall.arguments, {
+      'slot': 'qwen35_4b',
+      'modelPath': mlxModelDirectory(root, mlxQwen35ModelId).path,
+    });
+    await controller.set(false);
+    expect(container.read(familyPreferOnDeviceProvider), isFalse);
+    final offCall = calls.lastWhere((c) => c.method == 'switchBrainSlot');
+    expect(offCall.arguments, {'slot': 'none'});
   });
 }

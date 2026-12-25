@@ -8,6 +8,8 @@ import 'package:shared_preferences/shared_preferences.dart';
 import '../companion/companion_mind.dart';
 import '../mcp_outbox/mcp_outbox_router.dart';
 import '../mlx/mlx_channel.dart';
+import '../mlx/mlx_models.dart';
+import '../mlx/mlx_providers.dart';
 import '../network/endpoint_resolver.dart';
 import '../secrets/secure_storage.dart';
 import '../state/family_presets.dart';
@@ -293,20 +295,12 @@ class FamilySyncController extends Notifier<FamilySyncState> {
     }
   }
 
-  /// After a successful sync (Wi-Fi/resume or nightly BG task), downgrade old
-  /// NAS-synced originals and enforce the 1 GB LRU cap.
+  /// After a successful sync (Wi-Fi/resume or nightly BG task), enforce the
+  /// 1 GB media LRU cap. Downgrading originals waits for a real thumbnail
+  /// encoder and confirmed NAS CAS upload state.
   void _maintainMediaCache() {
     try {
-      final cache = ref.read(mediaLruCacheProvider);
-      final dir = cache.directory;
-      if (dir.existsSync()) {
-        final synced = <String>{
-          for (final file in dir.listSync().whereType<File>())
-            if (!file.path.endsWith('.thumb.webp')) file.uri.pathSegments.last,
-        };
-        cache.downgradeSyncedOriginals(synced);
-      }
-      cache.enforceLruCap();
+      ref.read(mediaLruCacheProvider).enforceLruCap();
     } catch (_) {
       // Media cache maintenance must never fail family sync.
     }
@@ -358,43 +352,27 @@ final mediaLruCacheProvider = Provider<MediaLruCache>((ref) {
   return MediaLruCache(directory: dir);
 });
 
-/// Live MLX runtime snapshot for FamilyPocket's local Qwen3.5-4B companion route.
-final familyMlxStatusProvider = FutureProvider<MlxStatus?>((ref) => MlxChannel.getStatus());
+/// Shared live MLX runtime snapshot for FamilyPocket's local Qwen3.5-4B route.
+final familyMlxStatusProvider = mlxStatusProvider;
 
 /// Canonical on-disk model id for the family companion's local Qwen3.5-4B weights.
-const familyQwen35ModelId = 'mlx-community/Qwen3.5-4B-4bit';
+const familyQwen35ModelId = mlxQwen35ModelId;
+const familyGemma4ModelId = mlxGemma4E2bModelId;
 
 /// True only when config.json and at least one non-empty safetensors shard have
 /// landed under `<storage>/models/mlx-community/Qwen3.5-4B-4bit`.
 bool hasVerifiedQwen35Model(Directory? root) {
-  if (root == null) return false;
-  final dir = Directory(
-    [
-      root.path,
-      'models',
-      ...familyQwen35ModelId.split('/'),
-    ].join(Platform.pathSeparator),
-  );
-  if (!dir.existsSync()) return false;
-  final config = File('${dir.path}${Platform.pathSeparator}config.json');
-  if (!config.existsSync() || config.lengthSync() == 0) return false;
-  try {
-    for (final entity in dir.listSync(recursive: true, followLinks: false)) {
-      if (entity is File &&
-          entity.path.endsWith('.safetensors') &&
-          entity.lengthSync() > 0) {
-        return true;
-      }
-    }
-  } catch (_) {
-    return false;
-  }
-  return false;
+  return hasVerifiedMlxModel(root, familyQwen35ModelId);
 }
 
 /// Whether the verified Qwen3.5-4B weights are present locally.
 final familyQwen35ModelReadyProvider = Provider<bool>((ref) {
   return hasVerifiedQwen35Model(ref.watch(familyStorageRootProvider));
+});
+
+/// Whether the verified Gemma 4 E2B weights for local Tavern are on disk.
+final familyGemma4ModelReadyProvider = Provider<bool>((ref) {
+  return hasVerifiedMlxModel(ref.watch(familyStorageRootProvider), mlxGemma4E2bModelId);
 });
 
 /// On-device `CompanionMind` only when the local loopback gateway is up, the
@@ -430,7 +408,10 @@ class FamilyPreferOnDeviceController extends Notifier<bool> {
     try {
       final prefs = await SharedPreferences.getInstance();
       final stored = prefs.getBool(prefsKey);
-      if (stored != null && ref.mounted) state = stored;
+      if (stored != null && ref.mounted) {
+        state = stored;
+        if (stored) unawaited(_applyBrainSlot(true));
+      }
     } catch (_) {
       // Keep the safe cloud default.
     }
@@ -444,6 +425,25 @@ class FamilyPreferOnDeviceController extends Notifier<bool> {
     } catch (_) {
       // Kept for this run only.
     }
+    await _applyBrainSlot(value);
+  }
+
+  Future<void> _applyBrainSlot(bool prefer) async {
+    try {
+      if (prefer) {
+        final root = ref.read(familyStorageRootProvider);
+        final path = root == null ? null : mlxModelDirectory(root, familyQwen35ModelId).path;
+        await MlxChannel.switchBrainSlot(slot: 'qwen35_4b', modelPath: path);
+      } else {
+        final status = await MlxChannel.getStatus();
+        if (status?.activeBrainSlot == 'qwen35_4b') {
+          await MlxChannel.switchBrainSlot(slot: 'none');
+        }
+      }
+    } catch (_) {
+      // Missing native MLX channel (tests/desktop): preference still persists.
+    }
+    if (ref.mounted) ref.invalidate(familyMlxStatusProvider);
   }
 }
 

@@ -8,6 +8,9 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
+	"os"
+	"strconv"
 	"strings"
 	"time"
 
@@ -21,9 +24,23 @@ type Gate struct {
 	client    *http.Client
 }
 
+func defaultClientTimeout() time.Duration {
+	waitMs := 20_000
+	if raw := strings.TrimSpace(os.Getenv("DSH_AGENT_HOST_MCP_WAIT_MS")); raw != "" {
+		if n, err := strconv.Atoi(raw); err == nil && n > 0 {
+			waitMs = n
+		}
+	}
+	if waitMs > 300_000 {
+		waitMs = 300_000
+	}
+	// The upstream holds POST /invoke for up to waitMs; allow setup/serialization overhead.
+	return time.Duration(waitMs)*time.Millisecond + 10*time.Second
+}
+
 func New(store *storage.Store, upstreams []config.MCPUpstream, client *http.Client) *Gate {
 	if client == nil {
-		client = &http.Client{Timeout: 30 * time.Second}
+		client = &http.Client{Timeout: defaultClientTimeout()}
 	}
 	m := make(map[string]config.MCPUpstream, len(upstreams))
 	for _, u := range upstreams {
@@ -87,60 +104,90 @@ func (g *Gate) SetUpstreamEnabled(ctx context.Context, serverID string, enabled 
 	})
 }
 
-// DispatchQueued sends queued mcp_outbox jobs to their enabled upstream MCP endpoint.
+type upstreamResult struct {
+	state      string
+	summary    string
+	sessionKey string
+}
+
+// DispatchQueued sends queued mcp_outbox jobs to their enabled upstream MCP endpoint
+// and polls running jobs (which carry a session_key) until they reach a terminal state.
 func (g *Gate) DispatchQueued(ctx context.Context) (dispatched int, err error) {
 	rows, err := g.store.DB.QueryContext(ctx, `
-		SELECT o.job_id, o.tool_name, o.args_json, c.server_id
+		SELECT o.job_id, o.tool_name, o.args_json, c.server_id, o.session_key, o.state
 		FROM mcp_outbox o
 		JOIN mcp_tools_catalog c ON c.tool_name = o.tool_name
-		WHERE o.state = 'queued' AND c.enabled = 1
+		WHERE c.enabled = 1
+		  AND (o.state = 'queued' OR (o.state = 'running' AND o.session_key IS NOT NULL AND o.session_key <> ''))
 		ORDER BY o.created_at_ms ASC`)
 	if err != nil {
 		return 0, err
 	}
 	type pending struct {
-		jobID, toolName, argsJSON, serverID string
+		jobID, toolName, argsJSON, serverID, sessionKey, state string
 	}
 	var list []pending
 	for rows.Next() {
 		var p pending
-		if err := rows.Scan(&p.jobID, &p.toolName, &p.argsJSON, &p.serverID); err != nil {
+		if err := rows.Scan(&p.jobID, &p.toolName, &p.argsJSON, &p.serverID, &p.sessionKey, &p.state); err != nil {
 			rows.Close()
 			return 0, err
 		}
 		list = append(list, p)
 	}
 	rows.Close()
+	if err := rows.Err(); err != nil {
+		return 0, err
+	}
 
+	var firstErr error
 	for _, p := range list {
 		u, ok := g.upstreams[p.serverID]
 		// DB query already enforces c.enabled = 1 so `familyctl mcp enable` takes effect live without restart.
 		if !ok || u.Endpoint == "" {
 			continue
 		}
-		state, summary := g.invokeUpstream(ctx, u.Endpoint, u.Token, p.toolName, p.argsJSON)
+		var result upstreamResult
+		if p.state == "running" {
+			result, err = g.pollUpstream(ctx, u.Endpoint, u.Token, p.sessionKey)
+			if err != nil {
+				if firstErr == nil {
+					firstErr = err
+				}
+				continue
+			}
+		} else {
+			result = g.invokeUpstream(ctx, u.Endpoint, u.Token, p.toolName, p.argsJSON)
+			if result.state == "running" && result.sessionKey == "" {
+				result.state = "failed"
+				result.summary = "upstream returned running without session_key"
+			}
+			if result.sessionKey == "" {
+				result.sessionKey = p.sessionKey
+			}
+		}
 		nowMs := time.Now().UnixMilli()
 		if err := g.store.WithWriteTx(ctx, func(tx *sql.Tx) error {
 			_, err := tx.ExecContext(ctx, `
-				UPDATE mcp_outbox SET state = ?, result_summary = ?, updated_at_ms = ? WHERE job_id = ?`,
-				state, summary, nowMs, p.jobID)
+				UPDATE mcp_outbox SET state = ?, result_summary = ?, session_key = ?, updated_at_ms = ? WHERE job_id = ?`,
+				result.state, result.summary, result.sessionKey, nowMs, p.jobID)
 			return err
 		}); err != nil {
 			return dispatched, err
 		}
 		dispatched++
 	}
-	return dispatched, nil
+	return dispatched, firstErr
 }
 
-func (g *Gate) invokeUpstream(ctx context.Context, endpoint, token, toolName, argsJSON string) (state, summary string) {
+func (g *Gate) invokeUpstream(ctx context.Context, endpoint, token, toolName, argsJSON string) upstreamResult {
 	body, _ := json.Marshal(map[string]any{
 		"tool": toolName,
 		"args": json.RawMessage(argsJSON),
 	})
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimRight(endpoint, "/")+"/invoke", bytes.NewReader(body))
 	if err != nil {
-		return "failed", err.Error()
+		return upstreamResult{state: "failed", summary: err.Error()}
 	}
 	req.Header.Set("Content-Type", "application/json")
 	if token != "" {
@@ -148,19 +195,73 @@ func (g *Gate) invokeUpstream(ctx context.Context, endpoint, token, toolName, ar
 	}
 	resp, err := g.client.Do(req)
 	if err != nil {
-		return "failed", err.Error()
+		return upstreamResult{state: "failed", summary: err.Error()}
 	}
 	defer resp.Body.Close()
 	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
 		var res struct {
-			State   string `json:"state"`
-			Summary string `json:"summary"`
+			State           string `json:"state"`
+			Summary         string `json:"summary"`
+			SessionKey      string `json:"sessionKey"`
+			SessionKeySnake string `json:"session_key"`
 		}
 		if json.Unmarshal(raw, &res) == nil && res.State != "" {
-			return res.State, res.Summary
+			key := res.SessionKey
+			if key == "" {
+				key = res.SessionKeySnake
+			}
+			return upstreamResult{state: res.State, summary: res.Summary, sessionKey: key}
 		}
-		return "done", string(raw)
+		return upstreamResult{state: "done", summary: string(raw)}
 	}
-	return "failed", fmt.Sprintf("http %d: %s", resp.StatusCode, string(raw))
+	return upstreamResult{state: "failed", summary: fmt.Sprintf("http %d: %s", resp.StatusCode, string(raw))}
+}
+
+func (g *Gate) pollUpstream(ctx context.Context, endpoint, token, sessionKey string) (upstreamResult, error) {
+	reqURL := strings.TrimRight(endpoint, "/") + "/jobs/" + url.PathEscape(sessionKey)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, reqURL, nil)
+	if err != nil {
+		return upstreamResult{}, err
+	}
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
+	resp, err := g.client.Do(req)
+	if err != nil {
+		return upstreamResult{}, err
+	}
+	defer resp.Body.Close()
+	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+	if resp.StatusCode == http.StatusNotFound {
+		return upstreamResult{
+			state:      "failed",
+			summary:    "upstream job not found: " + strings.TrimSpace(string(raw)),
+			sessionKey: sessionKey,
+		}, nil
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return upstreamResult{}, fmt.Errorf("poll job http %d: %s", resp.StatusCode, strings.TrimSpace(string(raw)))
+	}
+	var res struct {
+		State           string `json:"state"`
+		Summary         string `json:"summary"`
+		SessionKey      string `json:"sessionKey"`
+		SessionKeySnake string `json:"session_key"`
+	}
+	if err := json.Unmarshal(raw, &res); err != nil {
+		return upstreamResult{}, fmt.Errorf("poll job decode: %w", err)
+	}
+	state := res.State
+	if state == "" {
+		state = "running"
+	}
+	key := res.SessionKey
+	if key == "" {
+		key = res.SessionKeySnake
+	}
+	if key == "" {
+		key = sessionKey
+	}
+	return upstreamResult{state: state, summary: res.Summary, sessionKey: key}, nil
 }

@@ -1641,16 +1641,16 @@
 			isa = XCRemoteSwiftPackageReference;
 			repositoryURL = "https://github.com/ml-explore/mlx-swift";
 			requirement = {
-				kind = upToNextMajorVersion;
-				minimumVersion = 0.21.0;
+				kind = upToNextMinorVersion;
+				minimumVersion = 0.33.1;
 			};
 		};
 		F1A000020000000000000002 /* XCRemoteSwiftPackageReference "mlx-swift-lm" */ = {
 			isa = XCRemoteSwiftPackageReference;
 			repositoryURL = "https://github.com/ml-explore/mlx-swift-lm";
 			requirement = {
-				kind = upToNextMajorVersion;
-				minimumVersion = 2.21.0;
+				kind = upToNextMinorVersion;
+				minimumVersion = 3.33.0;
 			};
 		};
 		F1A000020000000000000003 /* XCRemoteSwiftPackageReference "mlx-audio-swift" */ = {

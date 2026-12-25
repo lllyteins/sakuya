@@ -1262,7 +1262,8 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
         files: canStageFiles(ref.read(activeConnectionProvider).value, ref.read(activeHostProvider)),
         sessionId: sessionId,
         contextUse: (fraction: usage?.contextFraction, used: usage?.contextTokens, window: usage?.contextWindow),
-        generate: ref.read(mediaPluginProvider) != MediaPluginState.absent,
+        generate: !ref.read(slimModeProvider).hidesImageWorkshop &&
+            ref.read(mediaPluginProvider) != MediaPluginState.absent,
         call: !isDesktop,
       );
       if (choice is CallChoice) {
@@ -1440,6 +1441,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
   /// plugin gets 「在此主机上安装」; a catalogue that is missing, damaged or
   /// of an unknown version, 「生成模式不可用」 (chat goes on as usual).
   void _enterGenerate({GenerateKind? kind, bool edit = false}) {
+    if (ref.read(slimModeProvider).hidesImageWorkshop) return;
     if (ref.read(mediaPluginProvider) != MediaPluginState.ready) {
       unawaited(showMediaInstallSheet(context));
       return;
@@ -2152,7 +2154,9 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
         ),
     ];
     // 生成模式: this conversation's, and what the host can do.
-    final generate = ref.watch(generateModeProvider.select((m) => m.byKey[_draftKey]));
+    final slim = ref.watch(slimModeProvider);
+    final generateRaw = ref.watch(generateModeProvider.select((m) => m.byKey[_draftKey]));
+    final generate = slim.hidesImageWorkshop ? null : generateRaw;
     final mediaReady = ref.watch(mediaPluginProvider) == MediaPluginState.ready;
     // What the catalogue really offers here (§4.3): a picture can go in as a
     // reference, or as a video's first frame, only where a model takes one.

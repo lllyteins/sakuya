@@ -1,4 +1,5 @@
 import Flutter
+import Network
 import PDFKit
 import Photos
 import QuickLook
@@ -94,6 +95,7 @@ final class DshPlugin: NSObject, FlutterPlugin, FlutterSceneLifeCycleDelegate {
       NativeMediaChannel(messenger: messenger),
       IslandsChannel(registrar: registrar),
       MlxChannel(messenger: messenger),
+      FamilyDiscoveryChannel(messenger: messenger),
       // In a build without the engine, the runtime controller subscribes before it learns
       // there is none, and activating a stream with no handler reports an error to Flutter.
       EngineChannel.isBundled
@@ -1326,5 +1328,111 @@ final class NotifyTaps: NSObject, UNUserNotificationCenterDelegate, FlutterStrea
   func onCancel(withArguments arguments: Any?) -> FlutterError? {
     sink = nil
     return nil
+  }
+}
+
+// MARK: - dsh/family
+
+/// Bonjour discovery for the NAS hub's `_familyai._tcp` service. Resolves the
+/// first service to a host/port pair for Dart's `EndpointResolver`; returns nil
+/// on timeout or when no service is advertising.
+private final class FamilyDiscoveryChannel {
+  private let channel: FlutterMethodChannel
+  private let queue = DispatchQueue(label: "app.familypocket.family.discovery")
+  private var browser: NWBrowser?
+  private var pendingResult: FlutterResult?
+  private var generation = 0
+
+  init(messenger: any FlutterBinaryMessenger) {
+    channel = FlutterMethodChannel(name: "dsh/family", binaryMessenger: messenger)
+    channel.setMethodCallHandler { [weak self] call, result in
+      guard call.method == "discoverNas" else {
+        result(FlutterMethodNotImplemented)
+        return
+      }
+      self?.discover(timeout: 3.0, result: result)
+    }
+  }
+
+  private func discover(timeout: TimeInterval, result: @escaping FlutterResult) {
+    queue.async { [weak self] in
+      guard let self else {
+        onMain { result(nil) }
+        return
+      }
+      self.abortPending()
+      self.generation += 1
+      let gen = self.generation
+      self.pendingResult = result
+      let browser = NWBrowser(for: .bonjour(type: "_familyai._tcp", domain: nil), using: .tcp)
+      self.browser = browser
+      browser.stateUpdateHandler = { [weak self] state in
+        if case .failed = state { self?.complete(gen, value: nil) }
+      }
+      browser.browseResultsChangedHandler = { [weak self] results, _ in
+        guard let self, gen == self.generation, let endpoint = results.first?.endpoint else { return }
+        self.resolve(endpoint, gen: gen)
+      }
+      browser.start(queue: self.queue)
+      self.queue.asyncAfter(deadline: .now() + timeout) { [weak self] in
+        self?.complete(gen, value: nil)
+      }
+    }
+  }
+
+  private func resolve(_ endpoint: NWEndpoint, gen: Int) {
+    let connection = NWConnection(to: endpoint, using: .tcp)
+    connection.stateUpdateHandler = { [weak self] state in
+      guard let self, gen == self.generation else {
+        connection.cancel()
+        return
+      }
+      switch state {
+      case .ready:
+        var payload: [String: Any]?
+        if case let .hostPort(host, port) = connection.currentPath?.remoteEndpoint,
+           let hostString = Self.hostString(host) {
+          payload = ["host": hostString, "port": Int(port.rawValue)]
+        }
+        connection.cancel()
+        self.complete(gen, value: payload)
+      case .failed, .cancelled:
+        connection.cancel()
+      default:
+        break
+      }
+    }
+    connection.start(queue: queue)
+  }
+
+  private static func hostString(_ host: NWEndpoint.Host) -> String? {
+    switch host {
+    case .ipv4(let address):
+      let bytes = [UInt8](address.rawValue)
+      guard bytes.count == 4 else { return nil }
+      return bytes.map(String.init).joined(separator: ".")
+    case .name(let name, _):
+      let trimmed = String(name)
+      return trimmed.isEmpty ? nil : trimmed
+    default:
+      return nil
+    }
+  }
+
+  private func complete(_ gen: Int, value: [String: Any]?) {
+    guard gen == generation, let result = pendingResult else { return }
+    pendingResult = nil
+    browser?.cancel()
+    browser = nil
+    onMain { result(value) }
+  }
+
+  private func abortPending() {
+    if let result = pendingResult {
+      browser?.cancel()
+      browser = nil
+      onMain { result(nil) }
+    }
+    pendingResult = nil
   }
 }

@@ -15,7 +15,7 @@ import { AgentHub } from './agents/hub.js';
 import { CliEnvironmentManager } from './agents/cli-env.js';
 import { dshMcpServers } from './agents/dsh-ask.js';
 import { AGENTS_CHANNEL_PATH, createAgentRoutes } from './agents/routes.js';
-import { invokeMcpTool } from './agents/mcp-invoke.js';
+import { invokeMcpTool, McpJobStore, normalizeMcpBackend } from './agents/mcp-invoke.js';
 
 export const VERSION = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version;
 const SERVICE_PATH = '/dsh-go/v1/agent-host';
@@ -57,7 +57,7 @@ function defaultMcpWaitMs() {
  * is then called once it has closed to let the installed version take over. [gateway] and [dsh] are for tests:
  * options of the Gateway (gateway/gateway.js) and of createDsh (dsh.js).
  */
-export async function startAgentHost({ host = '127.0.0.1', port = 0, dataRoot = DEFAULT_DATA_ROOT, logger, build, onRestart, gateway: gatewayOptions, dsh: dshOptions, remote: remoteOptions, hub: hubOptions, mcpToken = process.env.DSH_AGENT_HOST_MCP_TOKEN ?? '', mcpWaitMs = defaultMcpWaitMs(), mcpInvoke = invokeMcpTool } = {}) {
+export async function startAgentHost({ host = '127.0.0.1', port = 0, dataRoot = DEFAULT_DATA_ROOT, logger, build, onRestart, gateway: gatewayOptions, dsh: dshOptions, remote: remoteOptions, hub: hubOptions, mcpToken = process.env.DSH_AGENT_HOST_MCP_TOKEN ?? '', mcpWaitMs = defaultMcpWaitMs(), mcpInvoke = invokeMcpTool, mcpJobs = new McpJobStore() } = {}) {
   await mkdir(dataRoot, { recursive: true });
   const last = await lastHost(dataRoot), lastPort = Number(last?.url?.split(':').at(-1));
   const token = last?.token ?? randomBytes(32).toString('base64url');
@@ -109,6 +109,7 @@ export async function startAgentHost({ host = '127.0.0.1', port = 0, dataRoot = 
         args,
         waitMs: mcpWaitMs,
         logger: diagnosticLog,
+        jobs: mcpJobs,
       });
     } catch (failure) {
       outcome = { state: 'failed', backend, summary: String(failure?.message ?? failure) };
@@ -117,13 +118,33 @@ export async function startAgentHost({ host = '127.0.0.1', port = 0, dataRoot = 
     const summary = typeof outcome?.summary === 'string' && outcome.summary
       ? outcome.summary
       : 'agent invocation returned no summary';
+    const sessionKey = typeof outcome?.sessionKey === 'string' ? outcome.sessionKey
+      : (typeof outcome?.session_key === 'string' ? outcome.session_key : undefined);
     send(res, 200, {
       ...outcome,
       state,
       backend: typeof outcome?.backend === 'string' ? outcome.backend : backend,
       tool,
       summary,
+      ...(sessionKey ? { sessionKey, session_key: sessionKey } : {}),
     });
+  }
+
+  function handleMcpJob(req, res, backend, sessionKey) {
+    if (req.method !== 'GET' && req.method !== 'HEAD') {
+      return error(res, 405, 'method-not-allowed', 'method not allowed');
+    }
+    const job = mcpJobs.get(sessionKey);
+    const matchesBackend = job && (
+      job.backend === backend
+      || job.backendId === backend
+      || job.backendId === normalizeMcpBackend(backend)
+    );
+    if (!job || !matchesBackend) return error(res, 404, 'not-found', 'unknown job');
+    const summary = typeof job.summary === 'string' && job.summary
+      ? job.summary
+      : (job.state === 'running' ? 'Agent is still running' : '');
+    send(res, 200, { ...job, sessionKey, session_key: sessionKey, summary });
   }
 
   async function handle(req, res) {
@@ -148,6 +169,16 @@ export async function startAgentHost({ host = '127.0.0.1', port = 0, dataRoot = 
       }
       if (closing) return error(res, 503, 'disposed', 'agent host is closing');
       return handleMcpInvoke(req, res, mcpMatch[1]);
+    }
+    const mcpJobMatch = url.pathname.match(/^\/mcp\/([a-zA-Z0-9_-]+)\/jobs\/(.+)$/);
+    if (mcpJobMatch) {
+      if (!authenticated(req) && !matchesMcp(bearerOf(req))) {
+        return error(res, 401, 'unauthorized', 'authentication required');
+      }
+      if (closing) return error(res, 503, 'disposed', 'agent host is closing');
+      let sessionKey;
+      try { sessionKey = decodeURIComponent(mcpJobMatch[2]); } catch { sessionKey = mcpJobMatch[2]; }
+      return handleMcpJob(req, res, mcpJobMatch[1], sessionKey);
     }
     if (!authenticated(req)) return error(res, 401, 'unauthorized', 'authentication required');
     if (closing) return error(res, 503, 'disposed', 'agent host is closing');
@@ -254,6 +285,7 @@ export async function startAgentHost({ host = '127.0.0.1', port = 0, dataRoot = 
 
   const close = ({ restart = false } = {}) => closing ??= (async () => {
     clearInterval(restarting);
+    mcpJobs.clear();
     routes.dispose();
     const hiveStopped = webHive.close();
     remote?.close();

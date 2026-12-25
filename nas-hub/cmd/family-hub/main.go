@@ -5,10 +5,13 @@ import (
 	"flag"
 	"fmt"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"syscall"
 	"time"
 
@@ -16,6 +19,7 @@ import (
 	"github.com/familypocket/nas-hub/internal/distiller"
 	"github.com/familypocket/nas-hub/internal/httpapi"
 	"github.com/familypocket/nas-hub/internal/mcpgate"
+	"github.com/familypocket/nas-hub/internal/mdns"
 	"github.com/familypocket/nas-hub/internal/storage"
 	"github.com/familypocket/nas-hub/internal/syncfeed"
 )
@@ -51,6 +55,23 @@ func main() {
 
 	if err := gate.SeedDefaultCatalog(ctx); err != nil {
 		log.Printf("seed mcp catalog: %v", err)
+	}
+
+	if port := listenPort(cfg.Server.ListenAddr); port > 0 && strings.TrimSpace(cfg.Server.MDNSService) != "" {
+		responder, err := mdns.New(mdns.Config{
+			Instance:    "family-hub",
+			ServiceType: cfg.Server.MDNSService,
+			Port:        port,
+		})
+		if err != nil {
+			log.Printf("mdns config: %v", err)
+		} else {
+			go func() {
+				if err := responder.Serve(ctx); err != nil {
+					log.Printf("mdns responder: %v", err)
+				}
+			}()
+		}
 	}
 
 	go runMaintenanceLoop(ctx, cfg, store, feed, dist, gate)
@@ -162,4 +183,16 @@ func parseCronHourMin(expr string, defHour, defMin int) (int, int) {
 		return h, m
 	}
 	return defHour, defMin
+}
+
+func listenPort(addr string) int {
+	_, portStr, err := net.SplitHostPort(addr)
+	if err != nil {
+		return 0
+	}
+	p, err := strconv.Atoi(portStr)
+	if err != nil || p <= 0 || p > 65535 {
+		return 0
+	}
+	return p
 }

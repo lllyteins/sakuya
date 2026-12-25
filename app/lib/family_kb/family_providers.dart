@@ -213,11 +213,13 @@ final familySyncControllerProvider = NotifierProvider<FamilySyncController, Fami
 
 class FamilySyncController extends Notifier<FamilySyncState> {
   StreamSubscription<List<ConnectivityResult>>? _connectivity;
+  StreamSubscription<Map<String, dynamic>>? _mlxEvents;
 
   @override
   FamilySyncState build() {
     ref.onDispose(() {
       unawaited(_connectivity?.cancel());
+      unawaited(_mlxEvents?.cancel());
     });
     unawaited(_init());
     return const FamilySyncState();
@@ -230,6 +232,13 @@ class FamilySyncController extends Notifier<FamilySyncState> {
       }, onError: (Object _) {});
     } catch (_) {
       // No connectivity plugin (tests/desktop): manual sync and resume still work.
+    }
+    try {
+      _mlxEvents = MlxChannel.events.listen((event) {
+        if (ref.mounted && event['type'] == 'nightly_sync_due') unawaited(syncNow());
+      }, onError: (Object _) {});
+    } catch (_) {
+      // Non-iOS or missing native MLX channel: no nightly background trigger.
     }
     await syncIfHome();
   }
@@ -261,7 +270,10 @@ class FamilySyncController extends Notifier<FamilySyncState> {
       if (!ref.mounted) return null;
       final report = await ref.read(familySyncClientProvider).syncNow();
       if (!ref.mounted) return report;
-      if (report != null) ref.read(familyOutboxProvider.notifier).refresh();
+      if (report != null) {
+        ref.read(familyOutboxProvider.notifier).refresh();
+        _maintainMediaCache();
+      }
       state = FamilySyncState(
         report: report ?? state.report,
         lastAttemptAt: state.lastAttemptAt,
@@ -278,6 +290,25 @@ class FamilySyncController extends Notifier<FamilySyncState> {
         );
       }
       return null;
+    }
+  }
+
+  /// After a successful sync (Wi-Fi/resume or nightly BG task), downgrade old
+  /// NAS-synced originals and enforce the 1 GB LRU cap.
+  void _maintainMediaCache() {
+    try {
+      final cache = ref.read(mediaLruCacheProvider);
+      final dir = cache.directory;
+      if (dir.existsSync()) {
+        final synced = <String>{
+          for (final file in dir.listSync().whereType<File>())
+            if (!file.path.endsWith('.thumb.webp')) file.uri.pathSegments.last,
+        };
+        cache.downgradeSyncedOriginals(synced);
+      }
+      cache.enforceLruCap();
+    } catch (_) {
+      // Media cache maintenance must never fail family sync.
     }
   }
 }
@@ -330,10 +361,50 @@ final mediaLruCacheProvider = Provider<MediaLruCache>((ref) {
 /// Live MLX runtime snapshot for FamilyPocket's local Qwen3.5-4B companion route.
 final familyMlxStatusProvider = FutureProvider<MlxStatus?>((ref) => MlxChannel.getStatus());
 
-/// On-device `CompanionMind` when the local loopback gateway is up; null otherwise.
+/// Canonical on-disk model id for the family companion's local Qwen3.5-4B weights.
+const familyQwen35ModelId = 'mlx-community/Qwen3.5-4B-4bit';
+
+/// True only when config.json and at least one non-empty safetensors shard have
+/// landed under `<storage>/models/mlx-community/Qwen3.5-4B-4bit`.
+bool hasVerifiedQwen35Model(Directory? root) {
+  if (root == null) return false;
+  final dir = Directory(
+    [
+      root.path,
+      'models',
+      ...familyQwen35ModelId.split('/'),
+    ].join(Platform.pathSeparator),
+  );
+  if (!dir.existsSync()) return false;
+  final config = File('${dir.path}${Platform.pathSeparator}config.json');
+  if (!config.existsSync() || config.lengthSync() == 0) return false;
+  try {
+    for (final entity in dir.listSync(recursive: true, followLinks: false)) {
+      if (entity is File &&
+          entity.path.endsWith('.safetensors') &&
+          entity.lengthSync() > 0) {
+        return true;
+      }
+    }
+  } catch (_) {
+    return false;
+  }
+  return false;
+}
+
+/// Whether the verified Qwen3.5-4B weights are present locally.
+final familyQwen35ModelReadyProvider = Provider<bool>((ref) {
+  return hasVerifiedQwen35Model(ref.watch(familyStorageRootProvider));
+});
+
+/// On-device `CompanionMind` only when the local loopback gateway is up, the
+/// Qwen3.5-4B slot is active, and its model files are verified on disk; null
+/// otherwise so the companion falls back to the configured cloud mind.
 final familyLocalMindProvider = Provider<CompanionMind?>((ref) {
   final status = ref.watch(familyMlxStatusProvider).asData?.value;
   if (status == null || status.loopbackPort <= 0 || status.loopbackToken.isEmpty) return null;
+  if (status.activeBrainSlot != 'qwen35_4b') return null;
+  if (!ref.watch(familyQwen35ModelReadyProvider)) return null;
   return CompanionMind.onDeviceQwen35(
     loopbackPort: status.loopbackPort,
     loopbackToken: status.loopbackToken,
@@ -351,7 +422,8 @@ class FamilyPreferOnDeviceController extends Notifier<bool> {
   @override
   bool build() {
     unawaited(_load());
-    return true;
+    // Safe cloud default until native MLXLLM inference replaces the loopback stub.
+    return false;
   }
 
   Future<void> _load() async {
@@ -360,7 +432,7 @@ class FamilyPreferOnDeviceController extends Notifier<bool> {
       final stored = prefs.getBool(prefsKey);
       if (stored != null && ref.mounted) state = stored;
     } catch (_) {
-      // Keep the on-device default.
+      // Keep the safe cloud default.
     }
   }
 

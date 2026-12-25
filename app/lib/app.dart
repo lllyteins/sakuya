@@ -12,7 +12,8 @@ import 'companion/companion_residency.dart' show companionResidencyProvider;
 import 'companion/companion_state.dart' show companionPhoneSessionsBridgeProvider;
 import 'desktop/ui/mac_window_insets.dart';
 import 'family_kb/family_providers.dart'
-    show familyMlxStatusProvider, familySyncControllerProvider;
+    show familyMlxStatusProvider, familyQwen35ModelReadyProvider, familySyncControllerProvider;
+import 'tavern/tavern_provider.dart' show mlxStatusProvider;
 import 'state/phone_operator_state.dart' show phoneOperatorBridgeProvider;
 import 'pets/pet_overlay_bridge.dart' show petOverlayBridgeProvider;
 import 'pets/pet_sheets.dart';
@@ -164,6 +165,8 @@ class _DshAppState extends ConsumerState<DshApp> with WidgetsBindingObserver {
     if (state == AppLifecycleState.resumed) {
       ref.read(_appForegroundHooksProvider)();
       ref.invalidate(familyMlxStatusProvider);
+      ref.invalidate(mlxStatusProvider);
+      ref.invalidate(familyQwen35ModelReadyProvider);
       unawaited(ref.read(familySyncControllerProvider.notifier).syncIfHome());
     }
   }

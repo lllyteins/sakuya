@@ -492,6 +492,9 @@ String get pluginFeatureSection => appL10n.catalogPlugins;
 /// What 精简模式's 社区 takes out of 全部功能.
 const _communityItems = {'forum', 'community'};
 
+/// What 家人极简模式's tech-feed switch takes out of 全部功能.
+const _techFeedItems = {'hive'};
+
 /// [sections] without the forum and the groups.
 List<FeatureSection> _withoutCommunity(List<FeatureSection> sections) => [
   for (final section in sections)
@@ -508,6 +511,25 @@ List<FeatureSection> _withoutCommunity(List<FeatureSection> sections) => [
     else
       section,
 ];
+
+/// [sections] without [ids], dropping any section left empty.
+List<FeatureSection> _withoutIds(List<FeatureSection> sections, Set<String> ids) {
+  final out = <FeatureSection>[];
+  for (final section in sections) {
+    if (!section.items.any((item) => ids.contains(item.id))) {
+      out.add(section);
+      continue;
+    }
+    final items = [
+      for (final item in section.items)
+        if (!ids.contains(item.id)) item,
+    ];
+    if (items.isNotEmpty) {
+      out.add(FeatureSection.localized(section.titleIn, items, note: section.note, id: section.id));
+    }
+  }
+  return out;
+}
 
 /// Whether DSH-only entries in 全部功能 should be shown and probed.
 ///
@@ -544,8 +566,10 @@ List<FeatureSection> _withoutDsh(List<FeatureSection> sections) => [
 /// [featureSections] without either (on Android).
 final featureSectionsProvider = Provider.autoDispose<List<FeatureSection>>((ref) {
   final base = ref.watch(androidSystemFeaturesProvider) ? featureSections : _sectionsWithoutAndroid;
-  final community = ref.watch(slimModeProvider.select((s) => s.shows(SlimFeature.community)));
-  final sections = community ? base : _withoutCommunity(base);
+  final slim = ref.watch(slimModeProvider);
+  final community = slim.shows(SlimFeature.community);
+  var sections = community ? base : _withoutCommunity(base);
+  if (slim.hidesTechFeed) sections = _withoutIds(sections, _techFeedItems);
   if (!ref.watch(dshFeaturesAvailableProvider)) return _withoutDsh(sections);
   final plan = ref.watch(seatPlanProvider(const SeatRequest(slot: Slots.main, placement: SeatPlacement.page)));
   final items = plan.visible;

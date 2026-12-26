@@ -436,22 +436,31 @@ func (s *Service) Pull(ctx context.Context, sinceRev int64, scopes []string) (Pu
 	}
 	lexRows.Close()
 
-	// Face anchors (including active=0 tombstones so phones deactivate disabled anchors)
-	faceRows, err := s.store.DB.QueryContext(ctx, `
-		SELECT anchor_id, person_id, display_name, age_stage_tag, embedding_f32, created_at_ms, active
-		FROM face_anchors ORDER BY created_at_ms DESC`)
-	if err != nil {
-		return PullResponse{}, err
+	// Face anchors belong to real:family; only return them when scopes is empty or includes real:family.
+	includeFaces := len(scopes) == 0
+	for _, sc := range scopes {
+		if sc == "real:family" {
+			includeFaces = true
+			break
+		}
 	}
-	for faceRows.Next() {
-		var f FaceAnchor
-		if err := faceRows.Scan(&f.AnchorID, &f.PersonID, &f.DisplayName, &f.AgeStageTag, &f.EmbeddingF32, &f.CreatedAtMs, &f.Active); err != nil {
-			faceRows.Close()
+	if includeFaces {
+		faceRows, err := s.store.DB.QueryContext(ctx, `
+			SELECT anchor_id, person_id, display_name, age_stage_tag, embedding_f32, created_at_ms, active
+			FROM face_anchors ORDER BY created_at_ms DESC`)
+		if err != nil {
 			return PullResponse{}, err
 		}
-		resp.FaceAnchors = append(resp.FaceAnchors, f)
+		for faceRows.Next() {
+			var f FaceAnchor
+			if err := faceRows.Scan(&f.AnchorID, &f.PersonID, &f.DisplayName, &f.AgeStageTag, &f.EmbeddingF32, &f.CreatedAtMs, &f.Active); err != nil {
+				faceRows.Close()
+				return PullResponse{}, err
+			}
+			resp.FaceAnchors = append(resp.FaceAnchors, f)
+		}
+		faceRows.Close()
 	}
-	faceRows.Close()
 
 	// MCP tools catalog (including enabled=0 tombstones so phones drop disabled tools)
 	toolRows, err := s.store.DB.QueryContext(ctx, `

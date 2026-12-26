@@ -14,8 +14,8 @@ final class MlxSlotAndAsrTests: XCTestCase {
     let r2 = mgr.switchBrainSlot(to: .gemma4_e2b, modelPath: "/models/gemma4-e2b")
     XCTAssertTrue(r2.ok)
     XCTAssertEqual(mgr.activeSlot, .gemma4_e2b)
-    // Must not stack 2500 + 3550; previous slot was evicted first.
-    XCTAssertEqual(mgr.estimatedFootprintMb(), 3550)
+    // Must not stack 2500 + 2600; previous slot was evicted first.
+    XCTAssertEqual(mgr.estimatedFootprintMb(), 2600)
   }
 
   func testWillResignActiveHaltsGpuBeforeBackground() {

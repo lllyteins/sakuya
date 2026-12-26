@@ -2256,11 +2256,17 @@ class TavernEngine implements Tavern, TavernSPresetLogApi, TavernSPresetPageLife
     }),
   );
 
+  int _auxiliaryAuthEpoch = 0;
+
   @override
   void configure(TavernModelConfig config) {
     _ensureOpen();
     _config = config;
     _authoringConfigVersion = Object();
+    if (config.deferAuxiliary && config.auxiliary == null) {
+      _auxiliaryAuthEpoch += 1;
+      _directors.revokeAuxiliaryJobs(_auxiliaryAuthEpoch);
+    }
   }
 
   /// Settings are JSON data. Per-chat documents overlay global settings.

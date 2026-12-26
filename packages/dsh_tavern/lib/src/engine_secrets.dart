@@ -734,7 +734,8 @@ Future<void> _runSecretDirector(_DirectorCoordinator coordinator, _DirectorJob j
     'slots': capability.catalog,
   });
   if (utf8.encode(input).length > 1024 * 1024) throw const FormatException('Secret input exceeds 1 MiB.');
-  if (job.originalConfig.deferAuxiliary && job.originalConfig.auxiliary == null) {
+  if (!coordinator._isAuxiliaryAuthorized(job)) {
+    _publishSecretDirector(coordinator, job, failure: 'auxiliary_deferred');
     return;
   }
   final config = _auxiliaryModelConfig(job.originalConfig);

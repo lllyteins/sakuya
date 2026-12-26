@@ -203,7 +203,7 @@ func (s *Service) Push(ctx context.Context, req PushRequest) (PushResponse, erro
 					applied, applyErr = applyCardDeleteTx(ctx, tx, ev.Scope, ev.PayloadJSON, hubSeq, nowMs)
 				case "face_anchor_upsert":
 					if ev.Scope != "real:family" {
-						return fmt.Errorf("face_anchor_upsert requires real:family scope, got %q", ev.Scope)
+						return fmt.Errorf("%w: face_anchor_upsert requires real:family scope, got %q", ErrScopeDenied, ev.Scope)
 					}
 					applied, applyErr = applyFaceAnchorUpsertTx(ctx, tx, ev.PayloadJSON, nowMs)
 				}
@@ -288,7 +288,10 @@ func (s *Service) UpsertMemoryCard(ctx context.Context, card MemoryCard) (bool, 
 
 // errSkipEventPayload marks malformed client event JSON that should be skipped without aborting the batch,
 // whereas SQLite / cross-scope errors abort and roll back the transaction.
-var errSkipEventPayload = errors.New("skip invalid event payload")
+var (
+	errSkipEventPayload = errors.New("skip invalid event payload")
+	ErrScopeDenied      = errors.New("cross-scope mutation denied")
+)
 
 func upsertMemoryCardTx(ctx context.Context, tx *sql.Tx, card MemoryCard) (bool, error) {
 	if card.CardID == "" {
@@ -313,7 +316,7 @@ func upsertMemoryCardTx(ctx context.Context, tx *sql.Tx, card MemoryCard) (bool,
 	}
 	if err == nil {
 		if existingScope != "" && existingScope != card.Scope {
-			return false, fmt.Errorf("cross-scope card mutation denied for %s: %s -> %s", card.CardID, existingScope, card.Scope)
+			return false, fmt.Errorf("%w for %s: %s -> %s", ErrScopeDenied, card.CardID, existingScope, card.Scope)
 		}
 		// Primary causal order: client/distiller timestamp; tie-breaker: monotonic NAS hub_seq.
 		if card.UpdatedAtMs < existingUpdated {
@@ -523,7 +526,7 @@ func applyLexiconFixTx(ctx context.Context, tx *sql.Tx, scope, payloadJSON strin
 		return false, err
 	}
 	if err == nil && existingScope != "" && existingScope != scope {
-		return false, fmt.Errorf("cross-scope lexicon_fix denied for %s: %s -> %s", p.CorrectTerm, existingScope, scope)
+		return false, fmt.Errorf("%w for lexicon_fix %s: %s -> %s", ErrScopeDenied, p.CorrectTerm, existingScope, scope)
 	}
 	var aliases []string
 	if err == nil {
@@ -584,7 +587,7 @@ func applyLexiconUpsertTx(ctx context.Context, tx *sql.Tx, scope, payloadJSON st
 	if err := tx.QueryRowContext(ctx, `SELECT scope FROM lexicon_entries WHERE term = ?`, p.Term).Scan(&existingScope); err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return false, err
 	} else if err == nil && existingScope != "" && existingScope != scope {
-		return false, fmt.Errorf("cross-scope lexicon_upsert denied for %s: %s -> %s", p.Term, existingScope, scope)
+		return false, fmt.Errorf("%w for lexicon_upsert %s: %s -> %s", ErrScopeDenied, p.Term, existingScope, scope)
 	}
 	cat := p.Category
 	if cat == "" {
@@ -728,7 +731,7 @@ func applyCardDeleteTx(ctx context.Context, tx *sql.Tx, scope, payloadJSON strin
 		return false, err
 	}
 	if scope != "" && existingScope != scope {
-		return false, fmt.Errorf("cross-scope card_delete denied for %s: %s vs %s", p.CardID, existingScope, scope)
+		return false, fmt.Errorf("%w for card_delete %s: %s vs %s", ErrScopeDenied, p.CardID, existingScope, scope)
 	}
 	if ts < existingUpdated {
 		return false, nil

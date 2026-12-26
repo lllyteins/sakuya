@@ -75,8 +75,9 @@ jobs:
         with:
           path: |
             ~/Library/Caches/org.swift.swiftpm
-            app/build/ios/SourcePackages
-          key: ${{ runner.os }}-swiftpm-${{ hashFiles('app/ios/Runner.xcodeproj/project.pbxproj', 'app/ios/Runner.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved') }}
+            ~/Library/org.swift.swiftpm
+            ~/Library/Developer/Xcode/DerivedData/*/SourcePackages
+          key: ${{ runner.os }}-swiftpm-${{ hashFiles('app/ios/Runner.xcodeproj/project.pbxproj', 'app/ios/Runner.xcworkspace/xcshareddata/swiftpm/Package.resolved') }}
           restore-keys: |
             ${{ runner.os }}-swiftpm-
       - name: Install Metal toolchain

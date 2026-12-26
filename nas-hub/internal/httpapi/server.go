@@ -12,6 +12,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"os"
@@ -267,7 +268,11 @@ func (s *Server) handlePush(w http.ResponseWriter, r *http.Request) {
 	}
 	resp, err := s.feed.Push(r.Context(), req)
 	if err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		status := http.StatusBadRequest
+		if errors.Is(err, syncfeed.ErrScopeDenied) {
+			status = http.StatusForbidden
+		}
+		writeJSON(w, status, map[string]string{"error": err.Error()})
 		return
 	}
 	writeJSON(w, http.StatusOK, resp)
@@ -401,7 +406,7 @@ func (s *Server) handleAdminImport(w http.ResponseWriter, r *http.Request) {
 			AgeStageTag     *string `json:"age_stage_tag,omitempty"`
 			EmbeddingF32B64 string  `json:"embedding_f32_b64"`
 			CreatedAtMs     int64   `json:"created_at_ms"`
-			Active          int     `json:"active"`
+			Active          *int    `json:"active"`
 		} `json:"face_anchors"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
@@ -437,7 +442,16 @@ func (s *Server) handleAdminImport(w http.ResponseWriter, r *http.Request) {
 	nowMs := time.Now().UnixMilli()
 	cardsImported := 0
 	for _, c := range req.Cards {
-		if ok, err := s.feed.UpsertMemoryCard(r.Context(), c); err == nil && ok {
+		ok, err := s.feed.UpsertMemoryCard(r.Context(), c)
+		if err != nil {
+			status := http.StatusBadRequest
+			if errors.Is(err, syncfeed.ErrScopeDenied) {
+				status = http.StatusForbidden
+			}
+			writeJSON(w, status, map[string]string{"error": err.Error()})
+			return
+		}
+		if ok {
 			cardsImported++
 		}
 	}
@@ -451,6 +465,12 @@ func (s *Server) handleAdminImport(w http.ResponseWriter, r *http.Request) {
 			if scope == "" {
 				scope = "real:family"
 			}
+			var existingScope string
+			if err := tx.QueryRowContext(r.Context(), `SELECT scope FROM lexicon_entries WHERE term = ?`, l.Term).Scan(&existingScope); err != nil && !errors.Is(err, sql.ErrNoRows) {
+				return err
+			} else if err == nil && existingScope != "" && existingScope != scope {
+				return fmt.Errorf("%w for lexicon %s: %s -> %s", syncfeed.ErrScopeDenied, l.Term, existingScope, scope)
+			}
 			cat := l.Category
 			if cat == "" {
 				cat = "custom"
@@ -463,15 +483,22 @@ func (s *Server) handleAdminImport(w http.ResponseWriter, r *http.Request) {
 			if boost <= 0 {
 				boost = 2.0
 			}
+			ts := l.UpdatedAtMs
+			if ts == 0 {
+				ts = nowMs
+			}
 			if _, err := tx.ExecContext(r.Context(), `
 				INSERT INTO lexicon_entries(term, scope, category, pinyin_norm, wrong_aliases, logit_boost, hit_count, updated_at_ms)
 				VALUES (?, ?, ?, ?, ?, ?, 1, ?)
 				ON CONFLICT(term) DO UPDATE SET
-					wrong_aliases = excluded.wrong_aliases,
+					category = CASE WHEN excluded.updated_at_ms >= lexicon_entries.updated_at_ms THEN excluded.category ELSE lexicon_entries.category END,
+					pinyin_norm = CASE WHEN excluded.updated_at_ms >= lexicon_entries.updated_at_ms THEN excluded.pinyin_norm ELSE lexicon_entries.pinyin_norm END,
+					wrong_aliases = CASE WHEN excluded.updated_at_ms >= lexicon_entries.updated_at_ms THEN excluded.wrong_aliases ELSE lexicon_entries.wrong_aliases END,
 					logit_boost = MAX(lexicon_entries.logit_boost, excluded.logit_boost),
 					hit_count = lexicon_entries.hit_count + 1,
-					updated_at_ms = excluded.updated_at_ms`,
-				l.Term, scope, cat, l.PinyinNorm, aliases, boost, nowMs); err != nil {
+					updated_at_ms = MAX(lexicon_entries.updated_at_ms, excluded.updated_at_ms)
+				WHERE lexicon_entries.scope = excluded.scope`,
+				l.Term, scope, cat, l.PinyinNorm, aliases, boost, ts); err != nil {
 				return err
 			}
 			lexImported++
@@ -485,6 +512,10 @@ func (s *Server) handleAdminImport(w http.ResponseWriter, r *http.Request) {
 			if ts == 0 {
 				ts = nowMs
 			}
+			active := 1
+			if f.Active != nil && *f.Active == 0 {
+				active = 0
+			}
 			if _, err := tx.ExecContext(r.Context(), `
 				INSERT INTO face_anchors(anchor_id, person_id, display_name, age_stage_tag, embedding_f32, created_at_ms, active)
 				VALUES (?, ?, ?, ?, ?, ?, ?)
@@ -493,7 +524,7 @@ func (s *Server) handleAdminImport(w http.ResponseWriter, r *http.Request) {
 					age_stage_tag = excluded.age_stage_tag,
 					embedding_f32 = excluded.embedding_f32,
 					active = excluded.active`,
-				f.AnchorID, f.PersonID, f.DisplayName, f.AgeStageTag, raw, ts, f.Active); err != nil {
+				f.AnchorID, f.PersonID, f.DisplayName, f.AgeStageTag, raw, ts, active); err != nil {
 				return err
 			}
 			facesImported++
@@ -505,10 +536,14 @@ func (s *Server) handleAdminImport(w http.ResponseWriter, r *http.Request) {
 		return nil
 	})
 	if err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		status := http.StatusInternalServerError
+		if errors.Is(err, syncfeed.ErrScopeDenied) {
+			status = http.StatusForbidden
+		}
+		writeJSON(w, status, map[string]string{"error": err.Error()})
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{
+	writeJSON(w, http.StatusOK, map[string]int{
 		"cards_imported":   cardsImported,
 		"lexicon_imported": lexImported,
 		"faces_imported":   facesImported,

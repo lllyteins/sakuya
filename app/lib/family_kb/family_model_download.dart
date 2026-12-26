@@ -246,12 +246,14 @@ class FamilyModelDownloadController extends Notifier<Map<String, FamilyModelDown
       _invalidateModelReady(modelId);
     } catch (error) {
       _set(modelId, status: FamilyModelDownloadStatus.failed, error: '$error');
+      _invalidateModelReady(modelId);
     }
   }
 
   /// Evicts any active MLX brain slot backed by [modelId] FIRST so mmap-ed
   /// `.safetensors` buffers are released before unlinking files on disk.
   Future<void> deleteLocalModel(String modelId) async {
+    if (state[modelId]?.status == FamilyModelDownloadStatus.downloading) return;
     final root = ref.read(familyStorageRootProvider);
     if (root == null) return;
     final targetSlot = modelId == familyQwen35ModelId

@@ -190,26 +190,29 @@ func (s *Service) Push(ctx context.Context, req PushRequest) (PushResponse, erro
 					return err
 				}
 				resp.AcceptedCount++
+				applied := false
+				var applyErr error
 				switch ev.Kind {
 				case "lexicon_fix":
-					if err := applyLexiconFixTx(ctx, tx, ev.Scope, ev.PayloadJSON, nowMs); err == nil {
-						_, _ = s.store.BumpKBRevisionTx(ctx, tx)
-					}
+					applied, applyErr = applyLexiconFixTx(ctx, tx, ev.Scope, ev.PayloadJSON, nowMs)
 				case "lexicon_upsert":
-					if err := applyLexiconUpsertTx(ctx, tx, ev.Scope, ev.PayloadJSON, nowMs); err == nil {
-						_, _ = s.store.BumpKBRevisionTx(ctx, tx)
-					}
+					applied, applyErr = applyLexiconUpsertTx(ctx, tx, ev.Scope, ev.PayloadJSON, nowMs)
 				case "card_upsert":
-					if err := applyCardUpsertTx(ctx, tx, s.store, ev.Scope, ev.PayloadJSON, hubSeq, nowMs); err == nil {
-						_, _ = s.store.BumpKBRevisionTx(ctx, tx)
-					}
+					applied, applyErr = applyCardUpsertTx(ctx, tx, ev.Scope, ev.PayloadJSON, hubSeq, nowMs)
 				case "card_delete":
-					if err := applyCardDeleteTx(ctx, tx, ev.Scope, ev.PayloadJSON, hubSeq, nowMs); err == nil {
-						_, _ = s.store.BumpKBRevisionTx(ctx, tx)
-					}
+					applied, applyErr = applyCardDeleteTx(ctx, tx, ev.Scope, ev.PayloadJSON, hubSeq, nowMs)
 				case "face_anchor_upsert":
-					if err := applyFaceAnchorUpsertTx(ctx, tx, ev.PayloadJSON, nowMs); err == nil {
-						_, _ = s.store.BumpKBRevisionTx(ctx, tx)
+					if ev.Scope != "real:family" {
+						return fmt.Errorf("face_anchor_upsert requires real:family scope, got %q", ev.Scope)
+					}
+					applied, applyErr = applyFaceAnchorUpsertTx(ctx, tx, ev.PayloadJSON, nowMs)
+				}
+				if applyErr != nil && !errors.Is(applyErr, errSkipEventPayload) {
+					return applyErr
+				}
+				if applied {
+					if _, err := s.store.BumpKBRevisionTx(ctx, tx); err != nil {
+						return err
 					}
 				}
 			}
@@ -283,9 +286,16 @@ func (s *Service) UpsertMemoryCard(ctx context.Context, card MemoryCard) (bool, 
 	return applied, err
 }
 
+// errSkipEventPayload marks malformed client event JSON that should be skipped without aborting the batch,
+// whereas SQLite / cross-scope errors abort and roll back the transaction.
+var errSkipEventPayload = errors.New("skip invalid event payload")
+
 func upsertMemoryCardTx(ctx context.Context, tx *sql.Tx, card MemoryCard) (bool, error) {
 	if card.CardID == "" {
 		return false, errors.New("card_id required")
+	}
+	if card.Scope == "" {
+		card.Scope = "real:family"
 	}
 	if card.Status == "" {
 		card.Status = "current"
@@ -293,19 +303,23 @@ func upsertMemoryCardTx(ctx context.Context, tx *sql.Tx, card MemoryCard) (bool,
 	if card.UpdatedAtMs == 0 {
 		card.UpdatedAtMs = time.Now().UnixMilli()
 	}
+	var existingScope string
 	var existingBasis, existingUpdated, existingRev int64
 	err := tx.QueryRowContext(ctx,
-		`SELECT current_basis_seq, updated_at_ms, row_rev FROM memory_cards WHERE card_id = ?`, card.CardID).
-		Scan(&existingBasis, &existingUpdated, &existingRev)
+		`SELECT scope, current_basis_seq, updated_at_ms, row_rev FROM memory_cards WHERE card_id = ?`, card.CardID).
+		Scan(&existingScope, &existingBasis, &existingUpdated, &existingRev)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return false, err
 	}
 	if err == nil {
-		if existingBasis > 0 && card.CurrentBasisSeq > 0 {
-			if card.CurrentBasisSeq < existingBasis {
-				return false, nil
-			}
-		} else if card.UpdatedAtMs < existingUpdated {
+		if existingScope != "" && existingScope != card.Scope {
+			return false, fmt.Errorf("cross-scope card mutation denied for %s: %s -> %s", card.CardID, existingScope, card.Scope)
+		}
+		// Primary causal order: client/distiller timestamp; tie-breaker: monotonic NAS hub_seq.
+		if card.UpdatedAtMs < existingUpdated {
+			return false, nil
+		}
+		if card.UpdatedAtMs == existingUpdated && existingBasis > 0 && card.CurrentBasisSeq > 0 && card.CurrentBasisSeq < existingBasis {
 			return false, nil
 		}
 		newRev := existingRev + 1
@@ -314,10 +328,10 @@ func upsertMemoryCardTx(ctx context.Context, tx *sql.Tx, card MemoryCard) (bool,
 			SET scope = ?, kind = ?, status = ?, row_rev = ?, current_basis_seq = ?,
 			    title = ?, body_text = ?, keywords_json = ?, evidence_json = ?,
 			    pinned = ?, expires_at_ms = ?, updated_at_ms = ?
-			WHERE card_id = ?`,
+			WHERE card_id = ? AND scope = ?`,
 			card.Scope, card.Kind, card.Status, newRev, card.CurrentBasisSeq,
 			card.Title, card.BodyText, card.KeywordsJSON, card.EvidenceJSON,
-			card.Pinned, card.ExpiresAtMs, card.UpdatedAtMs, card.CardID)
+			card.Pinned, card.ExpiresAtMs, card.UpdatedAtMs, card.CardID, card.Scope)
 		if err != nil {
 			return false, err
 		}
@@ -334,7 +348,7 @@ func upsertMemoryCardTx(ctx context.Context, tx *sql.Tx, card MemoryCard) (bool,
 		}
 	}
 
-	// Keep FTS5 index synchronized with memory_cards (remove archived/withdrawn cards from FTS).
+	// Keep FTS5 index synchronized with memory_cards (remove archived/past/withdrawn cards from FTS).
 	if _, err := tx.ExecContext(ctx, `DELETE FROM memory_cards_fts WHERE card_id = ?`, card.CardID); err != nil {
 		return false, err
 	}
@@ -488,22 +502,38 @@ func (s *Service) TrimAckedRawEvents(ctx context.Context, cutoffMs int64) (int64
 }
 
 // applyLexiconFixTx merges Layer 3 manual ASR corrections into shared lexicon_entries.
-func applyLexiconFixTx(ctx context.Context, tx *sql.Tx, scope, payloadJSON string, nowMs int64) error {
+func applyLexiconFixTx(ctx context.Context, tx *sql.Tx, scope, payloadJSON string, nowMs int64) (bool, error) {
 	var p struct {
 		WrongTerm   string `json:"wrong_term"`
 		CorrectTerm string `json:"correct_term"`
 		PinyinNorm  string `json:"pinyin_norm"`
 	}
-	if err := json.Unmarshal([]byte(payloadJSON), &p); err != nil || p.CorrectTerm == "" || p.PinyinNorm == "" {
-		return nil
+	if err := json.Unmarshal([]byte(payloadJSON), &p); err != nil || p.CorrectTerm == "" {
+		return false, errSkipEventPayload
 	}
 	if scope == "" {
 		scope = "real:family"
 	}
-	aliases := []string{}
-	var existingAliases string
-	if err := tx.QueryRowContext(ctx, `SELECT wrong_aliases FROM lexicon_entries WHERE term = ?`, p.CorrectTerm).Scan(&existingAliases); err == nil {
-		_ = json.Unmarshal([]byte(existingAliases), &aliases)
+	var existingScope, rawAliases string
+	var boost float64
+	err := tx.QueryRowContext(ctx,
+		`SELECT scope, wrong_aliases, logit_boost FROM lexicon_entries WHERE term = ?`, p.CorrectTerm).
+		Scan(&existingScope, &rawAliases, &boost)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return false, err
+	}
+	if err == nil && existingScope != "" && existingScope != scope {
+		return false, fmt.Errorf("cross-scope lexicon_fix denied for %s: %s -> %s", p.CorrectTerm, existingScope, scope)
+	}
+	var aliases []string
+	if err == nil {
+		_ = json.Unmarshal([]byte(rawAliases), &aliases)
+		boost += 0.25
+		if boost > 3.5 {
+			boost = 3.5
+		}
+	} else {
+		boost = 2.2
 	}
 	if p.WrongTerm != "" && p.WrongTerm != p.CorrectTerm {
 		found := false
@@ -518,126 +548,210 @@ func applyLexiconFixTx(ctx context.Context, tx *sql.Tx, scope, payloadJSON strin
 		}
 	}
 	aliasesBytes, _ := json.Marshal(aliases)
-	_, err := tx.ExecContext(ctx, `
+	_, err = tx.ExecContext(ctx, `
 		INSERT INTO lexicon_entries(term, scope, category, pinyin_norm, wrong_aliases, logit_boost, hit_count, updated_at_ms)
-		VALUES (?, ?, 'custom', ?, ?, 2.2, 1, ?)
+		VALUES (?, ?, 'custom', ?, ?, ?, 1, ?)
 		ON CONFLICT(term) DO UPDATE SET
+			pinyin_norm = CASE WHEN excluded.pinyin_norm != '' THEN excluded.pinyin_norm ELSE lexicon_entries.pinyin_norm END,
 			wrong_aliases = excluded.wrong_aliases,
-			logit_boost = MIN(3.5, lexicon_entries.logit_boost + 0.25),
+			logit_boost = excluded.logit_boost,
 			hit_count = lexicon_entries.hit_count + 1,
-			updated_at_ms = excluded.updated_at_ms`,
-		p.CorrectTerm, scope, p.PinyinNorm, string(aliasesBytes), nowMs)
-	return err
+			updated_at_ms = MAX(lexicon_entries.updated_at_ms, excluded.updated_at_ms)
+		WHERE lexicon_entries.scope = excluded.scope`,
+		p.CorrectTerm, scope, p.PinyinNorm, string(aliasesBytes), boost, nowMs)
+	if err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
-func applyLexiconUpsertTx(ctx context.Context, tx *sql.Tx, scope, payloadJSON string, nowMs int64) error {
+func applyLexiconUpsertTx(ctx context.Context, tx *sql.Tx, scope, payloadJSON string, nowMs int64) (bool, error) {
 	var p struct {
-		Term         string   `json:"term"`
-		Scope        string   `json:"scope"`
-		Category     string   `json:"category"`
-		PinyinNorm   string   `json:"pinyin_norm"`
-		WrongAliases any      `json:"wrong_aliases"`
-		LogitBoost   float64  `json:"logit_boost"`
-		UpdatedAtMs  int64    `json:"updated_at_ms"`
+		Term         string          `json:"term"`
+		Category     string          `json:"category"`
+		PinyinNorm   string          `json:"pinyin_norm"`
+		WrongAliases json.RawMessage `json:"wrong_aliases"`
+		LogitBoost   float64         `json:"logit_boost"`
+		UpdatedAtMs  int64           `json:"updated_at_ms"`
 	}
 	if err := json.Unmarshal([]byte(payloadJSON), &p); err != nil || p.Term == "" || p.PinyinNorm == "" {
-		return errors.New("invalid lexicon_upsert payload")
-	}
-	if scope == "" {
-		scope = p.Scope
+		return false, errSkipEventPayload
 	}
 	if scope == "" {
 		scope = "real:family"
+	}
+	var existingScope string
+	if err := tx.QueryRowContext(ctx, `SELECT scope FROM lexicon_entries WHERE term = ?`, p.Term).Scan(&existingScope); err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return false, err
+	} else if err == nil && existingScope != "" && existingScope != scope {
+		return false, fmt.Errorf("cross-scope lexicon_upsert denied for %s: %s -> %s", p.Term, existingScope, scope)
 	}
 	cat := p.Category
 	if cat == "" {
 		cat = "custom"
 	}
+	aliasesJSON := "[]"
+	if len(p.WrongAliases) > 0 {
+		var arr []string
+		if json.Unmarshal(p.WrongAliases, &arr) == nil {
+			b, _ := json.Marshal(arr)
+			aliasesJSON = string(b)
+		} else {
+			var s string
+			if json.Unmarshal(p.WrongAliases, &s) == nil && s != "" {
+				aliasesJSON = s
+			}
+		}
+	}
 	boost := p.LogitBoost
 	if boost <= 0 {
 		boost = 2.0
-	}
-	aliasesJSON := "[]"
-	switch v := p.WrongAliases.(type) {
-	case string:
-		if strings.TrimSpace(v) != "" {
-			aliasesJSON = v
-		}
-	case []any:
-		if b, err := json.Marshal(v); err == nil {
-			aliasesJSON = string(b)
-		}
 	}
 	ts := p.UpdatedAtMs
 	if ts == 0 {
 		ts = nowMs
 	}
-	_, err := tx.ExecContext(ctx, `
+	res, err := tx.ExecContext(ctx, `
 		INSERT INTO lexicon_entries(term, scope, category, pinyin_norm, wrong_aliases, logit_boost, hit_count, updated_at_ms)
 		VALUES (?, ?, ?, ?, ?, ?, 1, ?)
 		ON CONFLICT(term) DO UPDATE SET
-			category = excluded.category,
-			pinyin_norm = excluded.pinyin_norm,
-			wrong_aliases = excluded.wrong_aliases,
+			category = CASE WHEN excluded.updated_at_ms >= lexicon_entries.updated_at_ms THEN excluded.category ELSE lexicon_entries.category END,
+			pinyin_norm = CASE WHEN excluded.updated_at_ms >= lexicon_entries.updated_at_ms THEN excluded.pinyin_norm ELSE lexicon_entries.pinyin_norm END,
+			wrong_aliases = CASE WHEN excluded.updated_at_ms >= lexicon_entries.updated_at_ms THEN excluded.wrong_aliases ELSE lexicon_entries.wrong_aliases END,
 			logit_boost = MAX(lexicon_entries.logit_boost, excluded.logit_boost),
 			hit_count = lexicon_entries.hit_count + 1,
-			updated_at_ms = MAX(lexicon_entries.updated_at_ms, excluded.updated_at_ms)`,
+			updated_at_ms = MAX(lexicon_entries.updated_at_ms, excluded.updated_at_ms)
+		WHERE lexicon_entries.scope = excluded.scope`,
 		p.Term, scope, cat, p.PinyinNorm, aliasesJSON, boost, ts)
-	return err
+	if err != nil {
+		return false, err
+	}
+	n, _ := res.RowsAffected()
+	return n > 0, nil
 }
 
-func applyCardUpsertTx(ctx context.Context, tx *sql.Tx, _ *storage.Store, scope, payloadJSON string, hubSeq, nowMs int64) error {
-	var c MemoryCard
-	if err := json.Unmarshal([]byte(payloadJSON), &c); err != nil || c.CardID == "" {
-		return errors.New("invalid card_upsert payload")
+func applyCardUpsertTx(ctx context.Context, tx *sql.Tx, scope, payloadJSON string, hubSeq, nowMs int64) (bool, error) {
+	var raw struct {
+		CardID       string          `json:"card_id"`
+		Kind         string          `json:"kind"`
+		Status       string          `json:"status"`
+		Title        string          `json:"title"`
+		BodyText     string          `json:"body_text"`
+		KeywordsJSON string          `json:"keywords_json"`
+		Keywords     []string        `json:"keywords"`
+		EvidenceJSON string          `json:"evidence_json"`
+		Evidence     json.RawMessage `json:"evidence"`
+		Pinned       any             `json:"pinned"`
+		ExpiresAtMs  *int64          `json:"expires_at_ms"`
+		UpdatedAtMs  int64           `json:"updated_at_ms"`
 	}
-	if scope != "" {
-		c.Scope = scope
+	if err := json.Unmarshal([]byte(payloadJSON), &raw); err != nil || raw.CardID == "" {
+		return false, errSkipEventPayload
 	}
-	if c.Scope == "" {
-		c.Scope = "real:family"
+	effScope := scope
+	if effScope == "" {
+		effScope = "real:family"
 	}
-	if c.Kind == "" {
-		c.Kind = "fact"
+	kind := raw.Kind
+	if kind == "" {
+		kind = "fact"
 	}
-	if c.KeywordsJSON == "" {
-		c.KeywordsJSON = "[]"
+	kwJSON := raw.KeywordsJSON
+	if kwJSON == "" {
+		if len(raw.Keywords) > 0 {
+			b, _ := json.Marshal(raw.Keywords)
+			kwJSON = string(b)
+		} else {
+			kwJSON = "[]"
+		}
 	}
-	if c.EvidenceJSON == "" {
-		c.EvidenceJSON = "[]"
+	evJSON := raw.EvidenceJSON
+	if evJSON == "" {
+		if len(raw.Evidence) > 0 && string(raw.Evidence) != "null" {
+			evJSON = string(raw.Evidence)
+		} else {
+			evJSON = "[]"
+		}
 	}
-	if c.UpdatedAtMs == 0 {
-		c.UpdatedAtMs = nowMs
+	pinned := 0
+	switch v := raw.Pinned.(type) {
+	case bool:
+		if v {
+			pinned = 1
+		}
+	case float64:
+		if v != 0 {
+			pinned = 1
+		}
 	}
-	c.CurrentBasisSeq = hubSeq
-	_, err := upsertMemoryCardTx(ctx, tx, c)
-	return err
+	ts := raw.UpdatedAtMs
+	if ts == 0 {
+		ts = nowMs
+	}
+	return upsertMemoryCardTx(ctx, tx, MemoryCard{
+		CardID:          raw.CardID,
+		Scope:           effScope,
+		Kind:            kind,
+		Status:          raw.Status,
+		CurrentBasisSeq: hubSeq,
+		Title:           raw.Title,
+		BodyText:        raw.BodyText,
+		KeywordsJSON:    kwJSON,
+		EvidenceJSON:    evJSON,
+		Pinned:          pinned,
+		ExpiresAtMs:     raw.ExpiresAtMs,
+		UpdatedAtMs:     ts,
+	})
 }
 
-func applyCardDeleteTx(ctx context.Context, tx *sql.Tx, scope, payloadJSON string, hubSeq, nowMs int64) error {
+func applyCardDeleteTx(ctx context.Context, tx *sql.Tx, scope, payloadJSON string, hubSeq, nowMs int64) (bool, error) {
 	var p struct {
 		CardID      string `json:"card_id"`
 		UpdatedAtMs int64  `json:"updated_at_ms"`
 	}
 	if err := json.Unmarshal([]byte(payloadJSON), &p); err != nil || p.CardID == "" {
-		return errors.New("invalid card_delete payload")
+		return false, errSkipEventPayload
 	}
 	ts := p.UpdatedAtMs
 	if ts == 0 {
 		ts = nowMs
 	}
-	if _, err := tx.ExecContext(ctx, `
+	var existingScope string
+	var existingUpdated int64
+	err := tx.QueryRowContext(ctx,
+		`SELECT scope, updated_at_ms FROM memory_cards WHERE card_id = ?`, p.CardID).
+		Scan(&existingScope, &existingUpdated)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if scope != "" && existingScope != scope {
+		return false, fmt.Errorf("cross-scope card_delete denied for %s: %s vs %s", p.CardID, existingScope, scope)
+	}
+	if ts < existingUpdated {
+		return false, nil
+	}
+	res, err := tx.ExecContext(ctx, `
 		UPDATE memory_cards
 		SET status = 'archived', row_rev = row_rev + 1, current_basis_seq = ?, updated_at_ms = ?
-		WHERE card_id = ? AND (? = '' OR scope = ?)`,
-		hubSeq, ts, p.CardID, scope, scope); err != nil {
-		return err
+		WHERE card_id = ? AND scope = ?`,
+		hubSeq, ts, p.CardID, existingScope)
+	if err != nil {
+		return false, err
 	}
-	_, err := tx.ExecContext(ctx, `DELETE FROM memory_cards_fts WHERE card_id = ?`, p.CardID)
-	return err
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return false, nil
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM memory_cards_fts WHERE card_id = ?`, p.CardID); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
-func applyFaceAnchorUpsertTx(ctx context.Context, tx *sql.Tx, payloadJSON string, nowMs int64) error {
+func applyFaceAnchorUpsertTx(ctx context.Context, tx *sql.Tx, payloadJSON string, nowMs int64) (bool, error) {
 	var p struct {
 		AnchorID        string  `json:"anchor_id"`
 		PersonID        string  `json:"person_id"`
@@ -645,18 +759,24 @@ func applyFaceAnchorUpsertTx(ctx context.Context, tx *sql.Tx, payloadJSON string
 		AgeStageTag     *string `json:"age_stage_tag,omitempty"`
 		EmbeddingF32B64 string  `json:"embedding_f32_b64"`
 		CreatedAtMs     int64   `json:"created_at_ms"`
-		Active          int     `json:"active"`
+		Active          *int    `json:"active"`
 	}
 	if err := json.Unmarshal([]byte(payloadJSON), &p); err != nil || p.AnchorID == "" || p.PersonID == "" {
-		return errors.New("invalid face_anchor_upsert payload")
+		return false, errSkipEventPayload
 	}
 	raw, err := base64.StdEncoding.DecodeString(p.EmbeddingF32B64)
 	if err != nil || len(raw) != 512*4 {
-		return errors.New("invalid face_anchor embedding_f32_b64")
+		return false, errSkipEventPayload
 	}
 	ts := p.CreatedAtMs
 	if ts == 0 {
 		ts = nowMs
+	}
+	active := 1
+	if p.Active != nil {
+		if *p.Active == 0 {
+			active = 0
+		}
 	}
 	_, err = tx.ExecContext(ctx, `
 		INSERT INTO face_anchors(anchor_id, person_id, display_name, age_stage_tag, embedding_f32, created_at_ms, active)
@@ -666,6 +786,10 @@ func applyFaceAnchorUpsertTx(ctx context.Context, tx *sql.Tx, payloadJSON string
 			age_stage_tag = excluded.age_stage_tag,
 			embedding_f32 = excluded.embedding_f32,
 			active = excluded.active`,
-		p.AnchorID, p.PersonID, p.DisplayName, p.AgeStageTag, raw, ts, p.Active)
-	return err
+		p.AnchorID, p.PersonID, p.DisplayName, p.AgeStageTag, raw, ts, active)
+	if err != nil {
+		return false, err
+	}
+	return true, nil
 }
+

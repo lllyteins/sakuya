@@ -137,8 +137,10 @@ class _FamilyPocketPageState extends ConsumerState<FamilyPocketPage> {
     );
     final title = titleCtrl.text.trim();
     final summary = summaryCtrl.text.trim();
-    titleCtrl.dispose();
-    summaryCtrl.dispose();
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      titleCtrl.dispose();
+      summaryCtrl.dispose();
+    });
     if (confirmed != true || title.isEmpty || summary.isEmpty || !mounted) return;
     final preset = ref.read(familyDevicePresetProvider);
     final scope = preset.scopes.contains('real:family') ? 'real:family' : preset.scopes.first;
@@ -192,8 +194,10 @@ class _FamilyPocketPageState extends ConsumerState<FamilyPocketPage> {
         .map((s) => s.trim())
         .where((s) => s.isNotEmpty)
         .toList();
-    canonicalCtrl.dispose();
-    aliasesCtrl.dispose();
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      canonicalCtrl.dispose();
+      aliasesCtrl.dispose();
+    });
     if (confirmed != true || canonical.isEmpty || !mounted) return;
     final preset = ref.read(familyDevicePresetProvider);
     final scope = preset.scopes.contains('real:family') ? 'real:family' : preset.scopes.first;
@@ -419,7 +423,7 @@ class _FamilyPocketPageState extends ConsumerState<FamilyPocketPage> {
                 builder: (context) {
                   final status = downloads[modelId];
                   final downloading = status?.status == FamilyModelDownloadStatus.downloading;
-                  final verified = hasVerifiedMlxModel(storageRoot, modelId);
+                  final verified = !downloading && hasVerifiedMlxModel(storageRoot, modelId);
                   return SettingsTile(
                     key: ValueKey('family-model-$modelId'),
                     icon: AppIcons.fetchModels,

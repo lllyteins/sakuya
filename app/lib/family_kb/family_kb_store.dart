@@ -457,6 +457,54 @@ class FamilyKbStore {
     );
   }
 
+  /// Standalone write-through for family face anchors (`real:family` scope):
+  /// writes locally to `face_anchors` and appends `face_anchor_upsert` for late-binding NAS sync.
+  void saveLocalFaceAnchor({
+    required String deviceId,
+    required String anchorId,
+    required String personId,
+    required String displayName,
+    String? ageStageTag,
+    required List<int> embeddingF32Bytes,
+    bool active = true,
+    int? nowMs,
+  }) {
+    final ts = nowMs ?? DateTime.now().millisecondsSinceEpoch;
+    _db.execute('BEGIN IMMEDIATE');
+    try {
+      upsertFaceAnchor(
+        anchorId: anchorId,
+        personId: personId,
+        displayName: displayName,
+        ageStageTag: ageStageTag,
+        embeddingF32: embeddingF32Bytes,
+        createdAtMs: ts,
+        active: active ? 1 : 0,
+      );
+      appendRawEvent(
+        deviceId: deviceId,
+        eventId: 'faceup_${anchorId}_${ts}_${_randHex(4)}',
+        scope: 'real:family',
+        kind: 'face_anchor_upsert',
+        payload: {
+          'anchor_id': anchorId,
+          'person_id': personId,
+          'display_name': displayName,
+          if (ageStageTag != null) 'age_stage_tag': ageStageTag,
+          'embedding_f32_b64': base64Encode(embeddingF32Bytes),
+          'created_at_ms': ts,
+          'active': active ? 1 : 0,
+        },
+        createdAtMs: ts,
+        localDistilled: true,
+      );
+      _db.execute('COMMIT');
+    } catch (_) {
+      _db.execute('ROLLBACK');
+      rethrow;
+    }
+  }
+
   void upsertMcpTool({
     required String toolName,
     required String serverId,

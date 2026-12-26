@@ -1,4 +1,4 @@
-# 家庭端云协同 AI 助手 & 酒馆多模态系统 — 终版可执行工程规范（v2.0 Master Spec）
+# 家庭端云协同 AI 助手 & 酒馆多模态系统 — 终版可执行工程规范（v3.0 Standalone-First Master Spec）
 
 > [!IMPORTANT]
 > **给执行本方案的 Remote AGY Session 的顶层指令**：
@@ -54,7 +54,7 @@
 2. **核心防 OOM 铁律 —— 预编码多情绪 `.voicepack` 特征包**：
    * 在 8GB iPhone 上，若一边驻留 4B 主脑一边调用 `Qwen3-TTS` 参考音频编码器实时编码 `.wav`，瞬时计算图尖峰会触发 Jetsam 闪退。
    * **标准流程**：每个角色卡准备 **5 段各 3.5 ~ 4.5 秒（严禁 >5 秒）**、24kHz 单声道无伴奏干音：`neutral`、`gentle_whisper`、`cheerful`、`teasing`、`emotional`。在 Mac 的 `bakery/encode_voicepack.py` 上预编码打包为 `.voicepack` 同步至 NAS SSD 热区与手机。手机运行时**跳过音频编码器**，直接加载 `.voicepack` 条件张量流式解码。
-   * **手机端低频现场录音保护流程**：点击现场录 4 秒造音色时，`MlxSlotManager` **先卸载当前主脑并 `MLX.GPU.clearCache()`** → 编码落盘 `.voicepack` → 恢复主脑。
+   * **手机端低频现场录音保护流程**：点击现场录 4 秒造音色时，`MlxSlotManager` **先卸载当前主脑并 `MLX.Memory.clearCache()`** → 编码落盘 `.voicepack` → 恢复主脑。
 3. **酒馆与有声助手动态情绪路由**：
    * 在角色 Prompt 中约定段首输出隐藏情绪头 `[emo:teasing]`（或 `CustomVoice` 模式 `[emo:teasing | style:语速稍快，尾音轻笑]`），UI 渲染与历史文本必须调用 `stripEmotionDirective()` 自动剥离该标签。
    * 复用并增强 `app/lib/speech/read_aloud.dart`：先经 `parseEmotionDirective()` 与 `speakable()` 清洗，**首片满 8 个汉字且遇分句标点（`，。！？…`）立即送入 `MlxChannel.speakTtsChunk` 流式合成**（不可用 `ttsLoaded` 作为首次调用门控，须传 `voicepackPath`），后续按 100~150 字分片。
@@ -102,7 +102,7 @@
 #### 优化 5：`FLUX.2 [klein] 4B` 剪枝瘦身 + 三段串行驻留 + Tiled VAE
 * 在 Mac `family-bakery` 预处理阶段，将 `FLUX.2 [klein] 4B` 所用的 36 层 `Qwen3-4B` 文本编码器**直接剪去第 28~36 层及 `lm_head`**（因 FLUX.2 仅提取第 `9, 18, 27` 三层拼接为 `2560 × 3 = 7680` 维特征，剪枝后编码器从 ~2.3GB 降至 **~1.5GB**，精度 100% 零损）。
 * 触发 `HEADER-V1`（`〔生成图像 · 1:1 · 1 张 · FLUX.2-klein〕`）或酒馆内嵌画图指令时，`MlxSlotManager` 执行严格串行流水线：
-  1) 保存当前聊天 `PromptCache` 元数据并卸载聊天 LLM → `MLX.GPU.clearCache()`；
+  1) 保存当前聊天 `PromptCache` 元数据并卸载聊天 LLM → `MLX.Memory.clearCache()`；
   2) 加载 `1.5GB` 剪枝版文本编码器算完 Prompt Embedding（几 MB）→ 立即销毁并清缓存；
   3) 设置 `MLX.Memory.cacheLimit = 32 * 1024 * 1024`，加载 `2.3GB` 4-bit DiT 跑完 **4 步去噪**（每步间隙检查原子 `isGpuExecutionAllowed` 与 `scenePhase == .active`，在 `willResignActive` 即刻中断并同步 `MLX.Stream.synchronize()` 排空防 Metal 后台崩溃）→ 立即销毁 DiT 并清缓存；
   4) 加载 VAE 执行 **`512×512` Tiled 分块解码**输出原图 → 恢复聊天主脑。全程峰值内存死锁在 `< 2.9 GB`。
@@ -185,7 +185,7 @@ family-assistant/                  # Fork 自 ccch1mneyyy/dsh-go 并私有化改
 
 * **MethodChannel (`dsh/mlx`) 核心方法**：
   * `getStatus() -> {loopbackPort: Int, loopbackToken: String, activeBrainSlot: "none"|"qwen35_4b"|"gemma4_e2b"|"flux2_klein", asrLoaded: Bool, ttsLoaded: Bool, memoryFootprintMb: Int, thermalLevel: String, safeModeTripped: String?}`
-  * `switchBrainSlot({slot: String, modelPath: String?}) -> {ok: Bool, loadMs: Int}`（内部自动完成旧槽位释放、`MLX.GPU.clearCache()`、`loading_guard` 写入与清除）
+  * `switchBrainSlot({slot: String, modelPath: String?}) -> {ok: Bool, loadMs: Int}`（内部自动完成旧槽位释放、`MLX.Memory.clearCache()`、`loading_guard` 写入与清除）
   * `startQuickVoiceCapture({hotwords: [String], contextPrompt: String, silentFeedback: Bool}) -> {captureId: String}`
   * `stopQuickVoiceCapture({captureId: String}) -> {transcript: String, pinyinCandidates: [[String: String]], durationMs: Int}`
   * `speakTtsChunk({utteranceId: String, text: String, voicepackPath: String?, emotion: String, styleInstruction: String?, preferSystemFallback: Bool}) -> {ok: Bool}`
@@ -350,7 +350,7 @@ CREATE TABLE IF NOT EXISTS sync_cursors (
 ### 6.2 家里 Mac 端 `bakery/` 离线烘焙脚本规范
 1. **`wechat_coldstart.py`（微信 4.x 历史冷启动）**：用户将 iPhone 微信关键聊天（夫妻私聊、家庭群）迁移至 Mac 微信并使用本地解密工具（如 `chatlog`）导出 JSON 后，本脚本自动过滤表情占位符/水话，按「自然日 + 30 分钟静默分段」调用 DeepSeek API 提纯出初始 `family_facts`、`family_episodes` 与 `family_lexicon`，一键推送导入 NAS `family-hub`。
 2. **`encode_voicepack.py`**：输入一个包含 5 段 `≤ 4.5s` 干音 `.wav` 的文件夹，调用 Mac MLX 跑 `Qwen3-TTS-12Hz-0.6B` 编码器生成 `.voicepack` 目录并上传至 NAS 分发库。
-3. **`prune_flux2_klein.py`**：读取 `FLUX.2-klein-4B` 官方权重，剥离 `Qwen3-4B` Text Encoder 第 28~36 层及 `lm_head`，输出 4-bit MLX 格式权重包推送至 NAS `/family_ai/models/flux2-klein-4b-pruned-4bit/`。
+3. **`prune_flux2_klein.py`**（可选 Mac 烘焙 NAS 覆盖包）：读取 `FLUX.2-klein-4B` 官方权重，剥离 `Qwen3-4B` Text Encoder 第 28~36 层及 `lm_head`，输出 4-bit MLX 格式权重包推送至 NAS `/family_ai/models/flux2-klein-4b-pruned-4bit/`；独立手机端默认直接从公网拉取 `mlx-community/FLUX.2-klein-4B-4bit`。
 4. **`extract_face_anchors.py`**：输入爸妈及宝宝近期清晰照片，用 `InsightFace` 提取归一化 512 维向量上传至 NAS `face_anchors` 表。
 
 ---
@@ -467,7 +467,7 @@ mcp_upstreams:
 ### Phase 2：iOS 原生 MLX 核心（8GB 槽位管理 + 回环服务 + Action Button 语音与三层上下文 ASR）
 * **任务**：
   1. 在 `app/ios/Runner` 通过 Swift Package Manager 接入 `mlx-swift`、`mlx-swift-lm` 与 `mlx-audio-swift`。
-  2. 实现 `MlxSlotManager.swift`（互斥主脑加载卸载、`MLX.Memory.cacheLimit` 管控、退后台 30s 自动卸模与前台在途任务即时取消、`loading_guard` 崩溃熔断器）与 `MlxLoopbackServer.swift`（`127.0.0.1` OpenAI/Anthropic 流式接口 + 静态前缀 `PromptCache` 锚定复用 + n-gram 复读截断）。
+  2. 实现 `MlxSlotManager.swift`（互斥主脑加载卸载、`MLX.Memory.cacheLimit` 管控、退后台 25s 自动卸模与前台在途任务即时取消、`loading_guard` 崩溃熔断器）与 `MlxLoopbackServer.swift`（`127.0.0.1` OpenAI/Anthropic 流式接口 + 静态前缀 `PromptCache` 锚定复用 + n-gram 复读截断）。
   3. 实现 `RingAudioBuffer.swift`、`QuickCaptureIntent`（Action Button `<150ms` 抢先录音掩盖模型加载 + 夜间静音双震动回执）及 `MlxAsrEngine.swift`（`Silero VAD` + `Qwen3-ASR-0.6B` + System Prompt 注入 + 解码期 Token-ID Trie 实时偏置）。
   4. 注册 `dsh/mlx` 通道并更新 `tooling/ios/CHANNEL_COVERAGE.md`。
 * **验收门禁**：`python3 -B tooling/ios/test-channel-contract.py` 通过；Swift XCTest 验证槽位互斥切换内存不叠加、`loading_guard` 熔断生效、Trie 热词偏置对新词即时命中。

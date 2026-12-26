@@ -88,6 +88,7 @@ func TestOldBasisSeqAntiOverwrite(t *testing.T) {
 		BodyText:        "Switched to S size",
 		KeywordsJSON:    `["diaper","S"]`,
 		EvidenceJSON:    `[{"event_id":"e100","quote":"Switched to S size","said_at_ms":1000}]`,
+		UpdatedAtMs:     1000,
 	})
 	if err != nil || !applied {
 		t.Fatalf("expected initial upsert applied=true, err=%v", err)
@@ -104,6 +105,7 @@ func TestOldBasisSeqAntiOverwrite(t *testing.T) {
 		BodyText:        "Still NB size",
 		KeywordsJSON:    `["diaper","NB"]`,
 		EvidenceJSON:    `[{"event_id":"e42","quote":"Still NB size","said_at_ms":500}]`,
+		UpdatedAtMs:     1000,
 	})
 	if err != nil {
 		t.Fatalf("unexpected err: %v", err)
@@ -367,4 +369,61 @@ func TestLateBindingPushMaterializesStandaloneEvents(t *testing.T) {
 		t.Fatalf("expected materialized face anchor 糯米, got %+v", pull.FaceAnchors)
 	}
 }
+
+func TestLateOfflineEditDoesNotOverwriteNewerTimestampAndCrossScopeDenied(t *testing.T) {
+	store, svc := openTestService(t)
+	ctx := context.Background()
+
+	// 1. Wife pushes newer edit (t=2000) first -> hub_seq=1.
+	if _, err := svc.Push(ctx, syncfeed.PushRequest{
+		DeviceID: "dev_wife",
+		Events: []syncfeed.RawEvent{{
+			DeviceID: "dev_wife", Seq: 1, EventID: "w-card-1", Scope: "real:family", Kind: "card_upsert",
+			PayloadJSON: `{"card_id":"card-shared","title":"Formula","body_text":"Stage 2","updated_at_ms":2000}`,
+			CreatedAtMs: 2000,
+		}},
+	}); err != nil {
+		t.Fatalf("wife push: %v", err)
+	}
+
+	// 2. Husband pushes older offline edit (t=1000) later -> hub_seq=2; must NOT overwrite t=2000.
+	if _, err := svc.Push(ctx, syncfeed.PushRequest{
+		DeviceID: "dev_husband",
+		Events: []syncfeed.RawEvent{{
+			DeviceID: "dev_husband", Seq: 1, EventID: "h-card-1", Scope: "real:family", Kind: "card_upsert",
+			PayloadJSON: `{"card_id":"card-shared","title":"Formula","body_text":"Stage 1","updated_at_ms":1000}`,
+			CreatedAtMs: 1000,
+		}},
+	}); err != nil {
+		t.Fatalf("husband stale push: %v", err)
+	}
+
+	pull, err := svc.Pull(ctx, 0, []string{"real:family"})
+	if err != nil || len(pull.MemoryCards) != 1 || pull.MemoryCards[0].BodyText != "Stage 2" {
+		t.Fatalf("stale higher-hub_seq event overwrote newer timestamp: %+v err=%v", pull.MemoryCards, err)
+	}
+
+	// 3. Cross-scope card_upsert or card_delete against a private card must fail and preserve FTS5.
+	if _, err := svc.UpsertMemoryCard(ctx, syncfeed.MemoryCard{
+		CardID: "card-husband-secret", Scope: "real:husband", Kind: "fact", Status: "current",
+		Title: "Gift", BodyText: "Surprise necklace", KeywordsJSON: "[]", EvidenceJSON: "[]", UpdatedAtMs: 3000,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.Push(ctx, syncfeed.PushRequest{
+		DeviceID: "dev_wife",
+		Events: []syncfeed.RawEvent{{
+			DeviceID: "dev_wife", Seq: 2, EventID: "w-hijack", Scope: "real:wife", Kind: "card_delete",
+			PayloadJSON: `{"card_id":"card-husband-secret","updated_at_ms":4000}`, CreatedAtMs: 4000,
+		}},
+	}); err == nil {
+		t.Fatalf("expected cross-scope card_delete to fail")
+	}
+	var ftsCount int
+	_ = store.DB.QueryRow(`SELECT COUNT(*) FROM memory_cards_fts WHERE card_id = 'card-husband-secret'`).Scan(&ftsCount)
+	if ftsCount != 1 {
+		t.Fatalf("expected FTS5 entry preserved after rejected cross-scope delete, got %d", ftsCount)
+	}
+}
+
 

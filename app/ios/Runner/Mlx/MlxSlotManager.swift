@@ -201,13 +201,13 @@ final class MlxSlotManager {
   private func setCacheLimitLocked(_ bytes: Int) {
     cacheLimitBytes = bytes
     #if canImport(MLX)
-    MLX.GPU.set(cacheLimit: bytes)
+    MLX.Memory.cacheLimit = bytes
     #endif
   }
 
   private func clearGpuCacheLocked() {
     #if canImport(MLX)
-    MLX.GPU.clearCache()
+    MLX.Memory.clearCache()
     #endif
   }
 

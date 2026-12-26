@@ -14,6 +14,7 @@ class MlxStatus {
     required this.thermalLevel,
     this.safeModeTripped,
     this.inferenceWired = false,
+    this.ttsWired = false,
   });
 
   final int loopbackPort;
@@ -29,6 +30,10 @@ class MlxStatus {
   /// until Phase Next wires MLXLLM/MLXVLM; callers must keep cloud fallback.
   final bool inferenceWired;
 
+  /// Whether native MLXAudioTTS synthesis is wired. False until Phase Next so
+  /// ReadAloudController falls through to configured `speechOutFor(...)`.
+  final bool ttsWired;
+
   String get loopbackBaseUrl => 'http://127.0.0.1:$loopbackPort';
 
   factory MlxStatus.fromMap(Map<Object?, Object?> map) {
@@ -42,6 +47,7 @@ class MlxStatus {
       thermalLevel: (map['thermalLevel'] as String?) ?? 'unknown',
       safeModeTripped: map['safeModeTripped'] as String?,
       inferenceWired: (map['inferenceWired'] as bool?) ?? false,
+      ttsWired: (map['ttsWired'] as bool?) ?? false,
     );
   }
 }

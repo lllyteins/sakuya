@@ -89,6 +89,7 @@ final class MlxChannel: NSObject, FlutterStreamHandler {
           "memoryFootprintMb": MlxSlotManager.shared.currentFootprintMb(),
           "thermalLevel": thermal,
           "inferenceWired": MlxLoopbackServer.inferenceWired,
+          "ttsWired": MlxTtsEngine.ttsWired,
         ]
         if let tripped = MlxSlotManager.shared.safeModeTripped {
           payload["safeModeTripped"] = tripped

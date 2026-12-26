@@ -136,8 +136,9 @@ class ReadAloudController extends Notifier<ReadAloudState> {
     final run = ++_run;
     final mlx = await MlxChannel.getStatus();
     if (run != _run || !ref.mounted) return;
-    // Do not gate on mlx.ttsLoaded (chicken-and-egg deadlock, P1-3): route whenever MLX bridge is live.
-    if (mlx != null && mlx.loopbackPort > 0 && mlx.safeModeTripped != 'qwen3_tts') {
+    // Gate on mlx.ttsWired (mirrors inferenceWired) so iOS falls through to configured
+    // speechOutFor(...) instead of hitting an unwired .voicepack stub.
+    if (mlx != null && mlx.ttsWired && mlx.loopbackPort > 0 && mlx.safeModeTripped != 'qwen3_tts') {
       final preferSystem = mlx.thermalLevel == 'serious' || mlx.thermalLevel == 'critical';
       final voicepackPath = ref.read(mlxVoicepackPathProvider);
       final chunks = chunkForStreamingTts(text);
@@ -145,14 +146,26 @@ class ReadAloudController extends Notifier<ReadAloudState> {
         state = const ReadAloudState();
         return;
       }
-      final lastUtteranceId = '${messageId}_${chunks.length - 1}';
+      var enqueueFinished = false;
+      String? lastAcceptedUtteranceId;
+      final completedUtteranceIds = <String>{};
       final done = Completer<void>();
       final sub = MlxChannel.events.listen((event) {
         if (event['type'] != 'tts_progress') return;
         final phase = event['state'];
-        if (phase != 'done' && phase != 'interrupted_route_change') return;
+        if (phase == 'interrupted_route_change') {
+          // Any chunk interrupted by headphone disconnect stops the whole reply immediately.
+          if (!done.isCompleted) done.complete();
+          return;
+        }
+        if (phase != 'done') return;
         final utteranceId = event['utteranceId'] as String?;
-        if (utteranceId != null && utteranceId != lastUtteranceId) return;
+        if (utteranceId != null) {
+          completedUtteranceIds.add(utteranceId);
+          if (!enqueueFinished || utteranceId != lastAcceptedUtteranceId) return;
+        } else if (!enqueueFinished) {
+          return;
+        }
         if (!done.isCompleted) done.complete();
       }, onError: (Object _) {});
       _mlxDone = done;
@@ -160,19 +173,23 @@ class ReadAloudController extends Notifier<ReadAloudState> {
       state = ReadAloudState(id: messageId, phase: ReadAloudPhase.playing);
       try {
         for (var i = 0; i < chunks.length; i++) {
-          if (run != _run || !ref.mounted) {
+          if (run != _run || !ref.mounted || done.isCompleted) {
             _clearMlx(sub, done);
+            if (run == _run && ref.mounted) state = const ReadAloudState();
             return;
           }
-          await MlxChannel.speakTtsChunk(
-            utteranceId: '${messageId}_$i',
+          final uid = '${messageId}_$i';
+          final accepted = await MlxChannel.speakTtsChunk(
+            utteranceId: uid,
             text: chunks[i],
             voicepackPath: voicepackPath,
             emotion: directive.emotion,
             styleInstruction: directive.styleInstruction,
             preferSystemFallback: preferSystem,
           );
+          if (accepted) lastAcceptedUtteranceId = uid;
         }
+        enqueueFinished = true;
       } catch (error) {
         if (run == _run && ref.mounted) {
           _clearMlx(sub, done);
@@ -185,9 +202,12 @@ class ReadAloudController extends Notifier<ReadAloudState> {
         _clearMlx(sub, done);
         return;
       }
-      // The native TTS call only enqueues speech; wait for `tts_progress` done
-      // or route-change interruption before hiding the playing indicator.
-      await done.future;
+      // Only wait if at least one chunk was accepted and its `done` hasn't already arrived.
+      if (lastAcceptedUtteranceId != null &&
+          !done.isCompleted &&
+          !completedUtteranceIds.contains(lastAcceptedUtteranceId)) {
+        await done.future;
+      }
       if (run != _run || !ref.mounted) {
         _clearMlx(sub, done);
         return;

@@ -25,13 +25,14 @@ import 'links/page_links.dart' show registerPageLink, tavernPageLink;
 import 'runtime/local_paths.dart';
 import 'speech/read_aloud.dart' show mlxVoicepackPathProvider;
 import 'state/agent_backend_state.dart' show AgentBackendChoiceController;
+import 'state/app_mode_state.dart' show AppMode;
 import 'state/hosts_state.dart' show HostRef;
 import 'state/locale_state.dart';
 import 'ui/common/third_party_licenses.dart';
 import 'ui/fx/metal/metal_shader.dart';
 import 'ui/fx/waves/distortion_wave.dart';
+import 'ui/modes/mode_switch.dart' show appModePage;
 import 'ui/settings/font_licenses.dart';
-import 'ui/tavern/tavern_home_page.dart';
 import 'ui/theme/theme.dart';
 
 Future<void> main([List<String> args = const []]) => runWithFrameProbe(() => _startApp(args));
@@ -77,8 +78,8 @@ Future<void> _startApp([List<String> args = const []]) async {
   unawaited(Feel.load(deferRest: true));
   registerThirdPartyLicenses();
   registerFontLicenses();
-  // dshgo://open/tavern: the page lives in ui/, which links/ does not import.
-  registerPageLink(tavernPageLink, () => const TavernHomePage());
+  // dshgo://open/tavern: use appModePage so _ModePageTracker updates currentAppModeProvider for MlxSlotArbiter.
+  registerPageLink(tavernPageLink, () => appModePage(AppMode.tavern));
   // Edge-to-edge with transparent system bars; pages refine the icon brightness
   // through AnnotatedRegion(dshSystemOverlay(...)).
   if (isDesktop) {

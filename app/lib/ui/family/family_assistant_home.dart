@@ -12,7 +12,7 @@ import 'package:http/http.dart' as http;
 
 import '../../companion/companion_family_tools.dart';
 import '../../companion/companion_light.dart';
-import '../../companion/companion_mind.dart';
+import '../../family_kb/deepseek_delegate.dart';
 import '../../family_kb/family_cloud_permissions.dart';
 import '../../family_kb/family_model_download.dart';
 import '../../family_kb/family_providers.dart';
@@ -37,6 +37,7 @@ class _FeedEntry {
     this.badge,
     this.cardId,
     this.cardScope,
+    this.delegateQuery,
   });
 
   final String id;
@@ -45,6 +46,7 @@ class _FeedEntry {
   final String? badge;
   final String? cardId;
   final String? cardScope;
+  final String? delegateQuery;
 }
 
 class FamilyAssistantHome extends ConsumerStatefulWidget {
@@ -230,15 +232,14 @@ class _FamilyAssistantHomeState extends ConsumerState<FamilyAssistantHome> {
       if (activeMind.provider == 'mlx_local' && mlxStatus?.thermalLevel == 'critical') {
         activeMind = null;
       }
-    } else if (cloudPerms.allowDelegate && settings.apiKey.trim().isNotEmpty) {
-      // R2: Storing a DeepSeek API key never silently routes everyday chat to the cloud;
-      // explicit cloud delegation permission must be enabled.
-      activeMind = CompanionMind.deepseek(apiKey: settings.apiKey.trim());
     }
 
     if (activeMind == null) {
-      // Keep draft intact and explain honest next steps without pretending cloud is active.
-      final hasKeyButDenied = localMind == null && !cloudPerms.allowDelegate && settings.apiKey.trim().isNotEmpty;
+      // R2.1: Normal send NEVER routes everyday chat or private KB recall to the cloud
+      // when localMind is unavailable (no weights, loading, or evicted after critical thermal).
+      // Keep draft intact and offer an explicit one-off minimal-input delegation button when authorized.
+      final canDelegateOnce = cloudPerms.allowDelegate && settings.apiKey.trim().isNotEmpty;
+      final hasKeyButDenied = !cloudPerms.allowDelegate && settings.apiKey.trim().isNotEmpty;
       setState(() {
         _feed.add(_FeedEntry(
           id: 'sys_${DateTime.now().millisecondsSinceEpoch}',
@@ -248,16 +249,22 @@ class _FamilyAssistantHomeState extends ConsumerState<FamilyAssistantHome> {
                   '机身过热已暂停端侧推理。你可以点「记一笔」或「查记录」，或在设置中开启温控云端回退。',
                   'Device is too warm for on-device inference. You can still Save Note / Search, or allow thermal cloud fallback in settings.',
                 )
-              : hasKeyButDenied
+              : canDelegateOnce
                   ? _t(
-                      '端侧 Qwen3.5-4B 尚未就绪，且云端 DeepSeek 委派已关闭（不自动上传）。你可以点「记一笔」/「查记录」，或在「模型与知识库」中下载本机模型或开启云端委派。',
-                      'On-device Qwen3.5-4B is not ready and cloud delegation is off. Use Save Note / Search, or enable cloud delegation in Models & KB.',
+                      '端侧 Qwen3.5-4B 尚未就绪。普通发送不会自动上传本地记录；如需仅将当前这一句交给云端，请点击下方「仅本次委派 DeepSeek」。',
+                      'On-device Qwen3.5-4B is not ready. Normal send never uploads local records; tap Delegate Once below to send only this prompt.',
                     )
-                  : _t(
-                      '尚未就绪端侧 Qwen3.5-4B，也未开启云端 DeepSeek 委派。你可以直接点「记一笔」或「查记录」，或点右上角下载本机模型。',
-                      'On-device Qwen3.5-4B is not ready and cloud delegation is off. Use Save Note / Search, or open Model Settings to download.',
-                    ),
+                  : hasKeyButDenied
+                      ? _t(
+                          '端侧 Qwen3.5-4B 尚未就绪，且云端 DeepSeek 委派已关闭（不自动上传）。你可以点「记一笔」/「查记录」，或在「模型与知识库」中下载本机模型或开启云端委派。',
+                          'On-device Qwen3.5-4B is not ready and cloud delegation is off. Use Save Note / Search, or enable cloud delegation in Models & KB.',
+                        )
+                      : _t(
+                          '尚未就绪端侧 Qwen3.5-4B，也未开启云端 DeepSeek 委派。你可以直接点「记一笔」或「查记录」，或点右上角下载本机模型。',
+                          'On-device Qwen3.5-4B is not ready and cloud delegation is off. Use Save Note / Search, or open Model Settings to download.',
+                        ),
           badge: _t('离线就绪 · 未加载 AI 模型', 'Offline ready · No AI model loaded'),
+          delegateQuery: canDelegateOnce ? text : null,
         ));
       });
       _scrollToBottom();
@@ -402,6 +409,63 @@ class _FamilyAssistantHomeState extends ConsumerState<FamilyAssistantHome> {
           assistantMsgId,
           _t('回复失败：$error（原问题已保留，可重试或改用「记一笔」）', 'Reply failed: $error'),
         );
+      }
+    } finally {
+      client.close();
+      if (isTurnCurrent()) setState(() => _busy = false);
+      if (isTurnCurrent()) _scrollToBottom();
+    }
+  }
+
+  /// R2.1: Explicit one-off cloud delegation triggered only by user tap.
+  /// Sends ONLY [query] — never includes `_history`, local KB recall, or local side-effect tools.
+  Future<void> _delegateOnceToCloud(String query) async {
+    final trimmed = query.trim();
+    if (trimmed.isEmpty || _busy) return;
+    final livePerms = ref.read(familyCloudPermissionsProvider);
+    final apiKey = ref.read(settingsProvider).apiKey.trim();
+    if (!livePerms.allowDelegate || apiKey.isEmpty) {
+      showBriefNotice(context, _t('云端委派未开启或未配置 API Key', 'Cloud delegation disabled or API key missing'));
+      return;
+    }
+    final preset = ref.read(familyDevicePresetProvider);
+    final turnId = ++_turnCounter;
+    final turnEpoch = _identityEpoch;
+    final turnDeviceId = preset.deviceId;
+    bool isTurnCurrent() =>
+        mounted &&
+        _turnCounter == turnId &&
+        _identityEpoch == turnEpoch &&
+        ref.read(familyDevicePresetProvider).deviceId == turnDeviceId;
+
+    final assistantMsgId = 'del_${DateTime.now().millisecondsSinceEpoch}_$turnId';
+    setState(() {
+      _busy = true;
+      _feed.add(_FeedEntry(
+        id: assistantMsgId,
+        role: 'assistant',
+        text: '',
+        badge: _t('DeepSeek 单次委派（不含本机记忆）', 'DeepSeek one-off delegate (no local KB)'),
+      ));
+    });
+    _scrollToBottom();
+
+    final client = http.Client();
+    try {
+      final delegate = DeepSeekDelegate(apiKey: apiKey, httpClient: client);
+      final answer = await delegate.askOnline(
+        query: trimmed,
+        needDeepThink: false,
+        allowWebSearch: livePerms.allowWebLookup,
+      );
+      if (!isTurnCurrent()) return;
+      _updateFeedEntry(assistantMsgId, answer.isEmpty ? _t('（空回复）', '(empty reply)') : answer);
+      if (_input.text.trim() == trimmed) {
+        _input.clear();
+      }
+    } catch (error) {
+      if (isTurnCurrent()) {
+        _updateFeedEntry(assistantMsgId, _t('云端委派失败：$error', 'Cloud delegation failed: $error'));
       }
     } finally {
       client.close();
@@ -678,6 +742,16 @@ class _FamilyAssistantHomeState extends ConsumerState<FamilyAssistantHome> {
                                       child: TextButton(
                                         onPressed: () => _archiveCard(entry.cardId!, entry.cardScope!),
                                         child: Text(_t('撤销', 'Undo')),
+                                      ),
+                                    ),
+                                  if (entry.delegateQuery != null)
+                                    Align(
+                                      alignment: Alignment.centerRight,
+                                      child: TextButton.icon(
+                                        key: const ValueKey('family-home-delegate-once'),
+                                        icon: const Icon(AppIcons.askAi, size: 16),
+                                        onPressed: _busy ? null : () => unawaited(_delegateOnceToCloud(entry.delegateQuery!)),
+                                        label: Text(_t('仅本次委派 DeepSeek', 'Delegate Once to DeepSeek')),
                                       ),
                                     ),
                                 ],

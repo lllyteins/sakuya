@@ -2,7 +2,24 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:math';
 
+import 'package:crypto/crypto.dart';
 import 'package:sqlite3/sqlite3.dart';
+
+enum SaveLocalCardOutcome { created, replayed, conflict, rejected }
+
+class SaveLocalCardResult {
+  const SaveLocalCardResult({
+    required this.outcome,
+    this.cardId,
+    this.reason,
+  });
+
+  final SaveLocalCardOutcome outcome;
+  final String? cardId;
+  final String? reason;
+
+  bool get ok => outcome == SaveLocalCardOutcome.created || outcome == SaveLocalCardOutcome.replayed;
+}
 
 /// Local SQLite Family Knowledge Base matching spec section 5.2 DDL exactly.
 /// Supports 3-scope memory cards (`real:family`, `real:husband`, `real:wife`),
@@ -372,16 +389,25 @@ class FamilyKbStore {
     return parts.take(16).toList();
   }
 
-  /// Standalone write-through: materializes a card immediately into `memory_cards` + FTS5
-  /// AND appends a `card_upsert` L0 event for lossless late-binding NAS sync.
-  /// When [sourceId] is supplied, both `card_id` and `event_id` are derived
-  /// deterministically so retries of the same operation ID are idempotent without
-  /// bumping `row_rev` or emitting duplicate events.
-  String saveLocalMemoryCard({
+  static String _payloadHash({
+    required String scope,
+    required String kind,
+    required String title,
+    required String bodyText,
+  }) => sha256.convert(utf8.encode('$scope\u0000$kind\u0000$title\u0000$bodyText')).toString();
+
+  /// Standalone write-through with explicit [SaveLocalCardOutcome] (R5.2 / R5.3):
+  /// - Uses persistent `operation_ledger` (storing only payload SHA-256 hash, no raw private text)
+  ///   independent of trimmed `raw_events`, so replaying an already-executed operation after
+  ///   archive + trim NEVER resurrects the archived card or bumps `row_rev`.
+  /// - Same operation key with a DIFFERENT payload returns [SaveLocalCardOutcome.conflict]
+  ///   with zero writes to `memory_cards`, FTS5, or `raw_events`.
+  SaveLocalCardResult saveLocalMemoryCardChecked({
     required String deviceId,
     String? cardId,
     String? sourceId,
     required String scope,
+    Iterable<String>? allowedScopes,
     required String kind,
     required String title,
     required String bodyText,
@@ -391,19 +417,26 @@ class FamilyKbStore {
     int? expiresAtMs,
     int? nowMs,
   }) {
+    final authorized = authorizedScopesForDevice(deviceId, allowedScopes: allowedScopes);
+    if (!authorized.contains(scope)) {
+      return const SaveLocalCardResult(outcome: SaveLocalCardOutcome.rejected, reason: 'scope_not_authorized');
+    }
     final ts = nowMs ?? DateTime.now().millisecondsSinceEpoch;
     final cleanSource = sourceId?.trim();
+    final hasOpKey = cleanSource != null && cleanSource.isNotEmpty;
+    final opKey = hasOpKey ? 'op_${deviceId}_$cleanSource' : null;
     final id = (cardId != null && cardId.isNotEmpty)
         ? cardId
-        : (cleanSource != null && cleanSource.isNotEmpty)
+        : hasOpKey
             ? 'src_${deviceId}_$cleanSource'
             : 'local_${deviceId}_${ts}_${_randHex(6)}';
     final effectiveKeywords = keywords.isNotEmpty
         ? keywords
         : extractNormalizedKeywords(title, bodyText);
-    final eventId = (cleanSource != null && cleanSource.isNotEmpty)
+    final eventId = hasOpKey
         ? 'cardup_${deviceId}_$cleanSource'
         : 'cardup_${id}_${ts}_${_randHex(4)}';
+    final hash = _payloadHash(scope: scope, kind: kind, title: title, bodyText: bodyText);
     final cardMap = <String, Object?>{
       'card_id': id,
       'scope': scope,
@@ -420,29 +453,94 @@ class FamilyKbStore {
     };
     _db.execute('BEGIN IMMEDIATE');
     try {
+      if (opKey != null) {
+        final ledger = _db.select(
+          'SELECT card_id, payload_hash, outcome FROM operation_ledger WHERE op_key = ?',
+          [opKey],
+        );
+        if (ledger.isNotEmpty) {
+          final existingCardId = ledger.first['card_id'] as String;
+          final existingHash = ledger.first['payload_hash'] as String;
+          _db.execute('COMMIT');
+          if (existingHash == hash) {
+            return SaveLocalCardResult(outcome: SaveLocalCardOutcome.replayed, cardId: existingCardId);
+          }
+          return SaveLocalCardResult(
+            outcome: SaveLocalCardOutcome.conflict,
+            cardId: existingCardId,
+            reason: 'operation_payload_conflict',
+          );
+        }
+      }
       final dup = _db.select('SELECT seq FROM raw_events WHERE event_id = ?', [eventId]);
       if (dup.isNotEmpty) {
         _db.execute('COMMIT');
-        return id;
+        return SaveLocalCardResult(outcome: SaveLocalCardOutcome.replayed, cardId: id);
       }
       final applied = upsertMemoryCard(cardMap);
-      if (applied) {
-        appendRawEvent(
-          deviceId: deviceId,
-          eventId: eventId,
-          scope: scope,
-          kind: 'card_upsert',
-          payload: cardMap,
-          createdAtMs: ts,
-          localDistilled: true,
+      if (!applied) {
+        _db.execute('COMMIT');
+        return const SaveLocalCardResult(outcome: SaveLocalCardOutcome.rejected, reason: 'upsert_rejected');
+      }
+      appendRawEvent(
+        deviceId: deviceId,
+        eventId: eventId,
+        scope: scope,
+        kind: 'card_upsert',
+        payload: cardMap,
+        createdAtMs: ts,
+        localDistilled: true,
+      );
+      if (opKey != null) {
+        _db.execute(
+          '''INSERT INTO operation_ledger(op_key, device_id, scope, card_id, payload_hash, outcome, created_at_ms)
+             VALUES (?, ?, ?, ?, ?, 'applied', ?)''',
+          [opKey, deviceId, scope, id, hash, ts],
         );
       }
       _db.execute('COMMIT');
+      return SaveLocalCardResult(outcome: SaveLocalCardOutcome.created, cardId: id);
     } catch (_) {
       _db.execute('ROLLBACK');
       rethrow;
     }
-    return id;
+  }
+
+  /// Backward-compatible wrapper returning the saved `card_id` (or throwing on rejected/conflict).
+  String saveLocalMemoryCard({
+    required String deviceId,
+    String? cardId,
+    String? sourceId,
+    required String scope,
+    Iterable<String>? allowedScopes,
+    required String kind,
+    required String title,
+    required String bodyText,
+    List<String> keywords = const [],
+    List<Map<String, Object?>> evidence = const [],
+    bool pinned = false,
+    int? expiresAtMs,
+    int? nowMs,
+  }) {
+    final res = saveLocalMemoryCardChecked(
+      deviceId: deviceId,
+      cardId: cardId,
+      sourceId: sourceId,
+      scope: scope,
+      allowedScopes: allowedScopes,
+      kind: kind,
+      title: title,
+      bodyText: bodyText,
+      keywords: keywords,
+      evidence: evidence,
+      pinned: pinned,
+      expiresAtMs: expiresAtMs,
+      nowMs: nowMs,
+    );
+    if (!res.ok || res.cardId == null) {
+      throw StateError('saveLocalMemoryCard failed: ${res.outcome.name} (${res.reason ?? ''})');
+    }
+    return res.cardId!;
   }
 
   /// Canonical scope authorization for a device actor (R3.3).
@@ -495,6 +593,7 @@ class FamilyKbStore {
       if (_db.updatedRows > 0) {
         archived = true;
         _db.execute('DELETE FROM memory_cards_fts WHERE card_id = ?', [cardId]);
+        _db.execute("UPDATE operation_ledger SET outcome = 'archived' WHERE card_id = ?", [cardId]);
         appendRawEvent(
           deviceId: deviceId,
           eventId: 'carddel_${cardId}_${ts}_${_randHex(4)}',
@@ -1051,5 +1150,16 @@ CREATE TABLE IF NOT EXISTS device_seq_watermarks (
     device_id       TEXT PRIMARY KEY,
     last_seq        INTEGER NOT NULL DEFAULT 0
 );
+
+CREATE TABLE IF NOT EXISTS operation_ledger (
+    op_key          TEXT PRIMARY KEY,
+    device_id       TEXT NOT NULL,
+    scope           TEXT NOT NULL,
+    card_id         TEXT NOT NULL,
+    payload_hash    TEXT NOT NULL,
+    outcome         TEXT NOT NULL DEFAULT 'applied',
+    created_at_ms   INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_operation_ledger_card ON operation_ledger(card_id);
 ''';
 }

@@ -125,17 +125,21 @@ List<CompanionAgentToolBinding> companionFamilyKbTools({
         if (rawKind is String && const {'voice_note', 'fact', 'episode'}.contains(rawKind)) {
           kind = rawKind;
         }
-        final rawSourceId = call.input['source_id'];
-        final sourceId = rawSourceId is String && rawSourceId.trim().isNotEmpty ? rawSourceId.trim() : null;
         try {
           final ts = now();
           counter += 1;
+          // R5.2/R5.3: Operation identity is controlled by the app (device + stable call.id),
+          // NEVER trusting model-supplied `source_id` as a DB primary key.
+          final callId = call.id.trim();
+          final opKey = callId.isNotEmpty
+              ? 'tool_${preset.deviceId}_$callId'
+              : 'tool_${preset.deviceId}_${ts.microsecondsSinceEpoch}_$counter';
           if (kind == 'fact' || kind == 'episode') {
-            final cardId = store.saveLocalMemoryCard(
+            final result = store.saveLocalMemoryCardChecked(
               deviceId: preset.deviceId,
-              sourceId: sourceId,
-              cardId: sourceId == null ? 'local_${preset.deviceId}_${ts.microsecondsSinceEpoch}_$counter' : null,
+              sourceId: opKey,
               scope: scope,
+              allowedScopes: preset.scopes,
               kind: kind,
               title: text.length > 24 ? text.substring(0, 24) : text,
               bodyText: text,
@@ -144,17 +148,32 @@ List<CompanionAgentToolBinding> companionFamilyKbTools({
               ],
               nowMs: ts.millisecondsSinceEpoch,
             );
-            return CompanionAgentToolResult(
-              content: jsonEncode({
-                'ok': true,
-                'card_id': cardId,
-                'scope': scope,
-                'local_searchable': true,
-                'queued_for_nas_sync': true,
-              }),
-            );
+            switch (result.outcome) {
+              case SaveLocalCardOutcome.created:
+              case SaveLocalCardOutcome.replayed:
+                return CompanionAgentToolResult(
+                  content: jsonEncode({
+                    'ok': true,
+                    'outcome': result.outcome.name,
+                    'card_id': result.cardId,
+                    'scope': scope,
+                    'local_searchable': result.outcome == SaveLocalCardOutcome.created,
+                    'queued_for_nas_sync': result.outcome == SaveLocalCardOutcome.created,
+                  }),
+                );
+              case SaveLocalCardOutcome.conflict:
+                return failure(
+                  'operation_conflict',
+                  '操作标识冲突（相同调用 ID 携带不同内容），未写入数据库。',
+                );
+              case SaveLocalCardOutcome.rejected:
+                return failure(
+                  result.reason ?? 'record_rejected',
+                  '写入本地家庭知识库被拒绝：${result.reason ?? 'rejected'}',
+                );
+            }
           }
-          final eventId = 'family_${preset.deviceId}_${ts.microsecondsSinceEpoch}_$counter';
+          final eventId = 'family_${opKey}_voice';
           final seq = store.appendRawEvent(
             deviceId: preset.deviceId,
             eventId: eventId,

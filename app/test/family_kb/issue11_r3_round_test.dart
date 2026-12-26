@@ -443,6 +443,133 @@ void main() {
       expect(pullRevs, ['0', '9', '0']);
     });
   });
+
+  group('R5.2 / R5.3 · App-controlled operation ledger, conflict detection, and post-trim tombstone protection', () {
+    test('R5.2: distinct calls c1/c2 reusing model source_id="1" both save; same call.id with different text returns conflict', () async {
+      final store = FamilyKbStore.open(':memory:');
+      addTearDown(store.close);
+
+      final tools = companionFamilyKbTools(
+        store: store,
+        preset: FamilyDevicePreset.husbandStandard,
+        defaultScope: 'real:husband',
+        isCurrent: () => true,
+        queueMcp: ({required jobId, required toolName, required args}) => '',
+        onlineLookup: (_, {deep}) async => throw StateError('disabled'),
+      );
+      final record = tools.firstWhere((t) => t.definition.name == 'family_kb_record');
+
+      final r1 = await record.execute(
+        const CompanionAgentToolCall(
+          id: 'c1',
+          name: 'family_kb_record',
+          input: {'text': 'PRIVATE_A', 'source_id': '1'},
+        ),
+      );
+      final r2 = await record.execute(
+        const CompanionAgentToolCall(
+          id: 'c2',
+          name: 'family_kb_record',
+          input: {'text': 'PRIVATE_B', 'source_id': '1'},
+        ),
+      );
+      expect(r1.isError, isFalse);
+      expect(r2.isError, isFalse);
+
+      final cards = store.listMemoryCards(scopes: const ['real:husband']);
+      expect(cards.map((c) => c['body_text']).toSet(), {'PRIVATE_A', 'PRIVATE_B'});
+      expect(store.rawEventCount(deviceId: 'dev_husband'), 2);
+
+      // Replaying c1 with DIFFERENT text must fail with conflict and write nothing.
+      final conflict = await record.execute(
+        const CompanionAgentToolCall(
+          id: 'c1',
+          name: 'family_kb_record',
+          input: {'text': 'PRIVATE_TAMPERED', 'source_id': '1'},
+        ),
+      );
+      expect(conflict.isError, isTrue);
+      expect(store.rawEventCount(deviceId: 'dev_husband'), 2);
+      expect(store.listMemoryCards(scopes: const ['real:husband']), hasLength(2));
+    });
+
+    test('R5.3: replaying c1 after archive + trim + reopen keeps card archived with 0 FTS hits and 0 new events; new call c3 creates cleanly', () async {
+      final tmp = Directory.systemTemp.createTempSync('fp_r53_tombstone_');
+      addTearDown(() => tmp.deleteSync(recursive: true));
+      final dbPath = '${tmp.path}/r53.sqlite';
+
+      final store1 = FamilyKbStore.open(dbPath);
+      final tools1 = companionFamilyKbTools(
+        store: store1,
+        preset: FamilyDevicePreset.husbandStandard,
+        defaultScope: 'real:husband',
+        isCurrent: () => true,
+        queueMcp: ({required jobId, required toolName, required args}) => '',
+        onlineLookup: (_, {deep}) async => throw StateError('disabled'),
+      );
+      final record1 = tools1.firstWhere((t) => t.definition.name == 'family_kb_record');
+
+      // 1) Execute c1 -> PRIVATE_A
+      final first = await record1.execute(
+        const CompanionAgentToolCall(
+          id: 'c1',
+          name: 'family_kb_record',
+          input: {'text': 'PRIVATE_A', 'source_id': '1'},
+        ),
+      );
+      expect(first.isError, isFalse);
+      final cardId = (jsonDecode(first.content) as Map<String, Object?>)['card_id']! as String;
+
+      // 2) Archive card, ack seq 1..2, trim both raw_events, and close DB.
+      expect(
+        store1.archiveLocalMemoryCard(deviceId: 'dev_husband', cardId: cardId, scope: 'real:husband', nowMs: 2000),
+        isTrue,
+      );
+      store1.markAckedUpTo('dev_husband', 2, ackedAtMs: 2000);
+      expect(store1.trimAckedRawEvents(9999999), 2);
+      expect(store1.rawEventCount(deviceId: 'dev_husband'), 0);
+      store1.close();
+
+      // 3) Reopen DB and replay exact same c1 -> MUST NOT resurrect archived card or emit new event!
+      final store2 = FamilyKbStore.open(dbPath);
+      addTearDown(store2.close);
+      final tools2 = companionFamilyKbTools(
+        store: store2,
+        preset: FamilyDevicePreset.husbandStandard,
+        defaultScope: 'real:husband',
+        isCurrent: () => true,
+        queueMcp: ({required jobId, required toolName, required args}) => '',
+        onlineLookup: (_, {deep}) async => throw StateError('disabled'),
+      );
+      final record2 = tools2.firstWhere((t) => t.definition.name == 'family_kb_record');
+
+      final replay = await record2.execute(
+        const CompanionAgentToolCall(
+          id: 'c1',
+          name: 'family_kb_record',
+          input: {'text': 'PRIVATE_A', 'source_id': '1'},
+        ),
+      );
+      expect(replay.isError, isFalse);
+      expect((jsonDecode(replay.content) as Map<String, Object?>)['outcome'], 'replayed');
+      expect(store2.listMemoryCards(scopes: const ['real:husband']), isEmpty);
+      expect(store2.searchCardsFts('PRIVATE_A', scopes: const ['real:husband']), isEmpty);
+      expect(store2.rawEventCount(deviceId: 'dev_husband'), 0);
+
+      // 4) A brand-new user action (new call id c3) with the same content creates exactly 1 new card + 1 upsert event.
+      final fresh = await record2.execute(
+        const CompanionAgentToolCall(
+          id: 'c3',
+          name: 'family_kb_record',
+          input: {'text': 'PRIVATE_A', 'source_id': '1'},
+        ),
+      );
+      expect(fresh.isError, isFalse);
+      expect((jsonDecode(fresh.content) as Map<String, Object?>)['outcome'], 'created');
+      expect(store2.listMemoryCards(scopes: const ['real:husband']), hasLength(1));
+      expect(store2.rawEventCount(deviceId: 'dev_husband'), 1);
+    });
+  });
 }
 
 class _FixedSettingsController extends SettingsController {

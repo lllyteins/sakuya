@@ -13,6 +13,7 @@ import 'companion/companion_state.dart' show companionPhoneSessionsBridgeProvide
 import 'desktop/ui/mac_window_insets.dart';
 import 'family_kb/family_providers.dart'
     show familyGemma4ModelReadyProvider, familyMlxStatusProvider, familyQwen35ModelReadyProvider, familySyncControllerProvider;
+import 'mlx/mlx_slot_arbiter.dart' show mlxSlotArbiterProvider;
 import 'state/phone_operator_state.dart' show phoneOperatorBridgeProvider;
 import 'pets/pet_overlay_bridge.dart' show petOverlayBridgeProvider;
 import 'pets/pet_sheets.dart';
@@ -117,6 +118,7 @@ class _DshAppState extends ConsumerState<DshApp> with WidgetsBindingObserver {
     // FamilyPocket: watch home Wi-Fi for sync and probe the local MLX loopback mind.
     ref.read(familySyncControllerProvider);
     ref.read(familyMlxStatusProvider);
+    ref.read(mlxSlotArbiterProvider);
     // 刷新率: some systems cap third-party apps at 60 Hz and then show their per-app
     // switch as an in-app setting; the app answers frames to run at the fastest rate
     // while it is actually drawing (see RefreshRateService).

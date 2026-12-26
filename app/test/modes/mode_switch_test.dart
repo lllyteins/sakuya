@@ -32,11 +32,14 @@ void main() {
 
     expect(find.byType(TavernHomePage), findsOneWidget);
     expect(find.text('林晚'), findsOneWidget);
+    final container = ProviderScope.containerOf(tester.element(find.byType(TavernHomePage)));
+    expect(container.read(currentAppModeProvider), AppMode.tavern);
 
     tester.state<NavigatorState>(find.byType(Navigator)).pop();
     await tester.pumpAndSettle();
     expect(find.byType(TavernHomePage), findsNothing);
     expect(find.text('工作首页'), findsOneWidget);
+    expect(container.read(currentAppModeProvider), AppMode.work);
   });
 
   testWidgets('工作 as the startup mode shows the home and opens nothing', (tester) async {

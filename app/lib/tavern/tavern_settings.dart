@@ -8,10 +8,6 @@ import 'dart:async';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
-import '../family_kb/family_providers.dart' show familyStorageRootProvider;
-import '../mlx/mlx_channel.dart';
-import '../mlx/mlx_models.dart';
-import '../mlx/mlx_providers.dart';
 import 'tavern_channels.dart';
 
 /// [TavernSettings.auxiliary] for DeepSeek's flash with the app's key.
@@ -134,8 +130,9 @@ class TavernSettings {
   /// and with endless animations played once (tavern_page_perf.dart).
   final bool lowPower;
 
-  /// Explicit opt-in to the on-device Gemma 4 E2B loopback route. Kept false
-  /// until real MLX inference is wired and the weights are verified on disk.
+  /// Explicit persisted preference for the on-device Gemma 4 E2B loopback
+  /// route in Tavern. [MlxSlotArbiter] decides when the exclusive brain slot
+  /// is actually loaded; this value alone never switches native slots.
   final bool preferLocalGemma;
 
   /// 单回合费用提醒: a turn whose reply cost more than this (US dollars, at
@@ -282,7 +279,6 @@ class TavernSettingsController extends Notifier<TavernSettings> {
     }
     if (!state.loaded) {
       state = loaded;
-      if (loaded.preferLocalGemma) unawaited(_applyLocalGemmaSlot(true));
     }
   }
 
@@ -405,30 +401,11 @@ class TavernSettingsController extends Notifier<TavernSettings> {
     await _save((prefs) => prefs.setDouble(costAlertKey, usd));
   }
 
-  /// Explicit opt-in to local Gemma 4 E2B; switches the exclusive brain slot
-  /// (and evicts the companion slot) so `activeBrainSlot` leaves `'none'`.
+  /// Persists the local Gemma 4 E2B preference; [MlxSlotArbiter] owns the
+  /// actual exclusive-slot switch when entering/leaving Tavern.
   Future<void> setPreferLocalGemma(bool prefer) async {
     state = state.copyWith(preferLocalGemma: prefer);
     await _save((prefs) => prefs.setBool(preferLocalGemmaKey, prefer));
-    await _applyLocalGemmaSlot(prefer);
-  }
-
-  Future<void> _applyLocalGemmaSlot(bool prefer) async {
-    try {
-      if (prefer) {
-        final root = ref.read(familyStorageRootProvider);
-        final path = root == null ? null : mlxModelDirectory(root, mlxGemma4E2bModelId).path;
-        await MlxChannel.switchBrainSlot(slot: 'gemma4_e2b', modelPath: path);
-      } else {
-        final status = await MlxChannel.getStatus();
-        if (status?.activeBrainSlot == 'gemma4_e2b') {
-          await MlxChannel.switchBrainSlot(slot: 'none');
-        }
-      }
-    } catch (_) {
-      // Missing native MLX channel (tests/desktop): preference still persists.
-    }
-    if (ref.mounted) ref.invalidate(mlxStatusProvider);
   }
 
   /// [id]'s headers; none when the secure storage cannot be read (the

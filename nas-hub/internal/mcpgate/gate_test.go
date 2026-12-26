@@ -14,6 +14,7 @@ import (
 
 	"github.com/familypocket/nas-hub/internal/config"
 	"github.com/familypocket/nas-hub/internal/storage"
+	"github.com/familypocket/nas-hub/internal/syncfeed"
 )
 
 func openGateStore(t *testing.T) *storage.Store {
@@ -164,5 +165,43 @@ func TestNewClientTimeoutTracksMcpWaitEnv(t *testing.T) {
 	gate := New(nil, nil, nil)
 	if want := 70 * time.Second; gate.client.Timeout != want {
 		t.Fatalf("client timeout = %v, want %v", gate.client.Timeout, want)
+	}
+}
+
+func TestSetUpstreamEnabledBumpsKBRevisionForHandshake(t *testing.T) {
+	store := openGateStore(t)
+	gate := New(store, []config.MCPUpstream{{
+		ID: "agy", Endpoint: "http://127.0.0.1:1/mcp/agy", Enabled: true,
+	}}, nil)
+	ctx := context.Background()
+	if err := gate.SeedDefaultCatalog(ctx); err != nil {
+		t.Fatal(err)
+	}
+	feed := syncfeed.NewService(store)
+	before, err := feed.Handshake(ctx, syncfeed.HandshakeRequest{DeviceID: "dev_husband"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := gate.SetUpstreamEnabled(ctx, "agy", false); err != nil {
+		t.Fatal(err)
+	}
+	after, err := feed.Handshake(ctx, syncfeed.HandshakeRequest{
+		DeviceID:   "dev_husband",
+		KBRevision: before.KBRevision,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if after.KBRevision <= before.KBRevision || !after.NeedsPull {
+		t.Fatalf("after toggle: before_rev=%d after_rev=%d needs_pull=%v",
+			before.KBRevision, after.KBRevision, after.NeedsPull)
+	}
+	var enabled int
+	if err := store.DB.QueryRowContext(ctx,
+		`SELECT enabled FROM mcp_tools_catalog WHERE server_id = 'agy'`).Scan(&enabled); err != nil {
+		t.Fatal(err)
+	}
+	if enabled != 0 {
+		t.Fatalf("enabled=%d, want 0", enabled)
 	}
 }

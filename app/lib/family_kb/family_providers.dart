@@ -380,7 +380,8 @@ final familyGemma4ModelReadyProvider = Provider<bool>((ref) {
 /// otherwise so the companion falls back to the configured cloud mind.
 final familyLocalMindProvider = Provider<CompanionMind?>((ref) {
   final status = ref.watch(familyMlxStatusProvider).asData?.value;
-  if (status == null || status.loopbackPort <= 0 || status.loopbackToken.isEmpty) return null;
+  if (status == null || !status.inferenceWired) return null;
+  if (status.loopbackPort <= 0 || status.loopbackToken.isEmpty) return null;
   if (status.activeBrainSlot != 'qwen35_4b') return null;
   if (!ref.watch(familyQwen35ModelReadyProvider)) return null;
   return CompanionMind.onDeviceQwen35(
@@ -408,10 +409,7 @@ class FamilyPreferOnDeviceController extends Notifier<bool> {
     try {
       final prefs = await SharedPreferences.getInstance();
       final stored = prefs.getBool(prefsKey);
-      if (stored != null && ref.mounted) {
-        state = stored;
-        if (stored) unawaited(_applyBrainSlot(true));
-      }
+      if (stored != null && ref.mounted) state = stored;
     } catch (_) {
       // Keep the safe cloud default.
     }
@@ -425,25 +423,6 @@ class FamilyPreferOnDeviceController extends Notifier<bool> {
     } catch (_) {
       // Kept for this run only.
     }
-    await _applyBrainSlot(value);
-  }
-
-  Future<void> _applyBrainSlot(bool prefer) async {
-    try {
-      if (prefer) {
-        final root = ref.read(familyStorageRootProvider);
-        final path = root == null ? null : mlxModelDirectory(root, familyQwen35ModelId).path;
-        await MlxChannel.switchBrainSlot(slot: 'qwen35_4b', modelPath: path);
-      } else {
-        final status = await MlxChannel.getStatus();
-        if (status?.activeBrainSlot == 'qwen35_4b') {
-          await MlxChannel.switchBrainSlot(slot: 'none');
-        }
-      }
-    } catch (_) {
-      // Missing native MLX channel (tests/desktop): preference still persists.
-    }
-    if (ref.mounted) ref.invalidate(familyMlxStatusProvider);
   }
 }
 

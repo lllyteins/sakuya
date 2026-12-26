@@ -58,11 +58,22 @@ final class MlxAsrEngine {
   static let shared = MlxAsrEngine()
 
   private let ringBuffer = RingAudioBuffer()
+  private let audioSession = IOSAudioSessionLease(role: .recording)
   private var audioEngine: AVAudioEngine?
   private var activeCaptureId: String?
   private var captureStartTime: TimeInterval = 0
   private var hotwordTrie = TokenIdTrie()
   private var activeContextPrompt: String = ""
+
+  init() {
+    audioSession.setOutputStop { [weak self] in
+      guard let self, let engine = self.audioEngine else { return }
+      _ = DshAudioTryEngineStop(engine)
+    }
+    audioSession.onRevoked = { [weak self] _ in
+      self?.stopMicEngine()
+    }
+  }
 
   func startQuickCapture(
     hotwords: [String],
@@ -109,9 +120,14 @@ final class MlxAsrEngine {
   }
 
   private func startMicIntoRingBuffer() {
-    let session = AVAudioSession.sharedInstance()
-    try? session.setCategory(.playAndRecord, mode: .measurement, options: [.defaultToSpeaker, .allowBluetooth])
-    try? session.setActive(true)
+    precondition(Thread.isMainThread)
+    do {
+      try audioSession.acquire()
+    } catch {
+      return
+    }
+    var started = false
+    defer { if !started { audioSession.release() } }
 
     let engine = AVAudioEngine()
     let input = engine.inputNode
@@ -146,17 +162,27 @@ final class MlxAsrEngine {
 
     guard installErr == nil else { return }
     if DshAudioTryEngineStart(engine) == nil {
+      guard audioSession.isValid else {
+        _ = DshAudioTryRemoveTap(input, 0)
+        _ = DshAudioTryEngineStop(engine)
+        return
+      }
       audioEngine = engine
+      started = true
     } else {
       _ = DshAudioTryRemoveTap(input, 0)
     }
   }
 
   private func stopMicEngine() {
-    guard let engine = audioEngine else { return }
+    precondition(Thread.isMainThread)
+    guard let engine = audioEngine else {
+      audioSession.release()
+      return
+    }
     _ = DshAudioTryRemoveTap(engine.inputNode, 0)
     _ = DshAudioTryEngineStop(engine)
     audioEngine = nil
-    try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+    audioSession.release()
   }
 }

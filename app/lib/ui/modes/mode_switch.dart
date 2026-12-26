@@ -26,11 +26,56 @@ import '../theme/app_icons.dart';
 import '../theme/theme.dart';
 
 /// The page of a mode other than 工作.
-Widget appModePage(AppMode mode) => switch (mode) {
-  AppMode.companion => const CompanionPage(sections: true),
-  AppMode.tavern => const TavernHomePage(),
-  AppMode.work => throw ArgumentError.value(mode, 'mode', '工作 is the home, not a page'),
-};
+Widget appModePage(AppMode mode) => _ModePageTracker(
+  mode: mode,
+  child: switch (mode) {
+    AppMode.companion => const CompanionPage(sections: true),
+    AppMode.tavern => const TavernHomePage(),
+    AppMode.work => throw ArgumentError.value(mode, 'mode', '工作 is the home, not a page'),
+  },
+);
+
+/// Keeps [currentAppModeProvider] in step with the live mode page, including
+/// system back navigation, so the MLX slot arbiter sees entering/leaving 酒馆.
+class _ModePageTracker extends ConsumerStatefulWidget {
+  const _ModePageTracker({required this.mode, required this.child});
+
+  final AppMode mode;
+  final Widget child;
+
+  @override
+  ConsumerState<_ModePageTracker> createState() => _ModePageTrackerState();
+}
+
+class _ModePageTrackerState extends ConsumerState<_ModePageTracker> {
+  CurrentAppModeController? _currentMode;
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    if (_currentMode != null) return;
+    // Save the notifier now: `ref` is unsafe once the page is being disposed.
+    final controller = ref.read(currentAppModeProvider.notifier);
+    _currentMode = controller;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) controller.setCurrent(widget.mode);
+    });
+  }
+
+  @override
+  void dispose() {
+    final controller = _currentMode;
+    final mode = widget.mode;
+    if (controller != null) {
+      // Provider writes are not allowed inside the unmount pass.
+      scheduleMicrotask(() => controller.restoreWorkFrom(mode));
+    }
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) => widget.child;
+}
 
 const _modeRoutePrefix = 'mode:';
 
@@ -38,8 +83,10 @@ const _modeRoutePrefix = 'mode:';
 /// soft wave of the theme's colour (Libraries.dev Distortion waves).
 void openAppMode(BuildContext context, AppMode mode) {
   final navigator = Navigator.of(context);
+  final container = ProviderScope.containerOf(context, listen: false);
   final closing = navigator.canPop();
   navigator.popUntil((route) => route.isFirst);
+  container.read(currentAppModeProvider.notifier).setCurrent(mode);
   if (mode == AppMode.work) {
     feelAppMode(mode);
     return;
@@ -227,21 +274,11 @@ class ModeLaunch extends ConsumerStatefulWidget {
   ConsumerState<ModeLaunch> createState() => _ModeLaunchState();
 }
 
-/// Set once the startup mode has been opened this launch.
-final modeLaunchedProvider = NotifierProvider<_Launched, bool>(_Launched.new);
-
-class _Launched extends Notifier<bool> {
-  @override
-  bool build() => false;
-
-  void mark() => state = true;
-}
-
 class _ModeLaunchState extends ConsumerState<ModeLaunch> {
   @override
   Widget build(BuildContext context) {
     final mode = ref.watch(appModeProvider);
-    final launched = ref.watch(modeLaunchedProvider);
+    final launched = ref.watch(appModeLaunchedProvider);
     if (launched) return widget.child;
     // 精简模式 too, so nothing put away shows for a frame.
     final slim = ref.watch(slimModeProvider);
@@ -249,11 +286,12 @@ class _ModeLaunchState extends ConsumerState<ModeLaunch> {
     // A mode put away opens 工作 instead (the choice stays for when it is back).
     final startup = slim.showsMode(mode.startup) ? mode.startup : AppMode.work;
     if (startup == AppMode.work) {
-      WidgetsBinding.instance.addPostFrameCallback((_) => ref.read(modeLaunchedProvider.notifier).mark());
+      WidgetsBinding.instance.addPostFrameCallback((_) => ref.read(appModeLaunchedProvider.notifier).mark());
       return widget.child;
     }
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (!mounted || ref.read(modeLaunchedProvider)) return;
+      if (!mounted || ref.read(appModeLaunchedProvider)) return;
+      ref.read(currentAppModeProvider.notifier).setCurrent(startup);
       unawaited(
         Navigator.of(context).push(
           _InstantRoute<void>(
@@ -262,7 +300,7 @@ class _ModeLaunchState extends ConsumerState<ModeLaunch> {
           ),
         ),
       );
-      ref.read(modeLaunchedProvider.notifier).mark();
+      ref.read(appModeLaunchedProvider.notifier).mark();
     });
     return const AppBackdrop(child: SizedBox.expand());
   }

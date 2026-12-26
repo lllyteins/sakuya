@@ -99,7 +99,10 @@ func (g *Gate) SetUpstreamEnabled(ctx context.Context, serverID string, enabled 
 		flag = 1
 	}
 	return g.store.WithWriteTx(ctx, func(tx *sql.Tx) error {
-		_, err := tx.ExecContext(ctx, `UPDATE mcp_tools_catalog SET enabled = ? WHERE server_id = ?`, flag, serverID)
+		if _, err := tx.ExecContext(ctx, `UPDATE mcp_tools_catalog SET enabled = ? WHERE server_id = ?`, flag, serverID); err != nil {
+			return err
+		}
+		_, err := g.store.BumpKBRevisionTx(ctx, tx)
 		return err
 	})
 }

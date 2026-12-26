@@ -7,14 +7,16 @@ import 'package:dsh_app/family_kb/family_kb_store.dart';
 import 'package:dsh_app/family_kb/family_providers.dart';
 import 'package:dsh_app/mlx/mlx_channel.dart';
 import 'package:dsh_app/mlx/mlx_models.dart';
+import 'package:dsh_app/mlx/mlx_slot_arbiter.dart';
 import 'package:dsh_app/network/endpoint_resolver.dart';
+import 'package:dsh_app/state/app_mode_state.dart';
 import 'package:dsh_app/state/family_presets.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
-MlxStatus _mlxStatus(String activeSlot) => MlxStatus(
+MlxStatus _mlxStatus(String activeSlot, {bool inferenceWired = true}) => MlxStatus(
   loopbackPort: 51234,
   loopbackToken: 'loopback-token',
   activeBrainSlot: activeSlot,
@@ -22,6 +24,7 @@ MlxStatus _mlxStatus(String activeSlot) => MlxStatus(
   ttsLoaded: false,
   memoryFootprintMb: 120,
   thermalLevel: 'nominal',
+  inferenceWired: inferenceWired,
 );
 
 Future<CompanionMind?> _localMindFor(Directory root, MlxStatus status) async {
@@ -168,6 +171,7 @@ void main() {
     // Verified weights still require the Qwen slot to be active.
     expect(await _localMindFor(root, _mlxStatus('none')), isNull);
     expect(await _localMindFor(root, _mlxStatus('gemma4_e2b')), isNull);
+    expect(await _localMindFor(root, _mlxStatus('qwen35_4b', inferenceWired: false)), isNull);
     final mind = await _localMindFor(root, _mlxStatus('qwen35_4b'));
     expect(mind, isNotNull);
     expect(mind!.provider, 'mlx_local');
@@ -259,25 +263,31 @@ void main() {
     expect(hasVerifiedMlxModel(root, mlxGemma4E2bModelId), isTrue);
   });
 
-  test('family prefer-on-device toggles the qwen35 brain slot and invalidates status', () async {
+  test('family prefer-on-device persists without direct slot switch; arbiter owns qwen35', () async {
     TestWidgetsFlutterBinding.ensureInitialized();
     SharedPreferences.setMockInitialValues({});
     const channel = MethodChannel('dsh/mlx');
     final calls = <MethodCall>[];
+    var activeSlot = 'none';
+    var wired = true;
     TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger.setMockMethodCallHandler(channel, (call) async {
       calls.add(call);
       if (call.method == 'getStatus') {
         return {
           'loopbackPort': 51234,
           'loopbackToken': 'local-token',
-          'activeBrainSlot': 'qwen35_4b',
+          'activeBrainSlot': activeSlot,
           'asrLoaded': false,
           'ttsLoaded': false,
           'memoryFootprintMb': 100,
           'thermalLevel': 'nominal',
+          'inferenceWired': wired,
         };
       }
-      if (call.method == 'switchBrainSlot') return {'ok': true, 'loadMs': 1};
+      if (call.method == 'switchBrainSlot') {
+        activeSlot = (call.arguments as Map)['slot'] as String? ?? 'none';
+        return {'ok': true, 'loadMs': 1};
+      }
       return null;
     });
     addTearDown(
@@ -291,17 +301,38 @@ void main() {
       overrides: [familyStorageRootProvider.overrideWithValue(root)],
     );
     addTearDown(container.dispose);
+    container.read(appModeLaunchedProvider.notifier).mark();
     final controller = container.read(familyPreferOnDeviceProvider.notifier);
+    final arbiter = container.read(mlxSlotArbiterProvider.notifier);
+    await container.read(familyMlxStatusProvider.future);
+    await arbiter.reconcile();
+
+    // Preference alone never touches the native slot, and unverified weights block loading.
     await controller.set(true);
     expect(container.read(familyPreferOnDeviceProvider), isTrue);
-    final onCall = calls.lastWhere((c) => c.method == 'switchBrainSlot');
-    expect(onCall.arguments, {
+    await arbiter.reconcile();
+    expect(calls.where((c) => c.method == 'switchBrainSlot'), isEmpty);
+
+    final qwenDir = mlxModelDirectory(root, mlxQwen35ModelId)..createSync(recursive: true);
+    File('${qwenDir.path}${Platform.pathSeparator}config.json').writeAsStringSync('{"model_type":"qwen"}');
+    File('${qwenDir.path}${Platform.pathSeparator}model.safetensors').writeAsBytesSync(const [1, 2, 3]);
+    container.invalidate(familyQwen35ModelReadyProvider);
+    await arbiter.reconcile();
+    expect(calls.lastWhere((c) => c.method == 'switchBrainSlot').arguments, {
       'slot': 'qwen35_4b',
       'modelPath': mlxModelDirectory(root, mlxQwen35ModelId).path,
     });
+
     await controller.set(false);
-    expect(container.read(familyPreferOnDeviceProvider), isFalse);
-    final offCall = calls.lastWhere((c) => c.method == 'switchBrainSlot');
-    expect(offCall.arguments, {'slot': 'none'});
+    await arbiter.reconcile();
+    expect(calls.lastWhere((c) => c.method == 'switchBrainSlot').arguments, {'slot': 'none'});
+
+    // Unwired inference never loads weights even with the preference and model present.
+    final beforeWiredCheck = calls.where((c) => c.method == 'switchBrainSlot').length;
+    wired = false;
+    await controller.set(true);
+    container.invalidate(familyQwen35ModelReadyProvider);
+    await arbiter.reconcile();
+    expect(calls.where((c) => c.method == 'switchBrainSlot').length, beforeWiredCheck);
   });
 }

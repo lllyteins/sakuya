@@ -102,12 +102,18 @@ class ReadAloudController extends Notifier<ReadAloudState> {
   /// Goes up with every start and stop: a start that waited across one gives up.
   int _run = 0;
   StreamSubscription<SpeechOutEvent>? _sub;
+  StreamSubscription<Map<String, dynamic>>? _mlxSub;
+  Completer<void>? _mlxDone;
 
   @override
   ReadAloudState build() {
     ref.onDispose(() {
       _out?.stop();
       unawaited(_sub?.cancel());
+      unawaited(_mlxSub?.cancel());
+      final done = _mlxDone;
+      if (done != null && !done.isCompleted) done.complete();
+      _mlxDone = null;
     });
     return const ReadAloudState();
   }
@@ -135,19 +141,59 @@ class ReadAloudController extends Notifier<ReadAloudState> {
       final preferSystem = mlx.thermalLevel == 'serious' || mlx.thermalLevel == 'critical';
       final voicepackPath = ref.read(mlxVoicepackPathProvider);
       final chunks = chunkForStreamingTts(text);
-      state = ReadAloudState(id: messageId, phase: ReadAloudPhase.playing);
-      for (var i = 0; i < chunks.length; i++) {
-        if (run != _run || !ref.mounted) return;
-        await MlxChannel.speakTtsChunk(
-          utteranceId: '${messageId}_$i',
-          text: chunks[i],
-          voicepackPath: voicepackPath,
-          emotion: directive.emotion,
-          styleInstruction: directive.styleInstruction,
-          preferSystemFallback: preferSystem,
-        );
+      if (chunks.isEmpty) {
+        state = const ReadAloudState();
+        return;
       }
-      if (run == _run && ref.mounted) state = const ReadAloudState();
+      final lastUtteranceId = '${messageId}_${chunks.length - 1}';
+      final done = Completer<void>();
+      final sub = MlxChannel.events.listen((event) {
+        if (event['type'] != 'tts_progress') return;
+        final phase = event['state'];
+        if (phase != 'done' && phase != 'interrupted_route_change') return;
+        final utteranceId = event['utteranceId'] as String?;
+        if (utteranceId != null && utteranceId != lastUtteranceId) return;
+        if (!done.isCompleted) done.complete();
+      }, onError: (Object _) {});
+      _mlxDone = done;
+      _mlxSub = sub;
+      state = ReadAloudState(id: messageId, phase: ReadAloudPhase.playing);
+      try {
+        for (var i = 0; i < chunks.length; i++) {
+          if (run != _run || !ref.mounted) {
+            _clearMlx(sub, done);
+            return;
+          }
+          await MlxChannel.speakTtsChunk(
+            utteranceId: '${messageId}_$i',
+            text: chunks[i],
+            voicepackPath: voicepackPath,
+            emotion: directive.emotion,
+            styleInstruction: directive.styleInstruction,
+            preferSystemFallback: preferSystem,
+          );
+        }
+      } catch (error) {
+        if (run == _run && ref.mounted) {
+          _clearMlx(sub, done);
+          state = const ReadAloudState();
+          onError?.call(error);
+        }
+        return;
+      }
+      if (run != _run || !ref.mounted) {
+        _clearMlx(sub, done);
+        return;
+      }
+      // The native TTS call only enqueues speech; wait for `tts_progress` done
+      // or route-change interruption before hiding the playing indicator.
+      await done.future;
+      if (run != _run || !ref.mounted) {
+        _clearMlx(sub, done);
+        return;
+      }
+      _clearMlx(sub, done);
+      state = const ReadAloudState();
       return;
     }
     // The chosen voice, once the settings have been read (never a guess).
@@ -196,6 +242,12 @@ class ReadAloudController extends Notifier<ReadAloudState> {
     state = const ReadAloudState();
   }
 
+  void _clearMlx(StreamSubscription<Map<String, dynamic>> sub, Completer<void> done) {
+    unawaited(sub.cancel());
+    if (identical(_mlxSub, sub)) _mlxSub = null;
+    if (identical(_mlxDone, done)) _mlxDone = null;
+  }
+
   /// Stops reading when what is being read is one [reading] owns (a page closing).
   void stopWhere(bool Function(String id) reading) {
     // Called just after a page closes, by when the whole app may have gone.
@@ -211,6 +263,12 @@ class ReadAloudController extends Notifier<ReadAloudState> {
     _out = null;
     unawaited(_sub?.cancel());
     _sub = null;
+    final mlxSub = _mlxSub;
+    _mlxSub = null;
+    unawaited(mlxSub?.cancel());
+    final done = _mlxDone;
+    _mlxDone = null;
+    if (done != null && !done.isCompleted) done.complete();
     out?.stop();
     unawaited(MlxChannel.stopTts());
     if (state.id != null) state = const ReadAloudState();

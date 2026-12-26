@@ -33,7 +33,12 @@ from encode_voicepack import (
 )
 from extract_face_anchors import EMBEDDING_DIM, l2_normalize, pack_embedding_f32
 from prune_flux2_klein import filter_weight_keys, prune_config
-from wechat_coldstart import is_noise_message, segment_messages
+from wechat_coldstart import (
+    is_noise_message,
+    prepare_coldstart_payload,
+    segment_messages,
+    upload_coldstart_to_nas,
+)
 
 
 class _FakeArray:
@@ -125,6 +130,66 @@ class BakeryTests(unittest.TestCase):
         self.assertEqual(len(segs), 2)
         self.assertEqual(len(segs[0]), 2)
         self.assertEqual(len(segs[1]), 1)
+
+    def test_wechat_coldstart_upload_fills_required_nas_fields(self) -> None:
+        merged = {
+            "facts": [
+                {"title": "宝宝维生素", "body_text": "每天吃伊可新", "quote": "给宝宝吃伊可新"},
+                {"card_id": "fixed-card", "kind": "preference", "title": "固定卡片", "body_text": "保留原 id"},
+            ],
+            "episodes": [
+                {"title": "取快递", "body_text": "取件码 8848", "keywords": ["取件码"], "quote": "取件码8848"},
+            ],
+            "lexicon": [
+                {"term": "伊可新", "pinyin": "Yī Kě Xīn", "wrong_aliases": ["一棵心"]},
+                {"term": "取件码", "pinyin_norm": "qu jian ma"},
+                {"term": "无拼音", "category": "custom"},
+            ],
+        }
+        body = prepare_coldstart_payload(merged)
+        self.assertEqual(len(body["cards"]), 3)
+        kinds = [c["kind"] for c in body["cards"]]
+        self.assertEqual(kinds, ["fact", "preference", "episode"])
+        self.assertEqual(body["cards"][1]["card_id"], "fixed-card")
+        self.assertTrue(body["cards"][0]["card_id"].startswith("wechat_fact_"))
+        self.assertTrue(body["cards"][2]["card_id"].startswith("wechat_episode_"))
+        self.assertEqual(body["cards"][0]["evidence_json"], '[{"quote": "给宝宝吃伊可新"}]')
+        self.assertEqual(body["cards"][2]["keywords_json"], '["取件码"]')
+        # Deterministic across repeated normalization of the same distilled data.
+        self.assertEqual(body, prepare_coldstart_payload(merged))
+
+        lex = body["lexicon"]
+        self.assertEqual(len(lex), 3)
+        self.assertEqual(lex[0]["pinyin_norm"], "yikexin")
+        self.assertEqual(lex[0]["wrong_aliases"], '["一棵心"]')
+        self.assertEqual(lex[1]["pinyin_norm"], "qujianma")
+        self.assertTrue(lex[2]["pinyin_norm"])
+        self.assertEqual(lex[2]["pinyin_norm"], prepare_coldstart_payload(merged)["lexicon"][2]["pinyin_norm"])
+
+        sent = {}
+
+        class _Resp:
+            status = 200
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        resp = _Resp()
+        resp.read = lambda: b"{}"
+        def fake_urlopen(req, timeout=60):
+            sent["url"] = req.full_url
+            sent["body"] = json.loads(req.data.decode("utf-8"))
+            return resp
+
+        with mock.patch("wechat_coldstart.urllib.request.urlopen", side_effect=fake_urlopen):
+            upload_coldstart_to_nas("http://nas.local:8090", "tok", merged)
+        self.assertEqual(sent["url"], "http://nas.local:8090/family/v1/admin/import")
+        self.assertEqual(len(sent["body"]["cards"]), 3)
+        self.assertTrue(all(c["card_id"] and c["kind"] for c in sent["body"]["cards"]))
+        self.assertTrue(all(l["pinyin_norm"] for l in sent["body"]["lexicon"]))
 
     def test_voicepack_duration_guard_and_manifest(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

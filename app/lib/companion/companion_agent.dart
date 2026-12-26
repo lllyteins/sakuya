@@ -15,6 +15,7 @@ import 'package:http/http.dart' as http;
 import 'package:sqlite3/sqlite3.dart' show SqlError, SqliteException;
 
 import '../l10n/l10n.dart';
+import '../family_kb/family_cloud_permissions.dart';
 import '../family_kb/family_providers.dart';
 import '../notify/chat_alerts.dart' show companionHostKey;
 import '../state/chat_state.dart';

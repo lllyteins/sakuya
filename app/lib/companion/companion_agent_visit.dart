@@ -1166,9 +1166,17 @@ class _CompanionAgentVisit {
 
       Future<String> lookupFamilyWeb(String query, {bool? deep}) async {
         if (!ref.mounted) throw const DshClosedException('Companion room closed');
+        final perms = ref.read(familyCloudPermissionsProvider);
+        if (!perms.allowDelegate) {
+          throw StateError('Cloud delegation is disabled in settings');
+        }
         final delegate = ref.read(familyDeepSeekDelegateProvider);
         if (delegate == null) throw StateError('DeepSeek API key not configured');
-        return delegate.askOnline(query: query, needDeepThink: deep == true);
+        return delegate.askOnline(
+          query: query,
+          needDeepThink: deep == true,
+          allowWebSearch: perms.allowWebLookup,
+        );
       }
 
       final familyTools = companionFamilyKbTools(

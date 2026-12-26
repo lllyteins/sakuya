@@ -513,6 +513,7 @@ final class MlxLoopbackServer {
     delta: [String: Any],
     finishReason: String?
   ) {
+    let wireReason: Any = finishReason.map { $0 as Any } ?? NSNull()
     let payload: [String: Any] = [
       "id": id,
       "object": "chat.completion.chunk",
@@ -520,7 +521,7 @@ final class MlxLoopbackServer {
       "choices": [[
         "index": 0,
         "delta": delta,
-        "finish_reason": finishReason ?? NSNull(),
+        "finish_reason": wireReason,
       ]],
     ]
     guard let data = try? JSONSerialization.data(withJSONObject: payload),

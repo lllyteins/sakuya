@@ -19,6 +19,7 @@ class DeepSeekDelegate {
   Future<String> askOnline({
     required String query,
     bool needDeepThink = false,
+    bool allowWebSearch = true,
   }) async {
     final model = needDeepThink ? 'deepseek-reasoner' : 'deepseek-flash';
     final uri = Uri.parse('${baseUrl.replaceAll(RegExp(r'/+$'), '')}/v1/messages');
@@ -32,10 +33,11 @@ class DeepSeekDelegate {
       body: jsonEncode({
         'model': model,
         'max_tokens': 1024,
-        'tools': const [
-          {'type': 'deepseek_web_search', 'name': 'deepseek_web_search'},
-          {'type': 'deepseek_read_url', 'name': 'deepseek_read_url'},
-        ],
+        if (allowWebSearch)
+          'tools': const [
+            {'type': 'deepseek_web_search', 'name': 'deepseek_web_search'},
+            {'type': 'deepseek_read_url', 'name': 'deepseek_read_url'},
+          ],
         'messages': [
           {'role': 'user', 'content': query},
         ],

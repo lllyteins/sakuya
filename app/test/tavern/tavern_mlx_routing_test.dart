@@ -136,10 +136,11 @@ void main() {
     expect(unwiredCfg.baseUrl, 'https://api.deepseek.com');
   });
 
-  test('CompanionMind.onDeviceQwen35 falls back to deepseek-flash on serious/critical thermal', () {
+  test('CompanionMind.onDeviceQwen35 falls back to deepseek-flash on serious/critical thermal only when authorized', () {
     final local = CompanionMind.onDeviceQwen35(loopbackPort: 51234, loopbackToken: 'tok');
-    expect(local.effectiveForThermal('nominal', deepSeekApiKey: 'sk-1').provider, 'mlx_local');
-    final cooled = local.effectiveForThermal('serious', deepSeekApiKey: 'sk-1');
+    expect(local.effectiveForThermal('nominal', deepSeekApiKey: 'sk-1', allowCloudFallback: true).provider, 'mlx_local');
+    expect(local.effectiveForThermal('serious', deepSeekApiKey: 'sk-1').provider, 'mlx_local');
+    final cooled = local.effectiveForThermal('serious', deepSeekApiKey: 'sk-1', allowCloudFallback: true);
     expect(cooled.provider, 'deepseek');
     expect(cooled.model, 'deepseek-flash');
   });

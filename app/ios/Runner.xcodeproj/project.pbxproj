@@ -91,6 +91,7 @@
 		F1A000030000000000000105 /* MLXAudioSTT in Frameworks */ = {isa = PBXBuildFile; productRef = F1A000020000000000000105 /* MLXAudioSTT */; };
 		F1A000030000000000000106 /* MLXLMCommon in Frameworks */ = {isa = PBXBuildFile; productRef = F1A000020000000000000106 /* MLXLMCommon */; };
 		F1A000030000000000000107 /* MLXAudioCore in Frameworks */ = {isa = PBXBuildFile; productRef = F1A000020000000000000107 /* MLXAudioCore */; };
+		F1A000030000000000000108 /* Tokenizers in Frameworks */ = {isa = PBXBuildFile; productRef = F1A000020000000000000108 /* Tokenizers */; };
 		97C146FC1CF9000F007C117D /* Main.storyboard in Resources */ = {isa = PBXBuildFile; fileRef = 97C146FA1CF9000F007C117D /* Main.storyboard */; };
 		97C146FE1CF9000F007C117D /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 97C146FD1CF9000F007C117D /* Assets.xcassets */; };
 		97C147011CF9000F007C117D /* LaunchScreen.storyboard in Resources */ = {isa = PBXBuildFile; fileRef = 97C146FF1CF9000F007C117D /* LaunchScreen.storyboard */; };
@@ -382,6 +383,7 @@
 				F1A000030000000000000105 /* MLXAudioSTT in Frameworks */,
 				F1A000030000000000000106 /* MLXLMCommon in Frameworks */,
 				F1A000030000000000000107 /* MLXAudioCore in Frameworks */,
+				F1A000030000000000000108 /* Tokenizers in Frameworks */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -648,6 +650,7 @@
 				F1A000020000000000000105 /* MLXAudioSTT */,
 				F1A000020000000000000106 /* MLXLMCommon */,
 				F1A000020000000000000107 /* MLXAudioCore */,
+				F1A000020000000000000108 /* Tokenizers */,
 			);
 			productName = Runner;
 			productReference = 97C146EE1CF9000F007C117D /* Runner.app */;
@@ -725,6 +728,7 @@
 				F1A000020000000000000001 /* XCRemoteSwiftPackageReference "mlx-swift" */,
 				F1A000020000000000000002 /* XCRemoteSwiftPackageReference "mlx-swift-lm" */,
 				F1A000020000000000000003 /* XCRemoteSwiftPackageReference "mlx-audio-swift" */,
+				F1A000020000000000000004 /* XCRemoteSwiftPackageReference "swift-transformers" */,
 				781AD8BC2B33823900A9FFBB /* XCLocalSwiftPackageReference "Flutter/ephemeral/Packages/FlutterGeneratedPluginSwiftPackage" */,
 			);
 			productRefGroup = 97C146EF1CF9000F007C117D /* Products */;
@@ -1661,6 +1665,11 @@
 			package = F1A000020000000000000003 /* XCRemoteSwiftPackageReference */;
 			productName = MLXAudioCore;
 		};
+		F1A000020000000000000108 /* Tokenizers */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = F1A000020000000000000004 /* XCRemoteSwiftPackageReference */;
+			productName = Tokenizers;
+		};
 /* End XCSwiftPackageProductDependency section */
 /* Begin XCRemoteSwiftPackageReference section */
 		F1A000020000000000000001 /* XCRemoteSwiftPackageReference "mlx-swift" */ = {
@@ -1685,6 +1694,14 @@
 			requirement = {
 				kind = exactVersion;
 				version = 0.2.0;
+			};
+		};
+		F1A000020000000000000004 /* XCRemoteSwiftPackageReference "swift-transformers" */ = {
+			isa = XCRemoteSwiftPackageReference;
+			repositoryURL = "https://github.com/huggingface/swift-transformers.git";
+			requirement = {
+				kind = exactVersion;
+				version = 1.4.0;
 			};
 		};
 /* End XCRemoteSwiftPackageReference section */

@@ -18,9 +18,13 @@ List<CompanionAgentToolBinding> companionFamilyKbTools({
     required Map<String, Object?> args,
   }) queueMcp,
   required Future<String> Function(String query, {bool? deep}) onlineLookup,
+  String? defaultScope,
   DateTime Function() now = DateTime.now,
 }) {
   var counter = 0;
+  final fallbackScope = (defaultScope != null && preset.scopes.contains(defaultScope))
+      ? defaultScope
+      : (preset.scopes.contains('real:family') ? 'real:family' : preset.scopes.first);
   CompanionAgentToolResult failure(String code, String message) => CompanionAgentToolResult(
     content: jsonEncode({'ok': false, 'code': code, 'message': message}),
     isError: true,
@@ -99,10 +103,9 @@ List<CompanionAgentToolBinding> companionFamilyKbTools({
         }
         final text = rawText.trim();
         if (text.length > 2000) return failure('invalid_arguments', 'text is too long');
-        final defaultScope = preset.scopes.contains('real:family') ? 'real:family' : preset.scopes.first;
         final rawScope = call.input['scope'];
         final declaredScope = rawScope is String ? rawScope : '';
-        final scope = declaredScope.isNotEmpty ? declaredScope : defaultScope;
+        final scope = declaredScope.isNotEmpty ? declaredScope : fallbackScope;
         if (!preset.scopes.contains(scope)) {
           return failure('scope_not_allowed', 'scope $scope is not allowed for this device');
         }

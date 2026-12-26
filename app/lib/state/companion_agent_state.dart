@@ -9,6 +9,7 @@ import '../companion/companion_agent.dart';
 import '../companion/companion_mind.dart';
 import '../companion/companion_memory_worker.dart';
 import '../companion/companion_state.dart';
+import '../family_kb/family_cloud_permissions.dart';
 import '../family_kb/family_providers.dart';
 import '../usage/usage_stats.dart';
 import 'connection_state.dart';
@@ -18,16 +19,21 @@ import 'settings_state.dart';
 
 /// What she actually thinks with: on-device Qwen3.5-4B over the local MLX loopback
 /// when preferred and available, otherwise the configured cloud mind, always passing
-/// through thermal throttling fallback to deepseek-flash.
+/// through thermal throttling fallback to deepseek-flash only when explicitly authorized.
 final companionEffectiveMindProvider = Provider<CompanionMind>((ref) {
   final settings = ref.watch(settingsProvider);
   final configured = settings.companionMind;
   final local = ref.watch(familyLocalMindProvider);
   final preferOnDevice = ref.watch(familyPreferOnDeviceProvider);
   final thermal = ref.watch(familyMlxStatusProvider).asData?.value?.thermalLevel ?? 'nominal';
+  final allowThermalFallback = ref.watch(familyCloudPermissionsProvider).allowThermalFallback;
   final explicitOther = settings.companionPicked != null && settings.companionPicked!.provider != 'mlx_local';
   final base = preferOnDevice && local != null && !explicitOther ? local : configured;
-  return base.effectiveForThermal(thermal, deepSeekApiKey: settings.apiKey);
+  return base.effectiveForThermal(
+    thermal,
+    deepSeekApiKey: settings.apiKey,
+    allowCloudFallback: allowThermalFallback,
+  );
 });
 
 /// A mode or connection change does not create a second chat runtime. Windows

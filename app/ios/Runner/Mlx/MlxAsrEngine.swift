@@ -66,10 +66,6 @@ final class MlxAsrEngine {
   private var activeContextPrompt: String = ""
 
   init() {
-    audioSession.setOutputStop { [weak self] in
-      guard let self, let engine = self.audioEngine else { return }
-      _ = DshAudioTryEngineStop(engine)
-    }
     audioSession.onRevoked = { [weak self] _ in
       self?.stopMicEngine()
     }
@@ -121,6 +117,10 @@ final class MlxAsrEngine {
 
   private func startMicIntoRingBuffer() {
     precondition(Thread.isMainThread)
+    guard !audioSession.isHeld else { return }
+    let engine = AVAudioEngine()
+    // Register right before acquire() because release() / onRevoked clear stopOutput.
+    audioSession.setOutputStop { [engine] in _ = DshAudioTryEngineStop(engine) }
     do {
       try audioSession.acquire()
     } catch {
@@ -129,7 +129,6 @@ final class MlxAsrEngine {
     var started = false
     defer { if !started { audioSession.release() } }
 
-    let engine = AVAudioEngine()
     let input = engine.inputNode
     let hwFormat = input.outputFormat(forBus: 0)
     guard hwFormat.sampleRate > 0, hwFormat.channelCount > 0,

@@ -8,20 +8,32 @@ import UIKit
 final class MlxTtsEngine: NSObject, AVSpeechSynthesizerDelegate {
   static let shared = MlxTtsEngine()
 
+  /// False until Phase Next wires MLXAudioTTS synthesis; keeps ReadAloudController on
+  /// configured `speechOutFor(...)` instead of silently stubbing `.voicepack` playback.
+  static let ttsWired = false
+
   private let synthesizer = AVSpeechSynthesizer()
   private var activeUtteranceId: String?
   private var utteranceIds: [ObjectIdentifier: String] = [:]
+  private var routeChangeObserver: NSObjectProtocol?
   var onProgress: ((String, String) -> Void)?
 
   override init() {
     super.init()
     synthesizer.delegate = self
-    NotificationCenter.default.addObserver(
-      self,
-      selector: #selector(handleRouteChange(_:)),
-      name: AVAudioSession.routeChangeNotification,
-      object: nil
-    )
+    routeChangeObserver = NotificationCenter.default.addObserver(
+      forName: AVAudioSession.routeChangeNotification,
+      object: nil,
+      queue: .main
+    ) { [weak self] note in
+      self?.handleRouteChange(note)
+    }
+  }
+
+  deinit {
+    if let routeChangeObserver {
+      NotificationCenter.default.removeObserver(routeChangeObserver)
+    }
   }
 
   func speakChunk(
@@ -36,7 +48,8 @@ final class MlxTtsEngine: NSObject, AVSpeechSynthesizerDelegate {
     activeUtteranceId = utteranceId
 
     let thermal = ProcessInfo.processInfo.thermalState
-    let useSystem = preferSystemFallback || thermal == .serious || thermal == .critical || voicepackPath == nil
+    let hasVoicepack = Self.ttsWired && Self.hasVoicepackSafetensors(at: voicepackPath)
+    let useSystem = preferSystemFallback || thermal == .serious || thermal == .critical || !hasVoicepack
 
     if useSystem {
       speakWithSystemVoice(utteranceId: utteranceId, text: text)
@@ -48,6 +61,20 @@ final class MlxTtsEngine: NSObject, AVSpeechSynthesizerDelegate {
     onProgress?(utteranceId, "first_audio")
     onProgress?(utteranceId, "done")
     return true
+  }
+
+  private static func hasVoicepackSafetensors(at path: String?) -> Bool {
+    guard let path, !path.isEmpty else { return false }
+    var isDir: ObjCBool = false
+    guard FileManager.default.fileExists(atPath: path, isDirectory: &isDir) else { return false }
+    if !isDir.boolValue {
+      return path.hasSuffix(".safetensors")
+    }
+    guard let enumerator = FileManager.default.enumerator(atPath: path) else { return false }
+    for case let item as String in enumerator {
+      if item.hasSuffix(".safetensors") { return true }
+    }
+    return false
   }
 
   func stop() {
@@ -106,7 +133,7 @@ final class MlxTtsEngine: NSObject, AVSpeechSynthesizerDelegate {
     if let id, activeUtteranceId == id { activeUtteranceId = nil }
   }
 
-  @objc private func handleRouteChange(_ note: Notification) {
+  private func handleRouteChange(_ note: Notification) {
     guard let raw = note.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt,
           let reason = AVAudioSession.RouteChangeReason(rawValue: raw),
           reason == .oldDeviceUnavailable else {

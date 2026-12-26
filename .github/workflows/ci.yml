@@ -49,9 +49,9 @@ jobs:
           flutter test \
             test/family_kb/ \
             test/tavern/tavern_mlx_routing_test.dart \
-            test/speech/read_aloud_emotion_test.dart \
+            test/speech/ \
             test/diagnostics/phase5_thermal_storage_test.dart \
-            test/modes/slim_mode_test.dart \
+            test/modes/ \
             test/arch/
 
   macos-ios-compile:

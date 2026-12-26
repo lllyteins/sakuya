@@ -284,6 +284,7 @@ class FamilyModelDownloadController extends Notifier<Map<String, FamilyModelDown
   }
 
   void _invalidateModelReady(String modelId) {
+    if (!ref.mounted) return;
     if (modelId == familyQwen35ModelId) {
       ref.invalidate(familyQwen35ModelReadyProvider);
     }

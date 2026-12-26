@@ -504,6 +504,9 @@ func (s *Server) handleAdminImport(w http.ResponseWriter, r *http.Request) {
 			lexImported++
 		}
 		for _, f := range req.FaceAnchors {
+			if f.AnchorID == "" || f.PersonID == "" {
+				continue
+			}
 			raw, err := base64.StdEncoding.DecodeString(f.EmbeddingF32B64)
 			if err != nil || len(raw) != 512*4 {
 				continue

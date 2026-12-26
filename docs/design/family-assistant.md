@@ -38,7 +38,7 @@
 | 模块角色 | 首选模型名称 | 精确权重 ID (Hugging Face 公开仓库) | 量化与推理运行时 | 实测权重 / 活跃内存 | 核心职责与选型依据 |
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | **日常助手主脑** | **`Qwen3.5-4B`** *(语音低内存备选: `Qwen3.5-2B`)* | `mlx-community/Qwen3.5-4B-4bit` | MLX 4-bit (`mlx-swift-lm`) | **~2.89 GB** *(2B 约 1.4 GB)* | 默认 Non-Thinking 秒回；中文口语最地道无翻译腔；`3:1` Gated DeltaNet 混合线性注意力省 70%+ KV Cache；原生支持图文理解与并行 Tool Calling |
-| **酒馆 RP 主脑** | **`Gemma 4 E2B`** | `mlx-community/gemma-4-e2b-it-4bit` | MLX 4-bit (`mlx-swift-lm`) | **~3.55 GB（3.31 GiB）** | 小说级细腻文笔、心理与氛围渲染极强，无机械说教感；进入酒馆时由槽位管理器自动卸载 Qwen 切入 |
+| **酒馆 RP 主脑** | **`Gemma 4 E2B`** | `mlx-community/gemma-4-e2b-it-4bit` *(Phase 6 可选 QAT 纯文本烘焙 `google/gemma-4-E2B-it-qat-mobile-transformers` 磁盘直降至 ~2.60 GB)* | MLX 4-bit (`MLXLLM` / `mlx-swift-lm`) | **磁盘 3.55 GB / 活跃 ~2.60 GB** *(自动剥离 611 MB `audio_tower` + 335 MB `vision_tower`，保留 1.03 GB 35 层解码器 + 226 MB 词表 + 1.34 GB `mmap` PLE)* | 小说级细腻文笔、心理与氛围渲染极强，无机械说教感；进入酒馆时由槽位管理器自动卸载 Qwen 切入 |
 | **语音检测 (VAD)** | **`Silero VAD v5`** | `snakers4/silero-vad` (CoreML/ONNX) | CPU 推理 | **~10 MB** | 按键 0.15s 瞬时启动人声切分与静音判停 (`1.0s`)，防静音段触发 ASR 幻觉 |
 | **上下文语音识别 (ASR)** | **`Qwen3-ASR-0.6B`** | `mlx-community/Qwen3-ASR-0.6B-4bit` *(或 `6bit`)* | MLX 4/6-bit (`mlx-audio-swift`) | **~675 MB** | LLM-Decoder 架构，原生支持 System Prompt 上下文注入 + 解码期 Token-ID Trie 动态热词偏置；覆盖普通话、中英混说及 22 种中文方言 |
 | **本地情感克隆 TTS (酒馆主力)** | **`Qwen3-TTS-12Hz-0.6B`** | 克隆版: `mlx-community/Qwen3-TTS-12Hz-0.6B-Base-5bit`（支持 `.voicepack` 克隆，**无 `style` 自然语言分支**）；指令版: `Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice`（9 个内置说话人支持 `style:`） | MLX 5-bit (`mlx-audio-swift` / `MLXAudioTTS`) | **权重 1.69 GB** *(仅挂解码器 ~1.2 GB，分时互斥)* | 3~5 秒零样本音色克隆靠切换 5 个预编码情绪 `.safetensors` 控制情绪；12Hz 多码本流式解码首包 `<100ms`，输出 `24kHz` 单声道 PCM |
@@ -85,7 +85,10 @@
 
 #### 优化 2：酒馆「端侧主模型 + 云端异步辅助模型」拆解 —— 彻底消灭酒馆连聊过热！
 * **痛点**：酒馆开启 Agent 增强层（导演提示、状态栏变量结算、前情提要压缩）后，如果主回复和后台回合后整理全在手机 GPU 上跑，每轮等于连续跑两次大模型，手机必热。
-* **巧思**：直接利用 `app/lib/tavern/tavern_provider.dart` 现成设计好的 **`auxiliary`（辅助模型，默认 `thinking: false`）双通道机制**！主通道（`activeChannel`）指向本地 `127.0.0.1` 的 **`Gemma 4 E2B`** 负责即时文学对白（保护隐私与文风）；而 `auxiliary` 辅助通道自动指向云端超便宜的 **`deepseek-flash`**（无网离线时则推迟到累计 10 轮或连 Wi-Fi 后批处理）——**让手机 GPU 每回合严格只跑一次短解码，发热直降一半！**
+* **巧思**：直接利用 `app/lib/tavern/tavern_provider.dart` 现成设计好的 **`auxiliary`（辅助模型，默认 `thinking: false`）双通道机制**！主通道（`activeChannel`）指向本地 `127.0.0.1` 的 **`Gemma 4 E2B`** 负责即时文学对白（保护隐私与文风）；`auxiliary` 辅助通道按三级阶梯自动路由：
+  1. **有网在线**：自动指向云端超便宜的 **`deepseek-flash`**（`0 MB` 本机内存、`0` 本机 GPU 发热）；
+  2. **无网离线（当前 MVP）**：`auxiliary = null`，回合后整理推迟到累计 10 轮或连 Wi-Fi 后批处理；
+  3. **无网离线（Phase 6 热插拔升级 · iOS 26+）**：将 `auxiliary` 路由至 `MlxLoopbackServer` 虚拟模型 `"apple-ane-aux"`，底层调用 Apple `FoundationModels`（`SystemLanguageModel.default` 原生运行于 **Apple Neural Engine**，约 1/13 GPU 能耗且 **0 MB** App Jetsam 占用，绝不驱逐 GPU 上的 `Gemma 4 E2B`）。
 
 #### 优化 3：Action Button `<150ms` 原生环形缓冲抢先录音（`Record-While-Loading`）
 * **改造 `app/ios/Runner/SiriIntents.swift` 与 `VoiceChannel.swift`**：原版 `VoiceInputIntent` 只跳转打开输入框不自动开麦。我们新增专属 `QuickCaptureIntent`（iOS 18+ 遵循 `AudioRecordingIntent` 协议，实现锁屏免解锁绑定 iPhone 16 侧边 Action Button 与锁屏 `ControlWidget`）：
@@ -385,6 +388,10 @@ stateDiagram-v2
 4. **音频硬件即用即停**：严禁后台常驻麦克风监听；松手且 VAD 静音 `1.0s` 后立即 `audioEngine.stop()` 并释放硬件会话；**蓝牙耳机断开（`routeChangeNotification == .oldDeviceUnavailable`）毫秒级暂停 TTS 外放**（防半夜惊醒宝宝）。
 5. **复读死循环硬熔断**：本地解码循环检测连续 3 次 6-gram 重复立即终止生成；助手 `max_tokens` 默认锁 `300`，酒馆锁 `600`。
 6. **C++ 崩溃死循环熔断器（`loading_guard`）**：每次 `loadModel` 前写 `UserDefaults` 标志位并 `synchronize`，首帧推理完成后清除；若上次死在加载途中，下次启动自动进入 Safe Mode 跳过该本地模型、无感回退云端 DeepSeek API 并提示重校验模型文件。
+7. **`Gemma 4 E2B` 端侧接线铁律（`mlx-swift-lm 3.33.0`）**：
+   * **工厂限定**：`.gemma4_e2b` 必须严格经由 **`MLXLLM.LLMModelFactory.shared`** 加载（**严禁**使用 `MLXVLM.VLMModelFactory`），由 `Gemma4Model.sanitize(weights:)` 自动剥离 `vision_tower` + `audio_tower` + 20 层冗余共享 KV 投影，将活跃占用压至 `~2.60 GB`。
+   * **PLE `mmap` 与 256 MB 缓存上限**：严禁在加载期主动触碰/预热全部 `embed_tokens_per_layer` 页；`.gemma4_e2b` 槽位固定设置 `MLX.Memory.cacheLimit = 256 * 1024 * 1024`（`256 MB`），为冷 PLE 按需缺页留足统一内存余量。
+   * **会话级混合 KV Cache 与分块 Prefill**：复用 `model.newCache(parameters:)` 返回的 `[any KVCache]`（`28` 层 `RotatingKVCache(512)` + `7` 层全局 MQA，`num_kv_shared_layers = 20`）跨多轮酒馆对话持久化，并设置 `prefillStepSize = 512` 避免长角色卡 Prefill 触发 Metal 命令缓冲尖峰。
 
 ### 7.2 双端“零垃圾越堆越多”硬配额表（跑三年无需人工清垃圾）
 
@@ -492,3 +499,10 @@ mcp_upstreams:
   2. 验证 `2 × 5MB` 环形脱敏日志与 `1GB` 媒体 LRU 缩略图降级。
   3. 输出一键构建自签 IPA 脚本与绿联 NAS 一键部署说明文档，完成男主（标准全功能模式）与女主（精简家庭育儿模式）两套预设校核。
 * **验收门禁**：全量 `flutter test`、`dart test`、`go test`、`test-channel-contract.py` 全绿，真机连续 20 轮混合交互（语音 + 检索 + 酒馆 + 生图）无 OOM、无后台崩溃、无未回收临时文件。
+
+### Phase 6（可选热插拔演进 / Post-MVP Drop-In Upgrades）
+以下三项升级完全复用现有 `127.0.0.1` 回环网关与 `ModelSourceResolver` 解耦边界，**零改动 Dart 业务逻辑与 SQLite Schema**，可按需独立开启：
+1. **6.1 `apple-ane-aux`（iOS 26 `FoundationModels` ANE 离线辅助摘要）**：在 `MlxLoopbackServer.swift` 内通过 `#if canImport(FoundationModels)` + `if #available(iOS 26.0, *), SystemLanguageModel.default.isAvailable` 暴露虚拟模型 `"apple-ane-aux"`，为无网酒馆提供 0 App Jetsam、~1/13 GPU 能耗的离线回合整理。
+2. **6.2 `bakery/bake_gemma4_qat_text.py`（官方 INT4 QAT + 去多模态塔 `2.60 GB` 瘦身包）**：从 `google/gemma-4-E2B-it-qat-mobile-transformers` 导出 4-bit MLX（`group_size=64`）并磁盘级剥离 `vision_tower.*` / `audio_tower.*`，立省 `946 MB` 下载与存储并提升中文 RP 人设稳定性。
+3. **6.3 `QuantizedKVCache`（`kvBits: 8`）**：若真机酒馆长会话突破 `16k` 上下文，在 `MlxLoopbackServer.swift` 的 `GenerateParameters` 中开启 `kvBits: 8, kvGroupSize: 64` 即可单参数平滑启用。
+

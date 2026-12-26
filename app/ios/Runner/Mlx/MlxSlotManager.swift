@@ -15,7 +15,9 @@ enum BrainSlot: String, CaseIterable {
     switch self {
     case .none: return 0
     case .qwen35_4b: return 2500
-    case .gemma4_e2b: return 3550
+    // Post-MLXLLM.Gemma4Model.sanitize(weights:) footprint (strips 946 MB vision+audio towers;
+    // 1.03 GB dense decoder + 226 MB embed_tokens + mmap-paged 1.34 GB PLE lookup table).
+    case .gemma4_e2b: return 2600
     case .flux2_klein: return 2900
     }
   }
@@ -136,11 +138,17 @@ final class MlxSlotManager {
       defaults.set(target.rawValue, forKey: Self.loadingGuardKey)
       defaults.synchronize()
 
-      if target == .flux2_klein {
-        setCacheLimitLocked(32 * 1024 * 1024)
-      } else {
-        setCacheLimitLocked(512 * 1024 * 1024)
+      let limit: Int
+      switch target {
+      case .flux2_klein:
+        limit = 32 * 1024 * 1024
+      case .gemma4_e2b:
+        // Tighter 256 MB Metal buffer pool leaves unified RAM headroom for mmap-paged 1.34 GB PLE rows.
+        limit = 256 * 1024 * 1024
+      case .qwen35_4b, .none:
+        limit = 512 * 1024 * 1024
       }
+      setCacheLimitLocked(limit)
 
       activeSlot = target
       activeModelPath = modelPath

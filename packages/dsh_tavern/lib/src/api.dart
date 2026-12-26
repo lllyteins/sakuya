@@ -482,6 +482,7 @@ class TavernModelConfig {
     this.thinking = false,
     this.headers = const {},
     this.auxiliary,
+    this.deferAuxiliary = false,
   });
 
   final Future<String?> Function() apiKey;
@@ -503,6 +504,11 @@ class TavernModelConfig {
   /// the current channel, using DeepSeek flash or the configured generic model
   /// with thinking disabled. An explicit configuration is used as supplied.
   final TavernModelConfig? auxiliary;
+
+  /// When true and [auxiliary] is null, background director/secret helper jobs
+  /// are explicitly skipped/deferred instead of falling back to the main model
+  /// (prevents running on-device Gemma twice per turn when offline or unauthorized).
+  final bool deferAuxiliary;
 }
 
 /// The tavern. One per app; [open] it on the app's support directory.

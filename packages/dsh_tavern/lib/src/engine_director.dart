@@ -768,6 +768,9 @@ class _DirectorCoordinator {
       if (input.length > 1024 * 1024 || utf8.encode(input).length > 1024 * 1024) {
         throw const TavernModelException(TavernFailure.contextTooLong, 'director_input_limit');
       }
+      if (job.originalConfig.deferAuxiliary && job.originalConfig.auxiliary == null) {
+        return;
+      }
       final config = _auxiliaryModelConfig(job.originalConfig);
       final body = <String, Object?>{
         'messages': [

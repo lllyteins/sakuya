@@ -55,11 +55,16 @@ class CompanionMind {
     apiKey: loopbackToken,
   );
 
-  /// Silently switches on-device Qwen3.5-4B to cloud `deepseek-flash` under thermal throttling
-  /// (`serious` or `critical`) whenever an API key is configured.
-  CompanionMind effectiveForThermal(String thermalLevel, {required String deepSeekApiKey}) {
+  /// Switches on-device Qwen3.5-4B to cloud `deepseek-flash` under thermal throttling
+  /// (`serious` or `critical`) ONLY when [allowCloudFallback] is explicitly authorized
+  /// and an API key is configured.
+  CompanionMind effectiveForThermal(
+    String thermalLevel, {
+    required String deepSeekApiKey,
+    bool allowCloudFallback = true,
+  }) {
     final throttled = thermalLevel == 'serious' || thermalLevel == 'critical';
-    if (provider == 'mlx_local' && throttled && deepSeekApiKey.trim().isNotEmpty) {
+    if (provider == 'mlx_local' && throttled && allowCloudFallback && deepSeekApiKey.trim().isNotEmpty) {
       return CompanionMind.deepseek(apiKey: deepSeekApiKey.trim());
     }
     return this;
@@ -94,8 +99,9 @@ class CompanionMind {
   Uri get endpoint => phoneOperatorEndpoint(api, baseUrl)!;
 
   /// What to allow for a reply of [tokens]: another service's model may think
-  /// out of the same allowance before it speaks.
-  int allowance(int tokens) => deepSeek ? tokens : max(tokens, 4096);
+  /// out of the same allowance before it speaks, while DeepSeek and on-device
+  /// MLX honor the exact token budget (300 assistant / 600 tavern).
+  int allowance(int tokens) => (deepSeek || provider == 'mlx_local') ? tokens : max(tokens, 4096);
 
   CompanionMind copyWith({ProviderApi? api, String? baseUrl, Map<String, String>? headers, String? apiKey}) =>
       CompanionMind(

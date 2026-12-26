@@ -3,6 +3,10 @@ import UIKit
 #if canImport(MLX)
 import MLX
 #endif
+#if canImport(MLXLLM) && canImport(MLXLMCommon)
+import MLXLLM
+import MLXLMCommon
+#endif
 
 enum BrainSlot: String, CaseIterable {
   case none = "none"
@@ -23,12 +27,41 @@ enum BrainSlot: String, CaseIterable {
   }
 }
 
-/// Exclusive 8 GB unified-memory slot state machine with crash-loop circuit breaker (`loading_guard`)
-/// and 30-second background eviction to avoid iOS Jetsam and Metal background submission crashes.
+enum MlxGenerationError: LocalizedError {
+  case unsupportedBuild
+  case modelNotLoaded
+  case gpuSuspended
+  case loadFailed(String)
+
+  var errorDescription: String? {
+    switch self {
+    case .unsupportedBuild:
+      return "MLXLLM inference is not linked in this build"
+    case .modelNotLoaded:
+      return "No on-device MLX model is currently loaded"
+    case .gpuSuspended:
+      return "On-device GPU execution is suspended in background"
+    case .loadFailed(let msg):
+      return msg
+    }
+  }
+}
+
+/// Exclusive 8 GB unified-memory slot state machine with crash-loop circuit breaker (`loading_guard`),
+/// real `MLXLLM.LLMModelFactory` container ownership, and 25-second background eviction.
 final class MlxSlotManager {
   static let shared = MlxSlotManager()
   static let loadingGuardKey = "familypocket.mlx.loading_guard"
   static let backgroundEvictionDelay: TimeInterval = 25.0
+
+  /// True when this binary links `MLX` + `MLXLLM` + `MLXLMCommon` and can load real weights.
+  static var inferenceSupported: Bool {
+    #if canImport(MLX) && canImport(MLXLLM) && canImport(MLXLMCommon)
+    return true
+    #else
+    return false
+    #endif
+  }
 
   private let queue = DispatchQueue(label: "app.familypocket.mlx.slot")
   private let defaults: UserDefaults
@@ -41,6 +74,13 @@ final class MlxSlotManager {
   private(set) var cacheLimitBytes: Int = 512 * 1024 * 1024
   private var gpuExecutionAllowed: Bool = true
 
+  #if canImport(MLX) && canImport(MLXLLM) && canImport(MLXLMCommon)
+  private var loadedContainer: ModelContainer?
+  #endif
+
+  /// Optional test-only loader seam. Always `nil` in production so nonexistent paths fail loudly.
+  var testLoadHandler: ((BrainSlot, String) -> Bool)?
+
   private var backgroundTimer: DispatchWorkItem?
   private var backgroundTaskId: UIBackgroundTaskIdentifier = .invalid
   private var inFlightGeneration: Task<Void, Never>?
@@ -48,6 +88,16 @@ final class MlxSlotManager {
 
   var isGpuExecutionAllowed: Bool {
     queue.sync { gpuExecutionAllowed }
+  }
+
+  var hasLoadedModel: Bool {
+    queue.sync {
+      #if canImport(MLX) && canImport(MLXLLM) && canImport(MLXLMCommon)
+      return activeSlot != .none && (loadedContainer != nil || testLoadHandler != nil)
+      #else
+      return activeSlot != .none && testLoadHandler != nil
+      #endif
+    }
   }
 
   init(defaults: UserDefaults = .standard) {
@@ -111,54 +161,174 @@ final class MlxSlotManager {
     }
   }
 
-  /// Switches the exclusive brain slot, always evicting the previous slot and clearing GPU cache first.
+  /// Switches the exclusive brain slot, always evicting the previous slot, draining GPU,
+  /// clearing cache, and loading the real `MLXLLM` container from [modelPath] on disk.
   func switchBrainSlot(to target: BrainSlot, modelPath: String?) -> (ok: Bool, loadMs: Int) {
     let start = ProcessInfo.processInfo.systemUptime
     return queue.sync {
       if target != .none, let tripped = safeModeTripped, tripped == target.rawValue {
         return (false, 0)
       }
-      if activeSlot == target && activeModelPath == modelPath {
+      if activeSlot == target && activeModelPath == modelPath && (target == .none || hasLoadedModelLocked()) {
         return (true, 0)
       }
 
       // Evict previous slot before allocating next weights to guarantee zero overlap in 8 GB RAM.
-      inFlightGeneration?.cancel()
-      inFlightGeneration = nil
-      activeSlot = .none
-      activeModelPath = nil
-      clearGpuCacheLocked()
+      evictCurrentLocked()
 
       if target == .none {
         let elapsed = Int((ProcessInfo.processInfo.systemUptime - start) * 1000)
         return (true, elapsed)
       }
 
-      // Set loading_guard before weight mmap/load; cleared only after load succeeds.
+      guard gpuExecutionAllowed else {
+        return (false, 0)
+      }
+      guard let path = modelPath?.trimmingCharacters(in: .whitespacesAndNewlines), !path.isEmpty else {
+        return (false, 0)
+      }
+
+      // Test seam for unit tests without gigabyte weights on disk.
+      if let testLoader = testLoadHandler {
+        guard testLoader(target, path) else {
+          return (false, Int((ProcessInfo.processInfo.systemUptime - start) * 1000))
+        }
+        applyCacheLimitForSlotLocked(target)
+        activeSlot = target
+        activeModelPath = path
+        return (true, Int((ProcessInfo.processInfo.systemUptime - start) * 1000))
+      }
+
+      var isDir: ObjCBool = false
+      guard FileManager.default.fileExists(atPath: path, isDirectory: &isDir), isDir.boolValue else {
+        return (false, Int((ProcessInfo.processInfo.systemUptime - start) * 1000))
+      }
+
+      // Set loading_guard before weight mmap/load; cleared on normal completion or caught failure.
       defaults.set(target.rawValue, forKey: Self.loadingGuardKey)
       defaults.synchronize()
 
-      let limit: Int
-      switch target {
-      case .flux2_klein:
-        limit = 32 * 1024 * 1024
-      case .gemma4_e2b:
-        // Tighter 256 MB Metal buffer pool leaves unified RAM headroom for mmap-paged 1.34 GB PLE rows.
-        limit = 256 * 1024 * 1024
-      case .qwen35_4b, .none:
-        limit = 512 * 1024 * 1024
+      applyCacheLimitForSlotLocked(target)
+
+      #if canImport(MLX) && canImport(MLXLLM) && canImport(MLXLMCommon)
+      var loadSuccess = false
+      if target == .qwen35_4b || target == .gemma4_e2b {
+        let sem = DispatchSemaphore(value: 0)
+        var loaded: ModelContainer?
+        Task.detached(priority: .userInitiated) {
+          defer { sem.signal() }
+          do {
+            // Strictly use LLMModelFactory.shared (spec §7.1): strips 946 MB vision+audio towers on Gemma 4 E2B.
+            let cfg = ModelConfiguration(directory: URL(fileURLWithPath: path))
+            loaded = try await LLMModelFactory.shared.loadContainer(configuration: cfg)
+          } catch {
+            loaded = nil
+          }
+        }
+        sem.wait()
+        if let container = loaded {
+          loadedContainer = container
+          activeSlot = target
+          activeModelPath = path
+          loadSuccess = true
+        }
       }
-      setCacheLimitLocked(limit)
-
-      activeSlot = target
-      activeModelPath = modelPath
-
       defaults.removeObject(forKey: Self.loadingGuardKey)
       defaults.synchronize()
-
+      if !loadSuccess {
+        clearGpuCacheLocked()
+      }
       let elapsed = Int((ProcessInfo.processInfo.systemUptime - start) * 1000)
-      return (true, elapsed)
+      return (loadSuccess, elapsed)
+      #else
+      defaults.removeObject(forKey: Self.loadingGuardKey)
+      defaults.synchronize()
+      let elapsed = Int((ProcessInfo.processInfo.systemUptime - start) * 1000)
+      return (false, elapsed)
+      #endif
     }
+  }
+
+  /// Runs real streaming chat generation against the currently loaded `ModelContainer`.
+  func generateChat(
+    messages: [[String: any Sendable]],
+    tools: [[String: any Sendable]]?,
+    maxTokens: Int,
+    temperature: Double,
+    onChunk: @escaping @Sendable (String) -> Void
+  ) async throws -> (text: String, finishReason: String, toolCalls: [[String: Any]]) {
+    #if canImport(MLX) && canImport(MLXLLM) && canImport(MLXLMCommon)
+    let container: ModelContainer? = queue.sync {
+      guard gpuExecutionAllowed else { return nil }
+      return loadedContainer
+    }
+    guard isGpuExecutionAllowed else {
+      throw MlxGenerationError.gpuSuspended
+    }
+    guard let container else {
+      throw MlxGenerationError.modelNotLoaded
+    }
+
+    let clampedMax = max(16, min(maxTokens, 2048))
+    let params = GenerateParameters(
+      maxTokens: clampedMax,
+      temperature: Float(max(0.0, min(temperature, 2.0))),
+      prefillStepSize: 512
+    )
+
+    return try await container.perform { context in
+      let userInput = UserInput(messages: messages, tools: tools)
+      let lmInput = try await context.processor.prepare(input: userInput)
+      let stream = try MLXLMCommon.generate(
+        input: lmInput,
+        parameters: params,
+        context: context,
+        tools: tools
+      )
+
+      var fullText = ""
+      var recentTokens: [String] = []
+      var toolCalls: [[String: Any]] = []
+      var finishReason = "stop"
+
+      for await item in stream {
+        if Task.isCancelled || !self.isGpuExecutionAllowed {
+          finishReason = "stop"
+          break
+        }
+        switch item {
+        case .chunk(let piece):
+          if piece.isEmpty { continue }
+          fullText += piece
+          recentTokens.append(piece)
+          if recentTokens.count > 64 {
+            recentTokens.removeFirst(recentTokens.count - 64)
+          }
+          onChunk(piece)
+          if MlxLoopbackServer.hasRepetitionLoop(recentTokens) {
+            finishReason = "stop"
+            break
+          }
+        case .toolCall(let call):
+          let args = call.function.arguments.mapValues { $0.anyValue }
+          toolCalls.append([
+            "id": call.id ?? "call_\(UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(12))",
+            "name": call.function.name,
+            "arguments": args,
+          ])
+        case .reasoning(_), .info(_):
+          break
+        }
+      }
+
+      if !toolCalls.isEmpty {
+        finishReason = "tool_calls"
+      }
+      return (fullText, finishReason, toolCalls)
+    }
+    #else
+    throw MlxGenerationError.unsupportedBuild
+    #endif
   }
 
   /// Temporarily evicts the 4B brain slot while running a memory-sensitive stage (e.g. 4s voicepack encode).
@@ -173,27 +343,6 @@ final class MlxSlotManager {
     return try body()
   }
 
-  func evictAll(reason: String, allowGpuCalls: Bool = true) {
-    var didEvict = false
-    queue.sync {
-      inFlightGeneration?.cancel()
-      inFlightGeneration = nil
-      if activeSlot != .none || asrLoaded || ttsLoaded {
-        didEvict = true
-      }
-      activeSlot = .none
-      activeModelPath = nil
-      asrLoaded = false
-      ttsLoaded = false
-      if allowGpuCalls {
-        clearGpuCacheLocked()
-      }
-    }
-    if didEvict {
-      onSlotEvicted?(reason)
-    }
-  }
-
   func setAsrLoaded(_ loaded: Bool) {
     queue.sync { asrLoaded = loaded }
   }
@@ -204,6 +353,44 @@ final class MlxSlotManager {
 
   func setCacheLimit(_ bytes: Int) {
     queue.sync { setCacheLimitLocked(bytes) }
+  }
+
+  private func hasLoadedModelLocked() -> Bool {
+    #if canImport(MLX) && canImport(MLXLLM) && canImport(MLXLMCommon)
+    return loadedContainer != nil || testLoadHandler != nil
+    #else
+    return testLoadHandler != nil
+    #endif
+  }
+
+  private func evictCurrentLocked() {
+    inFlightGeneration?.cancel()
+    inFlightGeneration = nil
+    #if canImport(MLX)
+    if gpuExecutionAllowed {
+      MLX.Stream.gpu.synchronize()
+    }
+    #endif
+    #if canImport(MLX) && canImport(MLXLLM) && canImport(MLXLMCommon)
+    loadedContainer = nil
+    #endif
+    activeSlot = .none
+    activeModelPath = nil
+    clearGpuCacheLocked()
+  }
+
+  private func applyCacheLimitForSlotLocked(_ target: BrainSlot) {
+    let limit: Int
+    switch target {
+    case .flux2_klein:
+      limit = 32 * 1024 * 1024
+    case .gemma4_e2b:
+      // Tighter 256 MB Metal buffer pool leaves unified RAM headroom for mmap-paged 1.34 GB PLE rows.
+      limit = 256 * 1024 * 1024
+    case .qwen35_4b, .none:
+      limit = 512 * 1024 * 1024
+    }
+    setCacheLimitLocked(limit)
   }
 
   private func setCacheLimitLocked(_ bytes: Int) {
@@ -238,60 +425,82 @@ final class MlxSlotManager {
     }
   }
 
+  /// Spec-4: Uses `beginBackgroundTask` so iOS does not freeze the process before eviction,
+  /// and performs pure-CPU weight release (no Metal GPU kernels) at 25s or expiration.
   @objc private func handleDidEnterBackground() {
-    let oldId = queue.sync { () -> UIBackgroundTaskIdentifier in
+    let evictedHandler: ((String) -> Void)? = queue.sync {
       backgroundTimer?.cancel()
-      backgroundTimer = nil
-      let id = backgroundTaskId
-      backgroundTaskId = .invalid
-      return id
+      endBackgroundTaskLocked()
+      return onSlotEvicted
     }
-    if oldId != .invalid {
-      UIApplication.shared.endBackgroundTask(oldId)
+    let taskId = UIApplication.shared.beginBackgroundTask(withName: "FamilyPocketMlxUnload") { [weak self] in
+      self?.evictForBackground(reason: "background_expiration")
     }
-    let newId = UIApplication.shared.beginBackgroundTask(withName: "familypocket.mlx.evict") { [weak self] in
-      // Expiration handler may run off-main: CPU-only eviction (never submit Metal kernels in background).
-      self?.evictAll(reason: "background_expired", allowGpuCalls: false)
-      self?.endBackgroundTaskIfNeeded()
-    }
-    let item = DispatchWorkItem { [weak self] in
-      self?.evictAll(reason: "background_timeout", allowGpuCalls: false)
-      self?.endBackgroundTaskIfNeeded()
+    let work = DispatchWorkItem { [weak self] in
+      self?.evictForBackground(reason: "background_25s")
     }
     queue.sync {
-      backgroundTaskId = newId
-      backgroundTimer = item
+      backgroundTaskId = taskId
+      backgroundTimer = work
     }
-    DispatchQueue.main.asyncAfter(deadline: .now() + Self.backgroundEvictionDelay, execute: item)
+    _ = evictedHandler
+    DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + Self.backgroundEvictionDelay, execute: work)
+  }
+
+  private func evictForBackground(reason: String) {
+    let callback: ((String) -> Void)? = queue.sync {
+      inFlightGeneration?.cancel()
+      inFlightGeneration = nil
+      #if canImport(MLX) && canImport(MLXLLM) && canImport(MLXLMCommon)
+      loadedContainer = nil
+      #endif
+      activeSlot = .none
+      activeModelPath = nil
+      asrLoaded = false
+      ttsLoaded = false
+      // Pure CPU cache reference release only; Metal command buffers were already drained in willResignActive.
+      clearGpuCacheLocked()
+      backgroundTimer?.cancel()
+      backgroundTimer = nil
+      endBackgroundTaskLocked()
+      return onSlotEvicted
+    }
+    callback?(reason)
+  }
+
+  private func endBackgroundTaskLocked() {
+    if backgroundTaskId != .invalid {
+      let id = backgroundTaskId
+      backgroundTaskId = .invalid
+      DispatchQueue.main.async {
+        UIApplication.shared.endBackgroundTask(id)
+      }
+    }
   }
 
   @objc private func handleWillEnterForeground() {
-    let oldId = queue.sync { () -> UIBackgroundTaskIdentifier in
+    queue.sync {
       backgroundTimer?.cancel()
       backgroundTimer = nil
+      endBackgroundTaskLocked()
       gpuExecutionAllowed = true
-      let id = backgroundTaskId
-      backgroundTaskId = .invalid
-      return id
-    }
-    if oldId != .invalid {
-      UIApplication.shared.endBackgroundTask(oldId)
     }
   }
 
   @objc private func handleMemoryWarning() {
-    let inFg = UIApplication.shared.applicationState == .active
-    evictAll(reason: "memory_warning", allowGpuCalls: inFg)
-  }
-
-  private func endBackgroundTaskIfNeeded() {
-    let id = queue.sync { () -> UIBackgroundTaskIdentifier in
-      let current = backgroundTaskId
-      backgroundTaskId = .invalid
-      return current
+    let callback: ((String) -> Void)? = queue.sync {
+      inFlightGeneration?.cancel()
+      inFlightGeneration = nil
+      #if canImport(MLX) && canImport(MLXLLM) && canImport(MLXLMCommon)
+      loadedContainer = nil
+      #endif
+      activeSlot = .none
+      activeModelPath = nil
+      asrLoaded = false
+      ttsLoaded = false
+      clearGpuCacheLocked()
+      return onSlotEvicted
     }
-    if id != .invalid {
-      UIApplication.shared.endBackgroundTask(id)
-    }
+    callback?("memory_warning")
   }
 }

@@ -84,7 +84,8 @@ List<CompanionAgentToolBinding> companionFamilyKbTools({
           'properties': {
             'text': {'type': 'string', 'minLength': 1, 'maxLength': 2000},
             'scope': {'type': 'string', 'enum': preset.scopes},
-            'kind': {'type': 'string', 'enum': ['voice_note', 'fact', 'episode']},
+            'kind': {'type': 'string', 'enum': ['fact', 'episode', 'voice_note']},
+            'source_id': {'type': 'string', 'minLength': 1, 'maxLength': 128},
           },
           'required': ['text'],
           'additionalProperties': false,
@@ -106,17 +107,20 @@ List<CompanionAgentToolBinding> companionFamilyKbTools({
           return failure('scope_not_allowed', 'scope $scope is not allowed for this device');
         }
         final rawKind = call.input['kind'];
-        var kind = 'voice_note';
+        var kind = 'fact';
         if (rawKind is String && const {'voice_note', 'fact', 'episode'}.contains(rawKind)) {
           kind = rawKind;
         }
+        final rawSourceId = call.input['source_id'];
+        final sourceId = rawSourceId is String && rawSourceId.trim().isNotEmpty ? rawSourceId.trim() : null;
         try {
           final ts = now();
           counter += 1;
           if (kind == 'fact' || kind == 'episode') {
             final cardId = store.saveLocalMemoryCard(
               deviceId: preset.deviceId,
-              cardId: 'local_${preset.deviceId}_${ts.microsecondsSinceEpoch}_$counter',
+              sourceId: sourceId,
+              cardId: sourceId == null ? 'local_${preset.deviceId}_${ts.microsecondsSinceEpoch}_$counter' : null,
               scope: scope,
               kind: kind,
               title: text.length > 24 ? text.substring(0, 24) : text,

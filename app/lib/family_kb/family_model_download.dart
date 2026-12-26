@@ -193,11 +193,12 @@ class FamilyModelDownloadController extends Notifier<Map<String, FamilyModelDown
       final totalBytes = resolved.files.fold<int>(0, (sum, entry) => sum + entry.sizeBytes);
       var completedBytes = 0;
 
+      final manifestEntries = <Map<String, Object?>>[];
       for (final file in resolved.files) {
         final relSegments = file.relativePath.split('/');
         final target = File([modelDir.path, ...relSegments].join(Platform.pathSeparator));
         var lastEmit = 0;
-        await _downloader.downloadVerified(
+        final saved = await _downloader.downloadVerified(
           url: file.downloadUrl,
           targetFile: target,
           expectedSha256: file.expectedSha256,
@@ -217,7 +218,13 @@ class FamilyModelDownloadController extends Notifier<Map<String, FamilyModelDown
             );
           },
         );
-        completedBytes += file.sizeBytes;
+        final actualSize = await saved.length();
+        manifestEntries.add({
+          'path': file.relativePath,
+          'size': actualSize,
+          if (file.expectedSha256 != null) 'sha256': file.expectedSha256,
+        });
+        completedBytes += file.sizeBytes > 0 ? file.sizeBytes : actualSize;
         _set(
           modelId,
           status: FamilyModelDownloadStatus.downloading,
@@ -227,13 +234,17 @@ class FamilyModelDownloadController extends Notifier<Map<String, FamilyModelDown
         );
       }
 
-      await completeFile.writeAsString(
+      final tmpComplete = File('${completeFile.path}.tmp');
+      await tmpComplete.writeAsString(
         jsonEncode({
+          'version': mlxCompleteManifestVersion,
           'model_id': modelId,
-          'files': [for (final f in resolved.files) f.relativePath],
+          'source': resolved.sourceLabel,
+          'files': manifestEntries,
         }),
         flush: true,
       );
+      await tmpComplete.rename(completeFile.path);
       if (await sentinel.exists()) await sentinel.delete();
 
       _set(
@@ -244,6 +255,10 @@ class FamilyModelDownloadController extends Notifier<Map<String, FamilyModelDown
         sourceLabel: resolved.sourceLabel,
       );
       _invalidateModelReady(modelId);
+      try {
+        ref.read(mlxSlotArbiterProvider.notifier).clearFailureForModel(modelId);
+        unawaited(ref.read(mlxSlotArbiterProvider.notifier).reconcile());
+      } catch (_) {}
     } catch (error) {
       _set(modelId, status: FamilyModelDownloadStatus.failed, error: '$error');
       _invalidateModelReady(modelId);

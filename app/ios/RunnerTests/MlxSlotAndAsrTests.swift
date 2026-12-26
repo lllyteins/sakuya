@@ -5,6 +5,7 @@ final class MlxSlotAndAsrTests: XCTestCase {
   func testExclusiveBrainSlotNeverStacksMemory() {
     let suite = UserDefaults(suiteName: "test.mlx.slot.\(UUID().uuidString)")!
     let mgr = MlxSlotManager(defaults: suite)
+    mgr.testLoadHandler = { _, _ in true }
 
     let r1 = mgr.switchBrainSlot(to: .qwen35_4b, modelPath: "/models/qwen35-4b")
     XCTAssertTrue(r1.ok)
@@ -16,6 +17,14 @@ final class MlxSlotAndAsrTests: XCTestCase {
     XCTAssertEqual(mgr.activeSlot, .gemma4_e2b)
     // Must not stack 2500 + 2600; previous slot was evicted first.
     XCTAssertEqual(mgr.estimatedFootprintMb(), 2600)
+  }
+
+  func testProductionLoaderRejectsMissingModelPath() {
+    let suite = UserDefaults(suiteName: "test.mlx.missing.\(UUID().uuidString)")!
+    let mgr = MlxSlotManager(defaults: suite)
+    let res = mgr.switchBrainSlot(to: .qwen35_4b, modelPath: "/nonexistent/path/qwen35")
+    XCTAssertFalse(res.ok)
+    XCTAssertEqual(mgr.activeSlot, .none)
   }
 
   func testWillResignActiveHaltsGpuBeforeBackground() {

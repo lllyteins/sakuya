@@ -100,15 +100,16 @@ class ModelDownloader {
         await tmpFile.delete();
         throw StateError('SHA-256 mismatch for ${targetFile.path}: expected $normalizedSha got $actual');
       }
-    } else if (!await _validIfJson(tmpFile)) {
+    } else if (!await _validIfJson(tmpFile, targetPath: targetFile.path)) {
       await tmpFile.delete();
       throw StateError('Invalid JSON payload downloaded for ${targetFile.path}');
     }
     return tmpFile.rename(targetFile.path);
   }
 
-  static Future<bool> _validIfJson(File file) async {
-    if (!file.path.endsWith('.json')) return true;
+  static Future<bool> _validIfJson(File file, {String? targetPath}) async {
+    final effectivePath = (targetPath ?? file.path).toLowerCase();
+    if (!effectivePath.endsWith('.json')) return true;
     try {
       jsonDecode(await file.readAsString());
       return true;

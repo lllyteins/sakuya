@@ -330,23 +330,52 @@ class FamilyKbStore {
     return id;
   }
 
+  /// Canonical scope authorization for a device actor (R3.3).
+  static Set<String> authorizedScopesForDevice(String deviceId, {Iterable<String>? allowedScopes}) {
+    if (allowedScopes != null) return allowedScopes.toSet();
+    return switch (deviceId) {
+      'dev_husband' => const {'real:family', 'real:husband'},
+      'dev_wife' => const {'real:family', 'real:wife'},
+      _ => {'real:family', 'real:$deviceId'},
+    };
+  }
+
   /// Archives a local card, removes it from FTS5, and appends a `card_delete` L0 event
-  /// ONLY when a `current` card matching `(cardId, scope)` was actually updated (R3).
+  /// ONLY when:
+  /// 1. The persisted row's real `scope` is authorized for [deviceId] (R3.3),
+  /// 2. The persisted row matches `(cardId, scope, status='current')`, and
+  /// 3. The row was actually updated.
   bool archiveLocalMemoryCard({
     required String deviceId,
     required String cardId,
     required String scope,
+    Iterable<String>? allowedScopes,
     int? nowMs,
   }) {
+    final authorized = authorizedScopesForDevice(deviceId, allowedScopes: allowedScopes);
     final ts = nowMs ?? DateTime.now().millisecondsSinceEpoch;
     var archived = false;
     _db.execute('BEGIN IMMEDIATE');
     try {
+      final existing = _db.select(
+        'SELECT scope, status FROM memory_cards WHERE card_id = ?',
+        [cardId],
+      );
+      if (existing.isEmpty) {
+        _db.execute('COMMIT');
+        return false;
+      }
+      final storedScope = existing.first['scope'] as String? ?? '';
+      final storedStatus = existing.first['status'] as String? ?? '';
+      if (storedStatus != 'current' || storedScope != scope || !authorized.contains(storedScope)) {
+        _db.execute('COMMIT');
+        return false;
+      }
       _db.execute(
         '''UPDATE memory_cards
            SET status = 'archived', row_rev = row_rev + 1, updated_at_ms = ?
            WHERE card_id = ? AND scope = ? AND status = 'current' ''',
-        [ts, cardId, scope],
+        [ts, cardId, storedScope],
       );
       if (_db.updatedRows > 0) {
         archived = true;
@@ -354,7 +383,7 @@ class FamilyKbStore {
         appendRawEvent(
           deviceId: deviceId,
           eventId: 'carddel_${cardId}_${ts}_${_randHex(4)}',
-          scope: scope,
+          scope: storedScope,
           kind: 'card_delete',
           payload: {'card_id': cardId, 'updated_at_ms': ts},
           createdAtMs: ts,

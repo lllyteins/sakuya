@@ -564,10 +564,17 @@ class _FamilyAssistantHomeState extends ConsumerState<FamilyAssistantHome> {
     ref.watch(familySyncControllerProvider);
 
     final preset = ref.watch(familyDevicePresetProvider);
-    if (_ownerDeviceId == null) {
-      _ownerDeviceId = preset.deviceId;
-    } else if (_ownerDeviceId != preset.deviceId) {
-      _resetForIdentitySwitch(preset.deviceId);
+    final presetStatus = ref.watch(familyDevicePresetStatusProvider);
+    final identityReady = presetStatus == FamilyPresetLoadStatus.ready;
+    if (identityReady) {
+      if (_ownerDeviceId == null) {
+        _ownerDeviceId = preset.deviceId;
+      } else if (_ownerDeviceId != preset.deviceId) {
+        _resetForIdentitySwitch(preset.deviceId);
+      }
+    } else if (_ownerDeviceId != null) {
+      _resetForIdentitySwitch('');
+      _ownerDeviceId = null;
     }
     final slim = ref.watch(slimModeProvider);
     final mlxStatus = ref.watch(familyMlxStatusProvider).asData?.value;
@@ -577,7 +584,7 @@ class _FamilyAssistantHomeState extends ConsumerState<FamilyAssistantHome> {
     final store = ref.watch(familyKbStoreProvider);
 
     final scope = _activeScope(preset.scopes);
-    final showTavern = !preset.familySimpleMode && slim.showsMode(AppMode.tavern);
+    final showTavern = identityReady && !preset.familySimpleMode && slim.showsMode(AppMode.tavern);
     final banner = _resolveModelBanner(
       mlxStatus: mlxStatus,
       qwenReady: qwenReady,
@@ -585,7 +592,10 @@ class _FamilyAssistantHomeState extends ConsumerState<FamilyAssistantHome> {
       apiKey: settings.apiKey,
       context: context,
     );
-    final recentCards = _feed.isEmpty ? store.listMemoryCards(scopes: preset.scopes, limit: 6) : const <Map<String, Object?>>[];
+    // R3.1: Never query or render any member's memory cards before persisted identity finishes loading.
+    final recentCards = (identityReady && _feed.isEmpty)
+        ? store.listMemoryCards(scopes: preset.scopes, limit: 6)
+        : const <Map<String, Object?>>[];
 
     return Scaffold(
       appBar: AppBar(
@@ -596,9 +606,14 @@ class _FamilyAssistantHomeState extends ConsumerState<FamilyAssistantHome> {
             const SizedBox(width: 8),
             ActionChip(
               key: const ValueKey('family-home-scope-chip'),
-              label: Text(_scopeLabel(scope), style: const TextStyle(fontSize: 12)),
+              label: Text(
+                identityReady
+                    ? _scopeLabel(scope)
+                    : (presetStatus == FamilyPresetLoadStatus.failed ? _t('身份待确认', 'Identity error') : _t('加载中', 'Loading')),
+                style: const TextStyle(fontSize: 12),
+              ),
               visualDensity: VisualDensity.compact,
-              onPressed: preset.scopes.length <= 1
+              onPressed: (!identityReady || preset.scopes.length <= 1)
                   ? null
                   : () {
                       final idx = preset.scopes.indexOf(scope);
@@ -669,7 +684,20 @@ class _FamilyAssistantHomeState extends ConsumerState<FamilyAssistantHome> {
 
             // Feed or Recent Local Cards
             Expanded(
-              child: _feed.isEmpty
+              child: !identityReady
+                  ? Center(
+                      key: const ValueKey('family-home-identity-placeholder'),
+                      child: Padding(
+                        padding: const EdgeInsets.all(24),
+                        child: Text(
+                          presetStatus == FamilyPresetLoadStatus.failed
+                              ? _t('成员身份读取失败，请先在右上角「模型与家庭知识库」中重新选择成员。', 'Failed to load member identity. Please select a member in settings.')
+                              : _t('正在确认当前成员身份…', 'Confirming member identity…'),
+                          textAlign: TextAlign.center,
+                        ),
+                      ),
+                    )
+                  : _feed.isEmpty
                   ? ListView(
                       padding: const EdgeInsets.all(16),
                       children: [
@@ -775,14 +803,14 @@ class _FamilyAssistantHomeState extends ConsumerState<FamilyAssistantHome> {
                         key: const ValueKey('family-home-quick-note'),
                         icon: const Icon(AppIcons.add, size: 16),
                         label: Text(_t('记一笔', 'Save Note')),
-                        onPressed: _quickRecord,
+                        onPressed: identityReady ? _quickRecord : null,
                       ),
                       const SizedBox(width: 8),
                       OutlinedButton.icon(
                         key: const ValueKey('family-home-quick-search'),
                         icon: const Icon(AppIcons.bookmark, size: 16),
                         label: Text(_t('查记录', 'Search')),
-                        onPressed: _quickSearch,
+                        onPressed: identityReady ? _quickSearch : null,
                       ),
                     ],
                   ),
@@ -793,10 +821,11 @@ class _FamilyAssistantHomeState extends ConsumerState<FamilyAssistantHome> {
                         child: TextField(
                           key: const ValueKey('family-home-input'),
                           controller: _input,
+                          enabled: identityReady,
                           minLines: 1,
                           maxLines: 4,
                           textInputAction: TextInputAction.send,
-                          onSubmitted: (_) => unawaited(_sendToAssistant()),
+                          onSubmitted: identityReady ? (_) => unawaited(_sendToAssistant()) : null,
                           decoration: InputDecoration(
                             hintText: _t('记一下：蓝色雨伞在玄关第二格，或直接提问…', 'Type a note, search term, or question…'),
                             border: const OutlineInputBorder(),
@@ -810,7 +839,7 @@ class _FamilyAssistantHomeState extends ConsumerState<FamilyAssistantHome> {
                         icon: _busy
                             ? const SizedBox.square(dimension: 16, child: CircularProgressIndicator(strokeWidth: 2))
                             : const Icon(AppIcons.send),
-                        onPressed: _busy ? null : () => unawaited(_sendToAssistant()),
+                        onPressed: (!identityReady || _busy) ? null : () => unawaited(_sendToAssistant()),
                       ),
                     ],
                   ),

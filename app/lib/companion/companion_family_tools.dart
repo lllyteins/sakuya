@@ -87,7 +87,10 @@ List<CompanionAgentToolBinding> companionFamilyKbTools({
           'type': 'object',
           'properties': {
             'text': {'type': 'string', 'minLength': 1, 'maxLength': 2000},
-            'scope': {'type': 'string', 'enum': preset.scopes},
+            'scope': {
+              'type': 'string',
+              'enum': defaultScope != null ? [fallbackScope] : preset.scopes,
+            },
             'kind': {'type': 'string', 'enum': ['fact', 'episode', 'voice_note']},
             'source_id': {'type': 'string', 'minLength': 1, 'maxLength': 128},
           },
@@ -104,7 +107,15 @@ List<CompanionAgentToolBinding> companionFamilyKbTools({
         final text = rawText.trim();
         if (text.length > 2000) return failure('invalid_arguments', 'text is too long');
         final rawScope = call.input['scope'];
-        final declaredScope = rawScope is String ? rawScope : '';
+        final declaredScope = rawScope is String ? rawScope.trim() : '';
+        // R3.2: When the UI froze a target write scope for this turn, the model may NOT
+        // redirect the write to another scope (e.g. leaking private notes into real:family).
+        if (defaultScope != null && declaredScope.isNotEmpty && declaredScope != fallbackScope) {
+          return failure(
+            'scope_mismatch',
+            '当前已锁定写入分区 $fallbackScope，模型不得改写到 $declaredScope',
+          );
+        }
         final scope = declaredScope.isNotEmpty ? declaredScope : fallbackScope;
         if (!preset.scopes.contains(scope)) {
           return failure('scope_not_allowed', 'scope $scope is not allowed for this device');

@@ -23,6 +23,24 @@ import 'media_lru_cache.dart';
 /// Application-support root used for persistent FamilyPocket data (overridden in `main.dart`).
 final familyStorageRootProvider = Provider<Directory?>((ref) => null);
 
+enum FamilyPresetLoadStatus { loading, ready, failed }
+
+/// Tracks whether the persisted device member identity has finished loading.
+/// UI must NOT query or render private memory cards until this is [FamilyPresetLoadStatus.ready].
+final familyDevicePresetStatusProvider =
+    NotifierProvider<FamilyDevicePresetStatusController, FamilyPresetLoadStatus>(
+  FamilyDevicePresetStatusController.new,
+);
+
+class FamilyDevicePresetStatusController extends Notifier<FamilyPresetLoadStatus> {
+  @override
+  FamilyPresetLoadStatus build() => FamilyPresetLoadStatus.loading;
+
+  void setStatus(FamilyPresetLoadStatus next) {
+    if (state != next) state = next;
+  }
+}
+
 /// Active device role preset (defaults to husband standard; wife switches to [FamilyDevicePreset.wifeSimple]).
 final familyDevicePresetProvider = NotifierProvider<FamilyDevicePresetController, FamilyDevicePreset>(
   FamilyDevicePresetController.new,
@@ -32,29 +50,37 @@ class FamilyDevicePresetController extends Notifier<FamilyDevicePreset> {
   static const prefsKey = 'family_device_preset';
 
   late Future<void> _loaded;
+  int _mutationEpoch = 0;
   Future<void> get ready => _loaded;
 
   @override
   FamilyDevicePreset build() {
+    _mutationEpoch = 0;
     _loaded = _load();
     return FamilyDevicePreset.husbandStandard;
   }
 
   Future<void> _load() async {
+    final loadEpoch = _mutationEpoch;
     try {
       final prefs = await SharedPreferences.getInstance();
+      if (!ref.mounted || _mutationEpoch != loadEpoch) return;
       final id = prefs.getString(prefsKey);
       final next = id == FamilyDevicePreset.wifeSimple.deviceId
           ? FamilyDevicePreset.wifeSimple
           : FamilyDevicePreset.husbandStandard;
-      if (ref.mounted && next.deviceId != state.deviceId) state = next;
+      if (next.deviceId != state.deviceId) state = next;
+      ref.read(familyDevicePresetStatusProvider.notifier).setStatus(FamilyPresetLoadStatus.ready);
     } catch (_) {
-      // Unreadable preferences keep the husband standard default.
+      if (!ref.mounted || _mutationEpoch != loadEpoch) return;
+      ref.read(familyDevicePresetStatusProvider.notifier).setStatus(FamilyPresetLoadStatus.failed);
     }
   }
 
   Future<void> select(FamilyDevicePreset preset) async {
+    _mutationEpoch += 1;
     state = preset;
+    ref.read(familyDevicePresetStatusProvider.notifier).setStatus(FamilyPresetLoadStatus.ready);
     try {
       final prefs = await SharedPreferences.getInstance();
       await prefs.setString(prefsKey, preset.deviceId);

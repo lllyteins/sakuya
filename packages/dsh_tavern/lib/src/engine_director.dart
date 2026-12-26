@@ -769,50 +769,51 @@ class _DirectorCoordinator {
         throw const TavernModelException(TavernFailure.contextTooLong, 'director_input_limit');
       }
       if (job.originalConfig.deferAuxiliary && job.originalConfig.auxiliary == null) {
-        return;
-      }
-      final config = _auxiliaryModelConfig(job.originalConfig);
-      final body = <String, Object?>{
-        'messages': [
-          {'role': 'system', 'content': director_core.directorSystemPrompt},
-          {'role': 'user', 'content': input},
-        ],
-        'stream': false,
-        'max_tokens': 4096,
-        if (config.deepseek) 'thinking': {'type': config.thinking ? 'enabled' : 'disabled'},
-        'tools': [_gameplayDirectToolDefinition(job.eventCapability, strict: config.deepseek)],
-        'tool_choice': config.deepseek && config.thinking
-            ? 'auto'
-            : {
-                'type': 'function',
-                'function': {'name': 'direct'},
-              },
-      };
-      final batch = await _receive(job, config, body);
-      job.cancellation.check();
-      if ((job.finishReason != 'stop' && job.finishReason != 'tool_calls') ||
-          !batch.eligibleStructure ||
-          batch.issues.isNotEmpty ||
-          batch.calls.length != 1) {
-        throw const FormatException('A director result requires one complete normal tool call.');
-      }
-      final call = batch.calls.single;
-      if (!call.valid || call.name != 'direct' || call.type != 'function' || call.parameters == null) {
-        throw const FormatException('Invalid director tool call.');
-      }
-      final output = director_core.DirectOutput.parse(call.parameters!, personaName: _string(job.persona['name']));
-      job.issues.addAll(output.issues);
-      final allowed = {for (final item in job.catalog) _directorRefKey(_map(item['reference']))};
-      job.allowedReferences = [
-        for (final reference in output.prefetch)
-          if (allowed.contains(_directorRefKey(reference))) reference,
-      ];
-      for (var i = 0; i < output.prefetch.length; i++) {
-        if (!allowed.contains(_directorRefKey(output.prefetch[i]))) {
-          job.issues.add({'kind': 'director', 'code': 'prefetch_not_in_sent_catalog', 'index': i});
+        result = _publish(job, failure: 'auxiliary_deferred');
+      } else {
+        final config = _auxiliaryModelConfig(job.originalConfig);
+        final body = <String, Object?>{
+          'messages': [
+            {'role': 'system', 'content': director_core.directorSystemPrompt},
+            {'role': 'user', 'content': input},
+          ],
+          'stream': false,
+          'max_tokens': 4096,
+          if (config.deepseek) 'thinking': {'type': config.thinking ? 'enabled' : 'disabled'},
+          'tools': [_gameplayDirectToolDefinition(job.eventCapability, strict: config.deepseek)],
+          'tool_choice': config.deepseek && config.thinking
+              ? 'auto'
+              : {
+                  'type': 'function',
+                  'function': {'name': 'direct'},
+                },
+        };
+        final batch = await _receive(job, config, body);
+        job.cancellation.check();
+        if ((job.finishReason != 'stop' && job.finishReason != 'tool_calls') ||
+            !batch.eligibleStructure ||
+            batch.issues.isNotEmpty ||
+            batch.calls.length != 1) {
+          throw const FormatException('A director result requires one complete normal tool call.');
         }
+        final call = batch.calls.single;
+        if (!call.valid || call.name != 'direct' || call.type != 'function' || call.parameters == null) {
+          throw const FormatException('Invalid director tool call.');
+        }
+        final output = director_core.DirectOutput.parse(call.parameters!, personaName: _string(job.persona['name']));
+        job.issues.addAll(output.issues);
+        final allowed = {for (final item in job.catalog) _directorRefKey(_map(item['reference']))};
+        job.allowedReferences = [
+          for (final reference in output.prefetch)
+            if (allowed.contains(_directorRefKey(reference))) reference,
+        ];
+        for (var i = 0; i < output.prefetch.length; i++) {
+          if (!allowed.contains(_directorRefKey(output.prefetch[i]))) {
+            job.issues.add({'kind': 'director', 'code': 'prefetch_not_in_sent_catalog', 'index': i});
+          }
+        }
+        result = _publish(job, output: output.toJson());
       }
-      result = _publish(job, output: output.toJson());
     } catch (error) {
       // A provider can echo its input in an error body. Persist a category,
       // plus only our fixed internal details, never arbitrary provider text.

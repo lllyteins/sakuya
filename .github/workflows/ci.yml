@@ -47,6 +47,9 @@ jobs:
       - name: Test dsh_client memory rules
         working-directory: packages/dsh_client
         run: dart pub get && dart test test/companion_memory_rules_test.dart
+      - name: Test dsh_tavern director suites
+        working-directory: packages/dsh_tavern
+        run: dart pub get && dart test test/t18_director_io_test.dart test/t18_director_http_test.dart test/t18_secrets_director_test.dart
       - name: Test FamilyPocket Flutter suites
         working-directory: app
         env:

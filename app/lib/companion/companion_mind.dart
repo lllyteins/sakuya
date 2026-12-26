@@ -61,7 +61,7 @@ class CompanionMind {
   CompanionMind effectiveForThermal(
     String thermalLevel, {
     required String deepSeekApiKey,
-    bool allowCloudFallback = true,
+    bool allowCloudFallback = false,
   }) {
     final throttled = thermalLevel == 'serious' || thermalLevel == 'critical';
     if (provider == 'mlx_local' && throttled && allowCloudFallback && deepSeekApiKey.trim().isNotEmpty) {

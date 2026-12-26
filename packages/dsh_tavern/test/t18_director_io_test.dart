@@ -110,6 +110,31 @@ void main() {
       expect(await output.exists(), isTrue);
     });
   });
+
+  test('R4: deferAuxiliary with null auxiliary completes runDirector and close promptly with 0 model calls', () async {
+    final root = await Directory.systemTemp.createTemp('dsh-t18-r4-defer-');
+    addTearDown(() => root.delete(recursive: true));
+    final model = T24Model();
+    final engine = await TavernEngine.openDirectory(
+      root,
+      config: TavernModelConfig(
+        apiKey: () async => 'tok',
+        baseUrl: 'http://127.0.0.1:18080/v1',
+        model: 'gemma4_e2b',
+        deepseek: false,
+        deferAuxiliary: true,
+      ),
+      modelClient: model,
+    );
+    await engine.setPreset(t24Preset());
+    final character = await engine.importCard(t24Card());
+    final chatId = await engine.createChat(character.id);
+    final run = await engine.runDirector(chatId).timeout(const Duration(seconds: 2));
+    expect(run.success, isFalse);
+    expect(run.failure, 'auxiliary_deferred');
+    expect(model.generated, 0);
+    await engine.close().timeout(const Duration(seconds: 2));
+  });
 }
 
 const _deadline = Duration(seconds: 10);

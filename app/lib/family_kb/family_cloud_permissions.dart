@@ -11,8 +11,8 @@ import 'package:shared_preferences/shared_preferences.dart';
 /// user) and degrades cleanly when offline, unauthorized, or missing a key.
 class FamilyCloudPermissions {
   const FamilyCloudPermissions({
-    this.allowDelegate = true,
-    this.allowWebLookup = true,
+    this.allowDelegate = false,
+    this.allowWebLookup = false,
     this.allowThermalFallback = false,
     this.allowTavernAuxiliary = false,
     this.allowLocalDistill = false,
@@ -56,21 +56,25 @@ class FamilyCloudPermissionsController extends Notifier<FamilyCloudPermissions> 
   static const _distillKey = 'family_cloud_allow_local_distill';
 
   late Future<void> _loaded;
+  Future<void> _writeQueue = Future<void>.value();
+  int _mutationEpoch = 0;
   Future<void> get ready => _loaded;
 
   @override
   FamilyCloudPermissions build() {
+    _mutationEpoch = 0;
     _loaded = _load();
     return const FamilyCloudPermissions();
   }
 
   Future<void> _load() async {
+    final loadEpoch = _mutationEpoch;
     try {
       final prefs = await SharedPreferences.getInstance();
-      if (!ref.mounted) return;
+      if (!ref.mounted || _mutationEpoch != loadEpoch) return;
       state = FamilyCloudPermissions(
-        allowDelegate: prefs.getBool(_delegateKey) ?? true,
-        allowWebLookup: prefs.getBool(_webKey) ?? true,
+        allowDelegate: prefs.getBool(_delegateKey) ?? false,
+        allowWebLookup: prefs.getBool(_webKey) ?? false,
         allowThermalFallback: prefs.getBool(_thermalKey) ?? false,
         allowTavernAuxiliary: prefs.getBool(_tavernAuxKey) ?? false,
         allowLocalDistill: prefs.getBool(_distillKey) ?? false,
@@ -84,7 +88,8 @@ class FamilyCloudPermissionsController extends Notifier<FamilyCloudPermissions> 
     bool? allowThermalFallback,
     bool? allowTavernAuxiliary,
     bool? allowLocalDistill,
-  }) async {
+  }) {
+    _mutationEpoch += 1;
     final next = state.copyWith(
       allowDelegate: allowDelegate,
       allowWebLookup: allowWebLookup,
@@ -93,14 +98,17 @@ class FamilyCloudPermissionsController extends Notifier<FamilyCloudPermissions> 
       allowLocalDistill: allowLocalDistill,
     );
     state = next;
-    try {
-      final prefs = await SharedPreferences.getInstance();
-      await prefs.setBool(_delegateKey, next.allowDelegate);
-      await prefs.setBool(_webKey, next.allowWebLookup);
-      await prefs.setBool(_thermalKey, next.allowThermalFallback);
-      await prefs.setBool(_tavernAuxKey, next.allowTavernAuxiliary);
-      await prefs.setBool(_distillKey, next.allowLocalDistill);
-    } catch (_) {}
+    _writeQueue = _writeQueue.then((_) async {
+      try {
+        final prefs = await SharedPreferences.getInstance();
+        await prefs.setBool(_delegateKey, next.allowDelegate);
+        await prefs.setBool(_webKey, next.allowWebLookup);
+        await prefs.setBool(_thermalKey, next.allowThermalFallback);
+        await prefs.setBool(_tavernAuxKey, next.allowTavernAuxiliary);
+        await prefs.setBool(_distillKey, next.allowLocalDistill);
+      } catch (_) {}
+    });
+    return _writeQueue;
   }
 }
 

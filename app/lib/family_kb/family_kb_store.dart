@@ -26,12 +26,19 @@ class FamilyKbStore {
     if (!hasLocalDistilled) {
       db.execute('ALTER TABLE raw_events ADD COLUMN local_distilled INTEGER NOT NULL DEFAULT 0;');
     }
+    // Idempotent R5b migration: seed persistent per-device seq watermarks from existing raw_events.
+    db.execute('''
+      INSERT INTO device_seq_watermarks(device_id, last_seq)
+      SELECT device_id, MAX(seq) FROM raw_events GROUP BY device_id
+      ON CONFLICT(device_id) DO UPDATE SET last_seq = MAX(device_seq_watermarks.last_seq, excluded.last_seq);
+    ''');
     return FamilyKbStore._(db);
   }
 
   void close() => _db.close();
 
   /// Appends an immutable L0 raw_event with strictly monotonic per-device `seq`.
+  /// Uses persistent `device_seq_watermarks` so trimming old acked rows never resets `seq` to 1.
   /// If an event with [eventId] already exists, returns its existing `seq` without
   /// duplicating the row so retries remain idempotent.
   int appendRawEvent({
@@ -47,15 +54,27 @@ class FamilyKbStore {
     if (existing.isNotEmpty) {
       return existing.first['seq'] as int;
     }
-    final res = _db.select(
+    final rawRes = _db.select(
       'SELECT COALESCE(MAX(seq), 0) AS max_seq FROM raw_events WHERE device_id = ?',
       [deviceId],
     );
-    final nextSeq = (res.first['max_seq'] as int) + 1;
+    final wmRes = _db.select(
+      'SELECT last_seq FROM device_seq_watermarks WHERE device_id = ?',
+      [deviceId],
+    );
+    final rawMax = rawRes.first['max_seq'] as int;
+    final wmMax = wmRes.isEmpty ? 0 : (wmRes.first['last_seq'] as int);
+    final nextSeq = max(rawMax, wmMax) + 1;
     _db.execute(
       '''INSERT INTO raw_events(device_id, seq, event_id, scope, kind, payload_json, created_at_ms, nas_acked, local_distilled)
          VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?)''',
       [deviceId, nextSeq, eventId, scope, kind, jsonEncode(payload), createdAtMs, localDistilled ? 1 : 0],
+    );
+    _db.execute(
+      '''INSERT INTO device_seq_watermarks(device_id, last_seq)
+         VALUES (?, ?)
+         ON CONFLICT(device_id) DO UPDATE SET last_seq = MAX(device_seq_watermarks.last_seq, excluded.last_seq)''',
+      [deviceId, nextSeq],
     );
     return nextSeq;
   }
@@ -118,6 +137,14 @@ class FamilyKbStore {
       'UPDATE raw_events SET nas_acked = 1 WHERE device_id = ? AND seq <= ?',
       [deviceId, ackedSeq],
     );
+    if (ackedSeq > 0) {
+      _db.execute(
+        '''INSERT INTO device_seq_watermarks(device_id, last_seq)
+           VALUES (?, ?)
+           ON CONFLICT(device_id) DO UPDATE SET last_seq = MAX(device_seq_watermarks.last_seq, excluded.last_seq)''',
+        [deviceId, ackedSeq],
+      );
+    }
   }
 
   int rawEventCount({String? deviceId}) {
@@ -134,16 +161,22 @@ class FamilyKbStore {
   }
 
   /// Upserts a memory card using `(updated_at_ms, current_basis_seq)` conflict ordering and FTS5 sync.
+  /// Rejects cross-scope overwrites for an existing `card_id` (R3).
   bool upsertMemoryCard(Map<String, Object?> card) {
     final cardId = card['card_id'] as String;
+    final incomingScope = card['scope'] as String?;
     final incomingBasis = ((card['current_basis_seq'] as num?) ?? 0).toInt();
     final incomingUpdated = ((card['updated_at_ms'] as num?) ?? DateTime.now().millisecondsSinceEpoch).toInt();
     final status = (card['status'] as String?) ?? 'current';
     final existing = _db.select(
-      'SELECT current_basis_seq, updated_at_ms, row_rev FROM memory_cards WHERE card_id = ?',
+      'SELECT scope, current_basis_seq, updated_at_ms, row_rev FROM memory_cards WHERE card_id = ?',
       [cardId],
     );
     if (existing.isNotEmpty) {
+      final curScope = existing.first['scope'] as String?;
+      if (curScope != null && incomingScope != null && curScope != incomingScope) {
+        return false;
+      }
       final curBasis = existing.first['current_basis_seq'] as int;
       final curUpdated = existing.first['updated_at_ms'] as int;
       if (incomingUpdated < curUpdated) return false;
@@ -227,7 +260,8 @@ class FamilyKbStore {
   /// Standalone write-through: materializes a card immediately into `memory_cards` + FTS5
   /// AND appends a `card_upsert` L0 event for lossless late-binding NAS sync.
   /// When [sourceId] is supplied, both `card_id` and `event_id` are derived
-  /// deterministically so retries never create duplicate cards or raw events.
+  /// deterministically so retries of the same operation ID are idempotent without
+  /// bumping `row_rev` or emitting duplicate events.
   String saveLocalMemoryCard({
     required String deviceId,
     String? cardId,
@@ -271,16 +305,23 @@ class FamilyKbStore {
     };
     _db.execute('BEGIN IMMEDIATE');
     try {
-      upsertMemoryCard(cardMap);
-      appendRawEvent(
-        deviceId: deviceId,
-        eventId: eventId,
-        scope: scope,
-        kind: 'card_upsert',
-        payload: cardMap,
-        createdAtMs: ts,
-        localDistilled: true,
-      );
+      final dup = _db.select('SELECT seq FROM raw_events WHERE event_id = ?', [eventId]);
+      if (dup.isNotEmpty) {
+        _db.execute('COMMIT');
+        return id;
+      }
+      final applied = upsertMemoryCard(cardMap);
+      if (applied) {
+        appendRawEvent(
+          deviceId: deviceId,
+          eventId: eventId,
+          scope: scope,
+          kind: 'card_upsert',
+          payload: cardMap,
+          createdAtMs: ts,
+          localDistilled: true,
+        );
+      }
       _db.execute('COMMIT');
     } catch (_) {
       _db.execute('ROLLBACK');
@@ -289,37 +330,43 @@ class FamilyKbStore {
     return id;
   }
 
-  /// Archives a local card, removes it from FTS5, and appends a `card_delete` L0 event.
-  void archiveLocalMemoryCard({
+  /// Archives a local card, removes it from FTS5, and appends a `card_delete` L0 event
+  /// ONLY when a `current` card matching `(cardId, scope)` was actually updated (R3).
+  bool archiveLocalMemoryCard({
     required String deviceId,
     required String cardId,
     required String scope,
     int? nowMs,
   }) {
     final ts = nowMs ?? DateTime.now().millisecondsSinceEpoch;
+    var archived = false;
     _db.execute('BEGIN IMMEDIATE');
     try {
       _db.execute(
         '''UPDATE memory_cards
            SET status = 'archived', row_rev = row_rev + 1, updated_at_ms = ?
-           WHERE card_id = ?''',
-        [ts, cardId],
+           WHERE card_id = ? AND scope = ? AND status = 'current' ''',
+        [ts, cardId, scope],
       );
-      _db.execute('DELETE FROM memory_cards_fts WHERE card_id = ?', [cardId]);
-      appendRawEvent(
-        deviceId: deviceId,
-        eventId: 'carddel_${cardId}_${ts}_${_randHex(4)}',
-        scope: scope,
-        kind: 'card_delete',
-        payload: {'card_id': cardId, 'updated_at_ms': ts},
-        createdAtMs: ts,
-        localDistilled: true,
-      );
+      if (_db.updatedRows > 0) {
+        archived = true;
+        _db.execute('DELETE FROM memory_cards_fts WHERE card_id = ?', [cardId]);
+        appendRawEvent(
+          deviceId: deviceId,
+          eventId: 'carddel_${cardId}_${ts}_${_randHex(4)}',
+          scope: scope,
+          kind: 'card_delete',
+          payload: {'card_id': cardId, 'updated_at_ms': ts},
+          createdAtMs: ts,
+          localDistilled: true,
+        );
+      }
       _db.execute('COMMIT');
     } catch (_) {
       _db.execute('ROLLBACK');
       rethrow;
     }
+    return archived;
   }
 
   /// Standalone write-through for ASR lexicon hotwords: upserts locally + appends `lexicon_upsert`.
@@ -854,6 +901,11 @@ CREATE TABLE IF NOT EXISTS sync_cursors (
     last_pushed_seq INTEGER NOT NULL DEFAULT 0,
     kb_revision     INTEGER NOT NULL DEFAULT 0,
     synced_at_ms    INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS device_seq_watermarks (
+    device_id       TEXT PRIMARY KEY,
+    last_seq        INTEGER NOT NULL DEFAULT 0
 );
 ''';
 }

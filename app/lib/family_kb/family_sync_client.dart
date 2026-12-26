@@ -52,12 +52,17 @@ class FamilySyncClient {
     if (bearerToken.isNotEmpty) 'Authorization': 'Bearer $bearerToken',
   };
 
+  String get _cursorPeerId {
+    final sorted = List<String>.from(scopes)..sort();
+    return 'hub_nas:$deviceId:${sorted.join(",")}';
+  }
+
   Future<FamilySyncReport?> syncNow({DateTime? now}) async {
     final baseUri = await resolver.resolve();
     if (baseUri == null) return null;
 
     final clock = now ?? DateTime.now();
-    final cursor = store.getSyncCursor('hub_nas');
+    final cursor = store.getSyncCursor(_cursorPeerId);
     final localKbRev = (cursor?['kb_revision'] as int?) ?? 0;
     final pendingOutbox = store.queuedMcpOutbox();
 
@@ -190,7 +195,7 @@ class FamilySyncClient {
     }
 
     store.upsertSyncCursor(
-      peerId: 'hub_nas',
+      peerId: _cursorPeerId,
       lastPulledSeq: ackedSeq,
       lastPushedSeq: ackedSeq,
       kbRevision: newKbRev,

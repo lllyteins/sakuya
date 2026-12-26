@@ -7,6 +7,9 @@ import MLX
 import MLXLLM
 import MLXLMCommon
 #endif
+#if canImport(Tokenizers)
+import Tokenizers
+#endif
 
 enum BrainSlot: String, CaseIterable {
   case none = "none"
@@ -54,9 +57,9 @@ final class MlxSlotManager {
   static let loadingGuardKey = "familypocket.mlx.loading_guard"
   static let backgroundEvictionDelay: TimeInterval = 25.0
 
-  /// True when this binary links `MLX` + `MLXLLM` + `MLXLMCommon` and can load real weights.
+  /// True when this binary links `MLX` + `MLXLLM` + `MLXLMCommon` + `Tokenizers` and can load real weights.
   static var inferenceSupported: Bool {
-    #if canImport(MLX) && canImport(MLXLLM) && canImport(MLXLMCommon)
+    #if canImport(MLX) && canImport(MLXLLM) && canImport(MLXLMCommon) && canImport(Tokenizers)
     return true
     #else
     return false
@@ -165,7 +168,7 @@ final class MlxSlotManager {
   /// clearing cache, and loading the real `MLXLLM` container from [modelPath] on disk.
   func switchBrainSlot(to target: BrainSlot, modelPath: String?) -> (ok: Bool, loadMs: Int) {
     let start = ProcessInfo.processInfo.systemUptime
-    return queue.sync {
+    return queue.sync { () -> (ok: Bool, loadMs: Int) in
       if target != .none, let tripped = safeModeTripped, tripped == target.rawValue {
         return (false, 0)
       }
@@ -210,17 +213,21 @@ final class MlxSlotManager {
 
       applyCacheLimitForSlotLocked(target)
 
-      #if canImport(MLX) && canImport(MLXLLM) && canImport(MLXLMCommon)
+      #if canImport(MLX) && canImport(MLXLLM) && canImport(MLXLMCommon) && canImport(Tokenizers)
       var loadSuccess = false
       if target == .qwen35_4b || target == .gemma4_e2b {
         let sem = DispatchSemaphore(value: 0)
         var loaded: ModelContainer?
+        let modelDir = URL(fileURLWithPath: path, isDirectory: true)
         Task.detached(priority: .userInitiated) {
           defer { sem.signal() }
           do {
             // Strictly use LLMModelFactory.shared (spec §7.1): strips 946 MB vision+audio towers on Gemma 4 E2B.
-            let cfg = ModelConfiguration(directory: URL(fileURLWithPath: path))
-            loaded = try await LLMModelFactory.shared.loadContainer(configuration: cfg)
+            // Offline local-directory load via LocalTransformersTokenizerLoader (mlx-swift-lm 3.33.0 API).
+            loaded = try await LLMModelFactory.shared.loadContainer(
+              from: modelDir,
+              using: LocalTransformersTokenizerLoader()
+            )
           } catch {
             loaded = nil
           }
@@ -291,10 +298,10 @@ final class MlxSlotManager {
       var toolCalls: [[String: Any]] = []
       var finishReason = "stop"
 
-      for await item in stream {
+      genLoop: for await item in stream {
         if Task.isCancelled || !self.isGpuExecutionAllowed {
           finishReason = "stop"
-          break
+          break genLoop
         }
         switch item {
         case .chunk(let piece):
@@ -307,7 +314,7 @@ final class MlxSlotManager {
           onChunk(piece)
           if MlxLoopbackServer.hasRepetitionLoop(recentTokens) {
             finishReason = "stop"
-            break
+            break genLoop
           }
         case .toolCall(let call):
           let args = call.function.arguments.mapValues { $0.anyValue }
@@ -316,7 +323,7 @@ final class MlxSlotManager {
             "name": call.function.name,
             "arguments": args,
           ])
-        case .reasoning(_), .info(_):
+        case .reasoning(_), .info(_), .rejectedToolCall(_), .steering(_):
           break
         }
       }
@@ -487,20 +494,77 @@ final class MlxSlotManager {
     }
   }
 
-  @objc private func handleMemoryWarning() {
+  /// Immediately cancels in-flight work, drains GPU if foregrounded, releases all loaded
+  /// weights/auxiliary flags, and invokes `onSlotEvicted(reason)` outside the slot lock.
+  func evictAll(reason: String) {
     let callback: ((String) -> Void)? = queue.sync {
-      inFlightGeneration?.cancel()
-      inFlightGeneration = nil
-      #if canImport(MLX) && canImport(MLXLLM) && canImport(MLXLMCommon)
-      loadedContainer = nil
-      #endif
-      activeSlot = .none
-      activeModelPath = nil
+      backgroundTimer?.cancel()
+      backgroundTimer = nil
+      endBackgroundTaskLocked()
+      evictCurrentLocked()
       asrLoaded = false
       ttsLoaded = false
-      clearGpuCacheLocked()
       return onSlotEvicted
     }
-    callback?("memory_warning")
+    callback?(reason)
+  }
+
+  @objc private func handleMemoryWarning() {
+    evictAll(reason: "memory_warning")
   }
 }
+
+#if canImport(MLX) && canImport(MLXLLM) && canImport(MLXLMCommon) && canImport(Tokenizers)
+/// Offline local-directory tokenizer loader bridging `swift-transformers` `Tokenizers`
+/// to `MLXLMCommon.TokenizerLoader` (mlx-swift-lm 3.33.0) without Swift macros or Hub network access.
+private struct LocalTransformersTokenizerLoader: MLXLMCommon.TokenizerLoader {
+  func load(from directory: URL) async throws -> any MLXLMCommon.Tokenizer {
+    let upstream = try await Tokenizers.AutoTokenizer.from(modelFolder: directory)
+    return LocalTokenizerBridge(upstream)
+  }
+}
+
+private struct LocalTokenizerBridge: MLXLMCommon.Tokenizer, @unchecked Sendable {
+  private let upstream: any Tokenizers.Tokenizer
+
+  init(_ upstream: any Tokenizers.Tokenizer) {
+    self.upstream = upstream
+  }
+
+  func encode(text: String, addSpecialTokens: Bool) -> [Int] {
+    upstream.encode(text: text, addSpecialTokens: addSpecialTokens)
+  }
+
+  func decode(tokenIds: [Int], skipSpecialTokens: Bool) -> String {
+    upstream.decode(tokens: tokenIds, skipSpecialTokens: skipSpecialTokens)
+  }
+
+  func convertTokenToId(_ token: String) -> Int? {
+    upstream.convertTokenToId(token)
+  }
+
+  func convertIdToToken(_ id: Int) -> String? {
+    upstream.convertIdToToken(id)
+  }
+
+  var bosToken: String? { upstream.bosToken }
+  var eosToken: String? { upstream.eosToken }
+  var unknownToken: String? { upstream.unknownToken }
+
+  func applyChatTemplate(
+    messages: [[String: any Sendable]],
+    tools: [[String: any Sendable]]?,
+    additionalContext: [String: any Sendable]?
+  ) throws -> [Int] {
+    do {
+      return try upstream.applyChatTemplate(
+        messages: messages,
+        tools: tools,
+        additionalContext: additionalContext
+      )
+    } catch Tokenizers.TokenizerError.missingChatTemplate {
+      throw MLXLMCommon.TokenizerError.missingChatTemplate
+    }
+  }
+}
+#endif

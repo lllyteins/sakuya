@@ -152,6 +152,7 @@ class _FamilyPocketPageState extends ConsumerState<FamilyPocketPage> {
     final localMind = ref.watch(familyLocalMindProvider);
     final tavernSettings = ref.watch(tavernSettingsProvider);
     final gemmaReady = ref.watch(familyGemma4ModelReadyProvider);
+    final localWired = mlxStatus?.inferenceWired ?? false;
     final downloads = ref.watch(familyModelDownloadProvider);
     final voicepackPath = ref.watch(familyVoicepackPathProvider);
     final mediaCache = ref.watch(mediaLruCacheProvider);
@@ -164,12 +165,19 @@ class _FamilyPocketPageState extends ConsumerState<FamilyPocketPage> {
                 : _t('尚未同步', 'Not synced yet');
     final localStatus = mlxStatus == null
         ? _t('本地 MLX 不可用，自动使用云端模型', 'Local MLX unavailable; using cloud model')
-        : localMind != null
-            ? _t(
-                '本地回环 127.0.0.1:${mlxStatus.loopbackPort} · 温控 ${mlxStatus.thermalLevel}',
-                'Loopback 127.0.0.1:${mlxStatus.loopbackPort} · thermal ${mlxStatus.thermalLevel}',
-              )
-            : _t('本地回环未启动，自动使用云端模型', 'Local loopback not running; using cloud model');
+        : !localWired
+            ? _t('端侧推理尚未接入，当前使用云端模型', 'On-device inference is not wired yet; using cloud model')
+            : localMind != null
+                ? _t(
+                    '本地回环 127.0.0.1:${mlxStatus.loopbackPort} · 温控 ${mlxStatus.thermalLevel}',
+                    'Loopback 127.0.0.1:${mlxStatus.loopbackPort} · thermal ${mlxStatus.thermalLevel}',
+                  )
+                : mlxStatus.activeBrainSlot == 'gemma4_e2b' && tavernSettings.preferLocalGemma
+                    ? _t(
+                        '酒馆正在使用端侧 Gemma 4 E2B，离开酒馆后自动切回 Qwen3.5-4B',
+                        'Tavern is using on-device Gemma 4 E2B; Qwen3.5-4B resumes after leaving Tavern',
+                      )
+                    : _t('当前未占用本地槽位，自动使用云端模型', 'No local slot active; using cloud model');
     return AppPage.list(
       title: _t('家庭协同', 'Family Sync'),
       subtitle: Text(_t('NAS 知识库、设备预设与端侧模型', 'NAS knowledge base, device preset and on-device models')),
@@ -264,20 +272,28 @@ class _FamilyPocketPageState extends ConsumerState<FamilyPocketPage> {
               title: _t('优先使用端侧 Qwen3.5-4B', 'Prefer on-device Qwen3.5-4B'),
               subtitle: localStatus,
               value: preferOnDevice,
-              onChanged: (value) => unawaited(ref.read(familyPreferOnDeviceProvider.notifier).set(value)),
+              onChanged: localWired
+                  ? (value) => unawaited(ref.read(familyPreferOnDeviceProvider.notifier).set(value))
+                  : null,
             ),
-            SettingsSwitchTile(
-              key: const ValueKey('family-prefer-local-gemma'),
-              icon: AppIcons.tavern,
-              title: _t('酒馆优先使用端侧 Gemma 4 E2B', 'Prefer on-device Gemma 4 E2B for Tavern'),
-              subtitle: gemmaReady
-                  ? _t('本地模型已就绪；关闭时使用云端模型', 'Local weights verified; cloud used when off')
-                  : _t('请先下载 mlx-community/gemma-4-e2b-it-4bit', 'Download mlx-community/gemma-4-e2b-it-4bit first'),
-              value: tavernSettings.preferLocalGemma,
-              onChanged: (value) => unawaited(
-                ref.read(tavernSettingsProvider.notifier).setPreferLocalGemma(value),
+            if (!preset.familySimpleMode)
+              SettingsSwitchTile(
+                key: const ValueKey('family-prefer-local-gemma'),
+                icon: AppIcons.tavern,
+                title: _t('酒馆优先使用端侧 Gemma 4 E2B', 'Prefer on-device Gemma 4 E2B for Tavern'),
+                subtitle: !localWired
+                    ? _t('端侧推理尚未接入，当前使用云端模型', 'On-device inference is not wired yet; using cloud model')
+                    : gemmaReady
+                        ? _t(
+                            '本地模型已就绪；进入酒馆时自动切换，关闭时使用云端模型',
+                            'Local weights verified; switches on entering Tavern, cloud when off',
+                          )
+                        : _t('请先下载 mlx-community/gemma-4-e2b-it-4bit', 'Download mlx-community/gemma-4-e2b-it-4bit first'),
+                value: tavernSettings.preferLocalGemma,
+                onChanged: localWired
+                    ? (value) => unawaited(ref.read(tavernSettingsProvider.notifier).setPreferLocalGemma(value))
+                    : null,
               ),
-            ),
             InfoRow(
               label: _t('语音包目录', 'Voicepack dir'),
               value: voicepackPath ?? l10n.commonNotSet,

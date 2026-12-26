@@ -4,9 +4,11 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import re
+import unicodedata
 import urllib.request
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -81,7 +83,10 @@ def distill_segment(segment: list[dict[str, Any]], api_key: str, base_url: str, 
         "system": (
             "Extract durable family_facts, family_episodes, and family_lexicon from the WeChat segment. "
             "Return strict JSON: {\"facts\":[],\"episodes\":[],\"lexicon\":[]}. "
-            "Every fact/episode must include a verbatim quote from the messages."
+            "Each fact/episode must be an object with title, body_text, keywords (array), "
+            "and a verbatim quote from the messages. "
+            "Each lexicon item must be an object with term, pinyin_norm (lowercase no-tone pinyin, "
+            "e.g. yikexin), category, and wrong_aliases (array)."
         ),
         "messages": [{"role": "user", "content": json.dumps(segment, ensure_ascii=False)}],
     }
@@ -102,9 +107,98 @@ def distill_segment(segment: list[dict[str, Any]], api_key: str, base_url: str, 
     return json.loads(text)
 
 
+def _normalize_pinyin(raw: str) -> str:
+    ascii_text = unicodedata.normalize("NFKD", raw).encode("ascii", "ignore").decode("ascii").lower()
+    return re.sub(r"[^a-z]", "", ascii_text)
+
+
+def normalize_pinyin_norm(term: str, raw: Any = None) -> str:
+    """Deterministic normalized no-tone pinyin for a lexicon term.
+
+    Prefers model-provided pinyin, then optional pypinyin, and finally a stable
+    hash fallback so upload never sends an empty pinyin_norm that NAS skips.
+    """
+    if isinstance(raw, str):
+        normalized = _normalize_pinyin(raw)
+        if normalized:
+            return normalized
+    try:
+        from pypinyin import lazy_pinyin  # type: ignore[import-not-found]
+
+        normalized = _normalize_pinyin("".join(lazy_pinyin(term)))
+        if normalized:
+            return normalized
+    except Exception:
+        pass
+    slug = re.sub(r"[^a-z0-9]", "", unicodedata.normalize("NFKD", term).encode("ascii", "ignore").decode("ascii").lower())
+    if slug:
+        return slug
+    return "t" + hashlib.sha256(term.encode("utf-8")).hexdigest()[:16]
+
+
+def _normalize_cards(raw_cards: Any, default_kind: str) -> list[dict[str, Any]]:
+    if not isinstance(raw_cards, list):
+        return []
+    cards: list[dict[str, Any]] = []
+    for raw in raw_cards:
+        if not isinstance(raw, dict):
+            continue
+        card = dict(raw)
+        card["kind"] = str(card.get("kind") or "").strip() or default_kind
+        card_id = str(card.get("card_id") or "").strip()
+        if not card_id:
+            seed = json.dumps(card, ensure_ascii=False, sort_keys=True)
+            digest = hashlib.sha256(seed.encode("utf-8")).hexdigest()[:16]
+            card_id = f"wechat_{default_kind}_{digest}"
+        card["card_id"] = card_id
+        for list_key, json_key in (("keywords", "keywords_json"), ("evidence", "evidence_json")):
+            value = card.get(json_key)
+            if value is None and isinstance(card.get(list_key), list):
+                card[json_key] = json.dumps(card[list_key], ensure_ascii=False)
+            elif isinstance(value, (list, dict)):
+                card[json_key] = json.dumps(value, ensure_ascii=False)
+        if "evidence_json" not in card and isinstance(card.get("quote"), str) and card["quote"].strip():
+            card["evidence_json"] = json.dumps([{"quote": card["quote"].strip()}], ensure_ascii=False)
+        cards.append(card)
+    return cards
+
+
+def _normalize_lexicon(raw_lexicon: Any) -> list[dict[str, Any]]:
+    if not isinstance(raw_lexicon, list):
+        return []
+    lexicon: list[dict[str, Any]] = []
+    for raw in raw_lexicon:
+        if not isinstance(raw, dict):
+            continue
+        term = str(raw.get("term") or "").strip()
+        if not term:
+            continue
+        entry = dict(raw)
+        entry["term"] = term
+        raw_pinyin = entry.get("pinyin_norm") or entry.get("pinyin")
+        entry["pinyin_norm"] = normalize_pinyin_norm(term, raw_pinyin)
+        aliases = entry.get("wrong_aliases")
+        if aliases is None:
+            entry["wrong_aliases"] = "[]"
+        elif not isinstance(aliases, str):
+            entry["wrong_aliases"] = json.dumps(aliases, ensure_ascii=False)
+        if not entry.get("category"):
+            entry["category"] = "custom"
+        lexicon.append(entry)
+    return lexicon
+
+
+def prepare_coldstart_payload(merged: dict[str, Any]) -> dict[str, Any]:
+    """Fill NAS-required deterministic fields (card_id/kind/pinyin_norm) before import."""
+    return {
+        "cards": _normalize_cards(merged.get("facts", []), "fact")
+        + _normalize_cards(merged.get("episodes", []), "episode"),
+        "lexicon": _normalize_lexicon(merged.get("lexicon", [])),
+    }
+
+
 def upload_coldstart_to_nas(nas_url: str, token: str, merged: dict[str, Any]) -> None:
-    cards = list(merged.get("facts", [])) + list(merged.get("episodes", []))
-    body = {"cards": cards, "lexicon": list(merged.get("lexicon", []))}
+    body = prepare_coldstart_payload(merged)
     req = urllib.request.Request(
         nas_url.rstrip("/") + "/family/v1/admin/import",
         data=json.dumps(body, ensure_ascii=False).encode("utf-8"),

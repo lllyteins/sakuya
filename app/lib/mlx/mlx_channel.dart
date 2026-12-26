@@ -13,6 +13,7 @@ class MlxStatus {
     required this.memoryFootprintMb,
     required this.thermalLevel,
     this.safeModeTripped,
+    this.inferenceWired = false,
   });
 
   final int loopbackPort;
@@ -23,6 +24,10 @@ class MlxStatus {
   final int memoryFootprintMb;
   final String thermalLevel;
   final String? safeModeTripped;
+
+  /// Whether the native loopback server can actually generate replies. False
+  /// until Phase Next wires MLXLLM/MLXVLM; callers must keep cloud fallback.
+  final bool inferenceWired;
 
   String get loopbackBaseUrl => 'http://127.0.0.1:$loopbackPort';
 
@@ -36,6 +41,7 @@ class MlxStatus {
       memoryFootprintMb: (map['memoryFootprintMb'] as num?)?.toInt() ?? 0,
       thermalLevel: (map['thermalLevel'] as String?) ?? 'unknown',
       safeModeTripped: map['safeModeTripped'] as String?,
+      inferenceWired: (map['inferenceWired'] as bool?) ?? false,
     );
   }
 }

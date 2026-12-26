@@ -53,3 +53,37 @@ class AppModeController extends Notifier<AppModeState> {
 }
 
 final appModeProvider = NotifierProvider<AppModeController, AppModeState>(AppModeController.new);
+
+
+/// Which mode page is currently on screen ([AppMode.work] when the home is).
+/// Unlike [AppModeState.startup], this tracks live navigation and drives the
+/// MLX brain-slot arbiter when entering or leaving 酒馆.
+class CurrentAppModeController extends Notifier<AppMode> {
+  @override
+  AppMode build() => AppMode.work;
+
+  void setCurrent(AppMode mode) {
+    if (state != mode) state = mode;
+  }
+
+  /// Clears [mode] when its page leaves; a newer mode already on screen stays.
+  void restoreWorkFrom(AppMode mode) {
+    if (!ref.mounted || state != mode) return;
+    state = AppMode.work;
+  }
+}
+
+final currentAppModeProvider = NotifierProvider<CurrentAppModeController, AppMode>(CurrentAppModeController.new);
+
+
+/// True once [ModeLaunch] has resolved the startup mode for this launch, so
+/// the MLX slot arbiter does not load a non-Tavern slot before a cold start
+/// into 酒馆 has marked the live mode.
+class AppModeLaunchController extends Notifier<bool> {
+  @override
+  bool build() => false;
+
+  void mark() => state = true;
+}
+
+final appModeLaunchedProvider = NotifierProvider<AppModeLaunchController, bool>(AppModeLaunchController.new);

@@ -10,6 +10,7 @@ final class MlxTtsEngine: NSObject, AVSpeechSynthesizerDelegate {
 
   private let synthesizer = AVSpeechSynthesizer()
   private var activeUtteranceId: String?
+  private var utteranceIds: [ObjectIdentifier: String] = [:]
   var onProgress: ((String, String) -> Void)?
 
   override init() {
@@ -52,6 +53,7 @@ final class MlxTtsEngine: NSObject, AVSpeechSynthesizerDelegate {
   func stop() {
     synthesizer.stopSpeaking(at: .immediate)
     activeUtteranceId = nil
+    utteranceIds.removeAll()
   }
 
   /// On-device 4-second custom voicepack encoding: evicts the 4B brain slot first so the
@@ -84,15 +86,24 @@ final class MlxTtsEngine: NSObject, AVSpeechSynthesizerDelegate {
     } else {
       utt.voice = AVSpeechSynthesisVoice(language: "zh-CN")
     }
+    utteranceIds[ObjectIdentifier(utt)] = utteranceId
     onProgress?(utteranceId, "first_audio")
     synthesizer.speak(utt)
   }
 
   func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didFinish utterance: AVSpeechUtterance) {
-    if let id = activeUtteranceId {
+    // Each queued chunk reports its own id; the controller waits for the last
+    // chunk's `done` before clearing the playing state.
+    let id = utteranceIds.removeValue(forKey: ObjectIdentifier(utterance)) ?? activeUtteranceId
+    if let id {
       onProgress?(id, "done")
-      activeUtteranceId = nil
+      if activeUtteranceId == id { activeUtteranceId = nil }
     }
+  }
+
+  func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didCancel utterance: AVSpeechUtterance) {
+    let id = utteranceIds.removeValue(forKey: ObjectIdentifier(utterance))
+    if let id, activeUtteranceId == id { activeUtteranceId = nil }
   }
 
   @objc private func handleRouteChange(_ note: Notification) {

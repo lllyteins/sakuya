@@ -88,6 +88,7 @@ final class MlxChannel: NSObject, FlutterStreamHandler {
           "ttsLoaded": MlxSlotManager.shared.ttsLoaded,
           "memoryFootprintMb": MlxSlotManager.shared.currentFootprintMb(),
           "thermalLevel": thermal,
+          "inferenceWired": MlxLoopbackServer.inferenceWired,
         ]
         if let tripped = MlxSlotManager.shared.safeModeTripped {
           payload["safeModeTripped"] = tripped
@@ -117,16 +118,13 @@ final class MlxChannel: NSObject, FlutterStreamHandler {
 
     case "stopQuickVoiceCapture":
       let captureId = (args["captureId"] as? String) ?? ""
-      workQueue.async {
-        let res = MlxAsrEngine.shared.stopQuickCapture(captureId: captureId)
-        onMain {
-          result([
-            "transcript": res.transcript,
-            "pinyinCandidates": res.pinyinCandidates,
-            "durationMs": res.durationMs,
-          ])
-        }
-      }
+      // Capture and its IOSAudioSessionCoordinator lease are main-thread confined.
+      let res = MlxAsrEngine.shared.stopQuickCapture(captureId: captureId)
+      result([
+        "transcript": res.transcript,
+        "pinyinCandidates": res.pinyinCandidates,
+        "durationMs": res.durationMs,
+      ])
 
     case "speakTtsChunk":
       let utteranceId = (args["utteranceId"] as? String) ?? UUID().uuidString

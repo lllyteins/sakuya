@@ -7,6 +7,11 @@ import Network
 final class MlxLoopbackServer {
   static let shared = MlxLoopbackServer()
 
+  /// Capability flag exposed via `dsh/mlx` getStatus. Stays false until Phase Next
+  /// wires real `MLXLLM`/`MLXVLM` generation behind the loopback routes so clients
+  /// stay on cloud fallback instead of hitting the 503 guard below.
+  static let inferenceWired = false
+
   private let listenerQueue = DispatchQueue(label: "app.familypocket.mlx.loopback.net")
   private let stateLock = NSLock()
   private let startLock = NSLock()
@@ -194,13 +199,23 @@ final class MlxLoopbackServer {
     _ = recordPrefixCacheHit(systemPrompt: systemPrompt)
 
     if reqLine.contains("/v1/chat/completions") || reqLine.contains("/anthropic/v1/messages") {
-      // Native MLXLLM/MLXVLM generation is Phase Next; fail loudly instead of
-      // returning an empty 200 SSE that clients surface as a blank reply.
+      guard Self.inferenceWired else {
+        // Native MLXLLM/MLXVLM generation is Phase Next; fail loudly instead of
+        // returning an empty 200 SSE that clients surface as a blank reply.
+        sendResponse(
+          conn,
+          status: "503 Service Unavailable",
+          contentType: "application/json",
+          body: "{\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"on-device MLX inference is not wired in this build\"}}"
+        )
+        return
+      }
+      // Phase Next installs the generation handler here; keep the guard until then.
       sendResponse(
         conn,
         status: "503 Service Unavailable",
         contentType: "application/json",
-        body: "{\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"on-device MLX inference is not wired in this build\"}}"
+        body: "{\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"on-device MLX inference handler is unavailable\"}}"
       )
     } else {
       sendResponse(conn, status: "404 Not Found", contentType: "application/json", body: "{\"error\":\"not_found\"}")

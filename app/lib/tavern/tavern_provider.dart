@@ -70,6 +70,24 @@ final tavernProvider = Provider<Tavern>((ref) {
   return tavern;
 });
 
+/// Shared predicate for the keyless local Gemma 4 E2B route: explicit opt-in,
+/// built-in channel, verified weights, wired loopback inference, the exclusive
+/// `gemma4_e2b` slot active, and neither safe-mode nor critical thermal.
+bool tavernLocalGemmaActive(
+  TavernSettings settings, {
+  required MlxStatus? localMlx,
+  required bool localGemmaReady,
+}) =>
+    settings.preferLocalGemma &&
+    settings.activeChannel == null &&
+    localGemmaReady &&
+    localMlx != null &&
+    localMlx.inferenceWired &&
+    localMlx.loopbackPort > 0 &&
+    localMlx.activeBrainSlot == tavernLocalGemma4Model &&
+    localMlx.safeModeTripped != tavernLocalGemma4Model &&
+    localMlx.thermalLevel != 'critical';
+
 /// What the engine talks to under [settings]: the channel in use, and the
 /// 辅助模型 when one is chosen. When [settings] explicitly opts into local
 /// Gemma 4 E2B and [localMlx] has that active slot, verified weights and no
@@ -102,17 +120,7 @@ TavernModelConfig tavernModelConfig(
     auxiliary: auxiliary,
   );
 
-  final canUseLocalGemma =
-      settings.preferLocalGemma &&
-      settings.activeChannel == null &&
-      localGemmaReady &&
-      localMlx != null &&
-      localMlx.loopbackPort > 0 &&
-      localMlx.activeBrainSlot == tavernLocalGemma4Model &&
-      localMlx.safeModeTripped != tavernLocalGemma4Model &&
-      localMlx.thermalLevel != 'critical';
-
-  if (canUseLocalGemma) {
+  if (localMlx != null && tavernLocalGemmaActive(settings, localMlx: localMlx, localGemmaReady: localGemmaReady)) {
     return TavernModelConfig(
       apiKey: () async => localMlx.loopbackToken,
       baseUrl: '${localMlx.loopbackBaseUrl}/v1',
@@ -176,9 +184,17 @@ final tavernPersonaSelectionProvider = FutureProvider.family<PersonaSelection, S
 });
 
 /// No reply can be asked for until a key is in: only DeepSeek's own channel
-/// needs the app's key; an added one brings its own (or needs none).
-final tavernNeedsKeyProvider = Provider<bool>(
-  (ref) =>
-      ref.watch(tavernSettingsProvider.select((s) => s.activeChannel == null)) &&
-      !ref.watch(settingsProvider.select((s) => s.hasApiKey)),
-);
+/// needs the app's key; an added one brings its own (or needs none), and a
+/// wired local Gemma 4 E2B route runs keyless/offline.
+final tavernNeedsKeyProvider = Provider<bool>((ref) {
+  final settings = ref.watch(tavernSettingsProvider);
+  if (settings.activeChannel != null) return false;
+  if (tavernLocalGemmaActive(
+    settings,
+    localMlx: ref.watch(mlxStatusProvider).asData?.value,
+    localGemmaReady: ref.watch(familyGemma4ModelReadyProvider),
+  )) {
+    return false;
+  }
+  return !ref.watch(settingsProvider.select((s) => s.hasApiKey));
+});

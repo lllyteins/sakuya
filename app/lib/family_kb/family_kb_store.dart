@@ -20,11 +20,17 @@ class FamilyKbStore {
     db.execute('PRAGMA auto_vacuum = INCREMENTAL;');
     db.execute('PRAGMA foreign_keys = ON;');
     db.execute(_schemaSql);
-    // Idempotent v3.0 migration for existing on-disk DBs missing raw_events.local_distilled.
+    // Idempotent migrations for existing on-disk DBs.
     final cols = db.select('PRAGMA table_info(raw_events)');
-    final hasLocalDistilled = cols.any((r) => r['name'] == 'local_distilled');
-    if (!hasLocalDistilled) {
+    final colNames = cols.map((r) => r['name'] as String).toSet();
+    if (!colNames.contains('local_distilled')) {
       db.execute('ALTER TABLE raw_events ADD COLUMN local_distilled INTEGER NOT NULL DEFAULT 0;');
+    }
+    if (!colNames.contains('pushed_attempt')) {
+      db.execute('ALTER TABLE raw_events ADD COLUMN pushed_attempt INTEGER NOT NULL DEFAULT 0;');
+    }
+    if (!colNames.contains('acked_at_ms')) {
+      db.execute('ALTER TABLE raw_events ADD COLUMN acked_at_ms INTEGER NOT NULL DEFAULT 0;');
     }
     // Idempotent R5b migration: seed persistent per-device seq watermarks from existing raw_events.
     db.execute('''
@@ -66,8 +72,8 @@ class FamilyKbStore {
     final wmMax = wmRes.isEmpty ? 0 : (wmRes.first['last_seq'] as int);
     final nextSeq = max(rawMax, wmMax) + 1;
     _db.execute(
-      '''INSERT INTO raw_events(device_id, seq, event_id, scope, kind, payload_json, created_at_ms, nas_acked, local_distilled)
-         VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?)''',
+      '''INSERT INTO raw_events(device_id, seq, event_id, scope, kind, payload_json, created_at_ms, nas_acked, local_distilled, pushed_attempt, acked_at_ms)
+         VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, 0, 0)''',
       [deviceId, nextSeq, eventId, scope, kind, jsonEncode(payload), createdAtMs, localDistilled ? 1 : 0],
     );
     _db.execute(
@@ -132,10 +138,112 @@ class FamilyKbStore {
     return [for (final r in rows) Map<String, Object?>.from(r)];
   }
 
-  void markAckedUpTo(String deviceId, int ackedSeq) {
+  /// Marks specific seqs as having been sent over the wire to NAS (`pushed_attempt = 1`).
+  /// Used by [reconcileHandshakeSeq] to distinguish truly undelivered local events (which must be
+  /// rebased on seq collision after a legacy upgrade) from in-flight events whose HTTP ack was lost.
+  void markPushAttempted(String deviceId, Iterable<int> seqs) {
+    final list = seqs.toList();
+    if (list.isEmpty) return;
+    final placeholders = List.filled(list.length, '?').join(', ');
     _db.execute(
-      'UPDATE raw_events SET nas_acked = 1 WHERE device_id = ? AND seq <= ?',
-      [deviceId, ackedSeq],
+      'UPDATE raw_events SET pushed_attempt = 1 WHERE device_id = ? AND seq IN ($placeholders)',
+      [deviceId, ...list],
+    );
+  }
+
+  /// R5.1: Atomically reconciles local unacked events with [nasKnownSeq] returned by handshake.
+  /// - Any unacked event with `seq <= nasKnownSeq` and `pushed_attempt = 0` was NEVER sent to NAS
+  ///   (e.g. legacy DB trimmed empty before upgrade, so offline write got `seq = 1`). It is
+  ///   rebased atomically to `> max(nasKnownSeq, maxExistingSeq)` while preserving exact order
+  ///   and `event_id` so it is never silently swallowed by `markAckedUpTo(nasKnownSeq)`.
+  /// - Any unacked event with `seq <= nasKnownSeq` and `pushed_attempt = 1` was already sent
+  ///   and is confirmed by NAS, so it is safely marked acked without re-sending.
+  int reconcileHandshakeSeq(String deviceId, int nasKnownSeq, {int? ackedAtMs}) {
+    if (nasKnownSeq <= 0) return 0;
+    var rebasedCount = 0;
+    _db.execute('BEGIN IMMEDIATE');
+    try {
+      final colliding = _db.select(
+        '''SELECT seq, event_id FROM raw_events
+           WHERE device_id = ? AND nas_acked = 0 AND pushed_attempt = 0 AND seq <= ?
+           ORDER BY seq ASC''',
+        [deviceId, nasKnownSeq],
+      );
+      if (colliding.isNotEmpty) {
+        // Also collect any higher unpushed unacked events so relative ordering stays monotonic.
+        final allUnpushed = _db.select(
+          '''SELECT seq, event_id FROM raw_events
+             WHERE device_id = ? AND nas_acked = 0 AND pushed_attempt = 0
+             ORDER BY seq ASC''',
+          [deviceId],
+        );
+        final maxRawRes = _db.select(
+          'SELECT COALESCE(MAX(seq), 0) AS m FROM raw_events WHERE device_id = ?',
+          [deviceId],
+        );
+        final wmRes = _db.select(
+          'SELECT last_seq FROM device_seq_watermarks WHERE device_id = ?',
+          [deviceId],
+        );
+        var base = max(nasKnownSeq, max(maxRawRes.first['m'] as int, wmRes.isEmpty ? 0 : wmRes.first['last_seq'] as int));
+
+        // Phase 1: move to temporary negative seqs to avoid PRIMARY KEY (device_id, seq) collisions.
+        for (var i = 0; i < allUnpushed.length; i++) {
+          final evId = allUnpushed[i]['event_id'] as String;
+          _db.execute(
+            'UPDATE raw_events SET seq = ? WHERE device_id = ? AND event_id = ?',
+            [-(i + 1), deviceId, evId],
+          );
+        }
+        // Phase 2: assign strictly monotonic seqs starting at base + 1.
+        for (var i = 0; i < allUnpushed.length; i++) {
+          base += 1;
+          final evId = allUnpushed[i]['event_id'] as String;
+          _db.execute(
+            'UPDATE raw_events SET seq = ? WHERE device_id = ? AND event_id = ?',
+            [base, deviceId, evId],
+          );
+        }
+        rebasedCount = colliding.length;
+        _db.execute(
+          '''INSERT INTO device_seq_watermarks(device_id, last_seq)
+             VALUES (?, ?)
+             ON CONFLICT(device_id) DO UPDATE SET last_seq = MAX(device_seq_watermarks.last_seq, excluded.last_seq)''',
+          [deviceId, base],
+        );
+      }
+
+      // Now safe to mark seq <= nasKnownSeq as acked (only pushed or already-acked rows remain <= nasKnownSeq).
+      final ackTs = ackedAtMs ?? 0;
+      _db.execute(
+        '''UPDATE raw_events
+           SET nas_acked = 1,
+               acked_at_ms = CASE WHEN acked_at_ms > 0 THEN acked_at_ms ELSE ? END
+           WHERE device_id = ? AND seq <= ?''',
+        [ackTs, deviceId, nasKnownSeq],
+      );
+      _db.execute(
+        '''INSERT INTO device_seq_watermarks(device_id, last_seq)
+           VALUES (?, ?)
+           ON CONFLICT(device_id) DO UPDATE SET last_seq = MAX(device_seq_watermarks.last_seq, excluded.last_seq)''',
+        [deviceId, nasKnownSeq],
+      );
+      _db.execute('COMMIT');
+    } catch (_) {
+      _db.execute('ROLLBACK');
+      rethrow;
+    }
+    return rebasedCount;
+  }
+
+  void markAckedUpTo(String deviceId, int ackedSeq, {int? ackedAtMs}) {
+    final ackTs = ackedAtMs ?? 0;
+    _db.execute(
+      '''UPDATE raw_events
+         SET nas_acked = 1,
+             acked_at_ms = CASE WHEN acked_at_ms > 0 THEN acked_at_ms ELSE ? END
+         WHERE device_id = ? AND seq <= ?''',
+      [ackTs, deviceId, ackedSeq],
     );
     if (ackedSeq > 0) {
       _db.execute(
@@ -154,9 +262,16 @@ class FamilyKbStore {
     return rows.first['c'] as int;
   }
 
-  /// Trims acked L0 events older than `cutoffMs` (spec: 14 days after NAS ack).
+  /// Trims acked L0 events older than `cutoffMs` measured by ack time (falling back to creation
+  /// time only for legacy rows without `acked_at_ms`), while never trimming events pending local distillation.
   int trimAckedRawEvents(int cutoffMs) {
-    _db.execute('DELETE FROM raw_events WHERE nas_acked = 1 AND created_at_ms < ?', [cutoffMs]);
+    _db.execute(
+      '''DELETE FROM raw_events
+         WHERE nas_acked = 1
+           AND (local_distilled = 1 OR kind NOT IN ('chat_turn', 'quick_note', 'voice_note'))
+           AND (CASE WHEN acked_at_ms > 0 THEN acked_at_ms ELSE created_at_ms END) < ?''',
+      [cutoffMs],
+    );
     return _db.updatedRows;
   }
 

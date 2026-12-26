@@ -1,11 +1,14 @@
 import 'dart:convert';
+import 'dart:io';
 
 import 'package:dsh_app/companion/companion_family_tools.dart';
 import 'package:dsh_app/companion/companion_light.dart';
 import 'package:dsh_app/family_kb/family_cloud_permissions.dart';
 import 'package:dsh_app/family_kb/family_kb_store.dart';
 import 'package:dsh_app/family_kb/family_providers.dart';
+import 'package:dsh_app/family_kb/family_sync_client.dart';
 import 'package:dsh_app/mlx/mlx_channel.dart';
+import 'package:dsh_app/network/endpoint_resolver.dart';
 import 'package:dsh_app/state/family_presets.dart';
 import 'package:dsh_app/state/settings_state.dart';
 import 'package:dsh_app/ui/family/family_assistant_home.dart';
@@ -15,6 +18,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+import 'package:sqlite3/sqlite3.dart' as sq;
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
@@ -301,6 +305,142 @@ void main() {
         isFalse,
       );
       expect(store.rawEventCount(deviceId: 'dev_wife'), 1);
+    });
+  });
+
+  group('R5.1 · Legacy trimmed-empty DB upgrade seq reconciliation & peer-scoped pull cursor', () {
+    test('upgrading trimmed-empty pre-watermark SQLite DB rebases offline card to seq=3 and pushes once without dropping', () async {
+      final tmp = Directory.systemTemp.createTempSync('fp_r51_legacy_');
+      addTearDown(() => tmp.deleteSync(recursive: true));
+      final dbPath = '${tmp.path}/legacy_family_kb.sqlite';
+
+      // Build minimal f57cc14-era SQLite DB: NO device_seq_watermarks, empty raw_events, legacy hub_nas cursor=2.
+      final legacyDb = sq.sqlite3.open(dbPath);
+      legacyDb.execute('''
+        CREATE TABLE raw_events (
+          device_id TEXT NOT NULL,
+          seq INTEGER NOT NULL,
+          event_id TEXT NOT NULL UNIQUE,
+          scope TEXT NOT NULL,
+          kind TEXT NOT NULL,
+          payload_json TEXT NOT NULL,
+          created_at_ms INTEGER NOT NULL,
+          nas_acked INTEGER NOT NULL DEFAULT 0,
+          local_distilled INTEGER NOT NULL DEFAULT 0,
+          PRIMARY KEY (device_id, seq)
+        );
+        CREATE TABLE sync_cursors (
+          peer_id TEXT PRIMARY KEY,
+          last_pulled_seq INTEGER NOT NULL DEFAULT 0,
+          last_pushed_seq INTEGER NOT NULL DEFAULT 0,
+          kb_revision INTEGER NOT NULL DEFAULT 0,
+          synced_at_ms INTEGER NOT NULL DEFAULT 0
+        );
+        INSERT INTO sync_cursors(peer_id, last_pulled_seq, last_pushed_seq, kb_revision, synced_at_ms)
+        VALUES ('hub_nas', 2, 2, 1, 1000);
+      ''');
+      legacyDb.close();
+
+      // Reopen with upgraded FamilyKbStore and write offline card BEFORE first handshake.
+      final store = FamilyKbStore.open(dbPath);
+      addTearDown(store.close);
+      expect(store.rawEventCount(deviceId: 'dev_husband'), 0);
+
+      store.saveLocalMemoryCard(
+        deviceId: 'dev_husband',
+        scope: 'real:family',
+        kind: 'fact',
+        title: '升级后首条离线卡',
+        bodyText: '升级后首条离线卡内容',
+        nowMs: 20000,
+      );
+
+      final pushedBatches = <List<int>>[];
+      var nasKnownSeq = 2;
+      final fakeNas = MockClient((req) async {
+        if (req.url.path == '/family/v1/sync/handshake') {
+          return http.Response(jsonEncode({'nas_known_seq': nasKnownSeq, 'kb_revision': 1}), 200);
+        }
+        if (req.url.path == '/family/v1/sync/push') {
+          final body = jsonDecode(req.body) as Map<String, Object?>;
+          final seqs = [for (final ev in (body['events'] as List<Object?>)) ((ev! as Map)['seq'] as num).toInt()];
+          pushedBatches.add(seqs);
+          nasKnownSeq = seqs.isEmpty ? nasKnownSeq : seqs.last;
+          return http.Response(jsonEncode({'acked_seq': nasKnownSeq, 'outbox_queued': 0}), 200);
+        }
+        if (req.url.path == '/family/v1/sync/pull') {
+          return http.Response(jsonEncode({'kb_revision': 2, 'memory_cards': const []}), 200);
+        }
+        return http.Response('ok', 200);
+      });
+
+      final sync = FamilySyncClient(
+        store: store,
+        resolver: EndpointResolver(
+          staticLanUri: Uri.parse('http://192.168.1.50:8090'),
+          probe: (_) async => true,
+          discover: () async => null,
+        ),
+        deviceId: 'dev_husband',
+        bearerToken: 'tok',
+        scopes: const ['real:family', 'real:husband'],
+        httpClient: fakeNas,
+      );
+
+      // First sync must rebase colliding seq=1 -> seq=3 and push [3] once!
+      final r1 = await sync.syncNow(now: DateTime.fromMillisecondsSinceEpoch(30000));
+      expect(r1, isNotNull);
+      expect(pushedBatches, [
+        [3],
+      ]);
+      expect(r1!.pushedEvents, 1);
+      expect(r1.ackedSeq, 3);
+      expect(store.unackedEvents('dev_husband'), isEmpty);
+
+      // Second sync pushes nothing (no duplicate replay).
+      final r2 = await sync.syncNow(now: DateTime.fromMillisecondsSinceEpoch(31000));
+      expect(r2!.pushedEvents, 0);
+      expect(pushedBatches, hasLength(1));
+    });
+
+    test('switching paired NAS peer with same deviceId/scopes starts pull at since_rev=0', () async {
+      final store = FamilyKbStore.open(':memory:');
+      addTearDown(store.close);
+      final pullRevs = <String>[];
+
+      MockClient makeNas(int kbRev) => MockClient((req) async {
+        if (req.url.path == '/family/v1/sync/handshake') {
+          return http.Response(jsonEncode({'nas_known_seq': 0, 'kb_revision': kbRev}), 200);
+        }
+        if (req.url.path == '/family/v1/sync/pull') {
+          pullRevs.add(req.url.queryParameters['since_rev'] ?? '');
+          return http.Response(jsonEncode({'kb_revision': kbRev, 'memory_cards': const []}), 200);
+        }
+        return http.Response('ok', 200);
+      });
+
+      final syncA = FamilySyncClient(
+        store: store,
+        resolver: EndpointResolver(staticLanUri: Uri.parse('http://192.168.1.50:8090'), probe: (_) async => true, discover: () async => null),
+        deviceId: 'dev_husband',
+        bearerToken: 'tok',
+        scopes: const ['real:family', 'real:husband'],
+        httpClient: makeNas(9),
+      );
+      await syncA.syncNow(now: DateTime.fromMillisecondsSinceEpoch(10000));
+      await syncA.syncNow(now: DateTime.fromMillisecondsSinceEpoch(11000));
+
+      final syncB = FamilySyncClient(
+        store: store,
+        resolver: EndpointResolver(staticLanUri: Uri.parse('http://192.168.1.99:8090'), probe: (_) async => true, discover: () async => null),
+        deviceId: 'dev_husband',
+        bearerToken: 'tok',
+        scopes: const ['real:family', 'real:husband'],
+        httpClient: makeNas(3),
+      );
+      await syncB.syncNow(now: DateTime.fromMillisecondsSinceEpoch(12000));
+
+      expect(pullRevs, ['0', '9', '0']);
     });
   });
 }

@@ -32,6 +32,8 @@ class FamilyKbStore {
   void close() => _db.close();
 
   /// Appends an immutable L0 raw_event with strictly monotonic per-device `seq`.
+  /// If an event with [eventId] already exists, returns its existing `seq` without
+  /// duplicating the row so retries remain idempotent.
   int appendRawEvent({
     required String deviceId,
     required String eventId,
@@ -41,6 +43,10 @@ class FamilyKbStore {
     required int createdAtMs,
     bool localDistilled = false,
   }) {
+    final existing = _db.select('SELECT seq FROM raw_events WHERE event_id = ?', [eventId]);
+    if (existing.isNotEmpty) {
+      return existing.first['seq'] as int;
+    }
     final res = _db.select(
       'SELECT COALESCE(MAX(seq), 0) AS max_seq FROM raw_events WHERE device_id = ?',
       [deviceId],
@@ -54,22 +60,28 @@ class FamilyKbStore {
     return nextSeq;
   }
 
-  List<Map<String, Object?>> pendingLocalDistillEvents({String? deviceId, int limit = 30}) {
-    final rows = deviceId == null
-        ? _db.select(
-            '''SELECT device_id, seq, event_id, scope, kind, payload_json, created_at_ms
-               FROM raw_events
-               WHERE local_distilled = 0 AND kind IN ('chat_turn', 'quick_note', 'voice_note')
-               ORDER BY seq ASC LIMIT ?''',
-            [limit],
-          )
-        : _db.select(
-            '''SELECT device_id, seq, event_id, scope, kind, payload_json, created_at_ms
-               FROM raw_events
-               WHERE device_id = ? AND local_distilled = 0 AND kind IN ('chat_turn', 'quick_note', 'voice_note')
-               ORDER BY seq ASC LIMIT ?''',
-            [deviceId, limit],
-          );
+  List<Map<String, Object?>> pendingLocalDistillEvents({String? deviceId, String? scope, int limit = 30}) {
+    final where = <String>[
+      'local_distilled = 0',
+      "kind IN ('chat_turn', 'quick_note', 'voice_note')",
+    ];
+    final args = <Object?>[];
+    if (deviceId != null) {
+      where.add('device_id = ?');
+      args.add(deviceId);
+    }
+    if (scope != null && scope.isNotEmpty) {
+      where.add('scope = ?');
+      args.add(scope);
+    }
+    args.add(limit);
+    final rows = _db.select(
+      '''SELECT device_id, seq, event_id, scope, kind, payload_json, created_at_ms
+         FROM raw_events
+         WHERE ${where.join(' AND ')}
+         ORDER BY seq ASC LIMIT ?''',
+      args,
+    );
     return [for (final r in rows) Map<String, Object?>.from(r)];
   }
 
@@ -77,6 +89,16 @@ class FamilyKbStore {
     _db.execute(
       'UPDATE raw_events SET local_distilled = 1 WHERE device_id = ? AND seq <= ?',
       [deviceId, maxSeq],
+    );
+  }
+
+  void markLocalDistilledSeqs(String deviceId, Iterable<int> seqs) {
+    final list = seqs.toList();
+    if (list.isEmpty) return;
+    final placeholders = List.filled(list.length, '?').join(', ');
+    _db.execute(
+      'UPDATE raw_events SET local_distilled = 1 WHERE device_id = ? AND seq IN ($placeholders)',
+      [deviceId, ...list],
     );
   }
 
@@ -189,11 +211,27 @@ class FamilyKbStore {
   static String _randHex(int len) =>
       List.generate(len, (_) => _rand.nextInt(16).toRadixString(16)).join();
 
+  /// Extracts normalized tokens from Chinese/Latin/numeric phrases so FTS5 has
+  /// useful index terms even when callers omit explicit `keywords`.
+  static List<String> extractNormalizedKeywords(String title, String bodyText) {
+    final combined = '$title $bodyText';
+    final parts = combined
+        .split(RegExp(r'[\s,，。！？；：、（）()【】\[\]「」""''·/\\\-_]+'))
+        .map((s) => s.trim())
+        .where((s) => s.isNotEmpty)
+        .toSet()
+        .toList();
+    return parts.take(16).toList();
+  }
+
   /// Standalone write-through: materializes a card immediately into `memory_cards` + FTS5
   /// AND appends a `card_upsert` L0 event for lossless late-binding NAS sync.
+  /// When [sourceId] is supplied, both `card_id` and `event_id` are derived
+  /// deterministically so retries never create duplicate cards or raw events.
   String saveLocalMemoryCard({
     required String deviceId,
     String? cardId,
+    String? sourceId,
     required String scope,
     required String kind,
     required String title,
@@ -205,7 +243,18 @@ class FamilyKbStore {
     int? nowMs,
   }) {
     final ts = nowMs ?? DateTime.now().millisecondsSinceEpoch;
-    final id = (cardId != null && cardId.isNotEmpty) ? cardId : 'local_${deviceId}_${ts}_${_randHex(6)}';
+    final cleanSource = sourceId?.trim();
+    final id = (cardId != null && cardId.isNotEmpty)
+        ? cardId
+        : (cleanSource != null && cleanSource.isNotEmpty)
+            ? 'src_${deviceId}_$cleanSource'
+            : 'local_${deviceId}_${ts}_${_randHex(6)}';
+    final effectiveKeywords = keywords.isNotEmpty
+        ? keywords
+        : extractNormalizedKeywords(title, bodyText);
+    final eventId = (cleanSource != null && cleanSource.isNotEmpty)
+        ? 'cardup_${deviceId}_$cleanSource'
+        : 'cardup_${id}_${ts}_${_randHex(4)}';
     final cardMap = <String, Object?>{
       'card_id': id,
       'scope': scope,
@@ -214,7 +263,7 @@ class FamilyKbStore {
       'current_basis_seq': 0,
       'title': title,
       'body_text': bodyText,
-      'keywords_json': jsonEncode(keywords),
+      'keywords_json': jsonEncode(effectiveKeywords),
       'evidence_json': jsonEncode(evidence),
       'pinned': pinned ? 1 : 0,
       'expires_at_ms': expiresAtMs,
@@ -225,7 +274,7 @@ class FamilyKbStore {
       upsertMemoryCard(cardMap);
       appendRawEvent(
         deviceId: deviceId,
-        eventId: 'cardup_${id}_${ts}_${_randHex(4)}',
+        eventId: eventId,
         scope: scope,
         kind: 'card_upsert',
         payload: cardMap,
@@ -347,24 +396,78 @@ class FamilyKbStore {
     return [for (final r in rows) Map<String, Object?>.from(r)];
   }
 
-  List<Map<String, Object?>> searchCardsFts(String query, {List<String>? scopes, int limit = 6}) {
+  static String _escapeLike(String input) =>
+      input.replaceAll(r'\', r'\\').replaceAll('%', r'\%').replaceAll('_', r'\_');
+
+  List<Map<String, Object?>> searchCardsFts(
+    String query, {
+    List<String>? scopes,
+    int limit = 6,
+    int? nowMs,
+  }) {
     final trimmed = query.trim();
     if (trimmed.isEmpty) return const [];
     if (scopes != null && scopes.isEmpty) return const [];
-    final safeQuery = '"${trimmed.replaceAll('"', '""')}"';
+    final ts = nowMs ?? DateTime.now().millisecondsSinceEpoch;
     final scopeClause = scopes == null
         ? ''
         : ' AND c.scope IN (${List.filled(scopes.length, '?').join(', ')})';
-    final rows = _db.select(
-      '''SELECT c.*
-         FROM memory_cards_fts f
-         JOIN memory_cards c ON c.card_id = f.card_id
-         WHERE memory_cards_fts MATCH ? AND c.status = 'current'$scopeClause
-         ORDER BY c.pinned DESC, c.updated_at_ms DESC
+
+    final out = <Map<String, Object?>>[];
+    final seen = <String>{};
+
+    // 1. Fast FTS5 MATCH path (filtered by status, expiry, and visible scopes before LIMIT).
+    try {
+      final safeQuery = '"${trimmed.replaceAll('"', '""')}"';
+      final ftsRows = _db.select(
+        '''SELECT c.*
+           FROM memory_cards_fts f
+           JOIN memory_cards c ON c.card_id = f.card_id
+           WHERE memory_cards_fts MATCH ?
+             AND c.status = 'current'
+             AND (c.expires_at_ms IS NULL OR c.expires_at_ms > ?)$scopeClause
+           ORDER BY c.pinned DESC, c.updated_at_ms DESC
+           LIMIT ?''',
+        [safeQuery, ts, ...?scopes, limit],
+      );
+      for (final r in ftsRows) {
+        final m = Map<String, Object?>.from(r);
+        final id = m['card_id'] as String?;
+        if (id != null && seen.add(id)) out.add(m);
+      }
+    } catch (_) {
+      // Malformed FTS syntax falls through to the bounded LIKE substring search below.
+    }
+
+    if (out.length >= limit) return out;
+
+    // 2. Bounded substring fallback for CJK short words (e.g. "雨伞" inside "蓝色雨伞在玄关第二格",
+    // "伊可新" inside "宝宝今天吃了伊可新") that SQLite unicode61 does not segment.
+    // Scans at most 400 recent/pinned visible current unexpired cards.
+    final likePattern = '%${_escapeLike(trimmed)}%';
+    final fallbackRows = _db.select(
+      '''SELECT * FROM (
+           SELECT c.*
+           FROM memory_cards c
+           WHERE c.status = 'current'
+             AND (c.expires_at_ms IS NULL OR c.expires_at_ms > ?)$scopeClause
+           ORDER BY c.pinned DESC, c.updated_at_ms DESC
+           LIMIT 400
+         ) sub
+         WHERE sub.title LIKE ? ESCAPE '\\'
+            OR sub.body_text LIKE ? ESCAPE '\\'
+            OR sub.keywords_json LIKE ? ESCAPE '\\'
+         ORDER BY sub.pinned DESC, sub.updated_at_ms DESC
          LIMIT ?''',
-      [safeQuery, ...?scopes, limit],
+      [ts, ...?scopes, likePattern, likePattern, likePattern, limit],
     );
-    return [for (final r in rows) Map<String, Object?>.from(r)];
+    for (final r in fallbackRows) {
+      if (out.length >= limit) break;
+      final m = Map<String, Object?>.from(r);
+      final id = m['card_id'] as String?;
+      if (id != null && seen.add(id)) out.add(m);
+    }
+    return out;
   }
 
   void upsertLexiconEntry({

@@ -9,6 +9,7 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../../family_kb/family_cloud_permissions.dart';
 import '../../family_kb/family_model_download.dart';
 import '../../family_kb/family_providers.dart';
 import '../../family_kb/local_kb_distiller.dart';
@@ -306,6 +307,7 @@ class _FamilyPocketPageState extends ConsumerState<FamilyPocketPage> {
     final storageRoot = ref.watch(familyStorageRootProvider);
     final voicepackPath = ref.watch(familyVoicepackPathProvider);
     final mediaCache = ref.watch(mediaLruCacheProvider);
+    final cloudPerms = ref.watch(familyCloudPermissionsProvider);
     final kbStore = ref.watch(familyKbStoreProvider);
     final cardCount = kbStore.listMemoryCards(scopes: preset.scopes, limit: 500).length;
     final lexiconCount = kbStore.listLexiconEntries(scopes: preset.scopes).length;
@@ -488,6 +490,57 @@ class _FamilyPocketPageState extends ConsumerState<FamilyPocketPage> {
                   ? const SizedBox.square(dimension: 16, child: CircularProgressIndicator(strokeWidth: 2))
                   : null,
               onTap: _distilling ? null : () => unawaited(_runLocalDistill()),
+            ),
+          ],
+        ),
+
+        // 3b. Optional Cloud DeepSeek Permissions
+        SettingsSection(
+          title: _t('云端 DeepSeek 权限（可选）', 'Cloud DeepSeek permissions (optional)'),
+          footer: Text(_t(
+            '配置 API Key 仅代表可选连接能力，不会默认上传日常对话、夜间原始记录或酒馆摘要；以下开关均需显式授权。',
+            'Storing an API key never uploads everyday chat, nightly raw notes, or Tavern summaries unless explicitly enabled below.',
+          )),
+          children: [
+            SettingsSwitchTile(
+              key: const ValueKey('family-cloud-allow-delegate'),
+              icon: AppIcons.askAi,
+              title: _t('允许难题委派 DeepSeek', 'Allow hard-question DeepSeek delegation'),
+              value: cloudPerms.allowDelegate,
+              onChanged: (v) => unawaited(ref.read(familyCloudPermissionsProvider.notifier).update(allowDelegate: v)),
+            ),
+            SettingsSwitchTile(
+              key: const ValueKey('family-cloud-allow-web'),
+              icon: AppIcons.webSearch,
+              title: _t('允许委派时联网查证', 'Allow real-time web lookup on delegation'),
+              value: cloudPerms.allowWebLookup,
+              onChanged: (v) => unawaited(ref.read(familyCloudPermissionsProvider.notifier).update(allowWebLookup: v)),
+            ),
+            SettingsSwitchTile(
+              key: const ValueKey('family-cloud-allow-thermal'),
+              icon: AppIcons.caution,
+              title: _t('机身过热时允许自动回退云端', 'Allow automatic cloud fallback when overheating'),
+              value: cloudPerms.allowThermalFallback,
+              onChanged: (v) =>
+                  unawaited(ref.read(familyCloudPermissionsProvider.notifier).update(allowThermalFallback: v)),
+            ),
+            if (!preset.familySimpleMode)
+              SettingsSwitchTile(
+                key: const ValueKey('family-cloud-allow-tavern-aux'),
+                icon: AppIcons.tavern,
+                title: _t('允许酒馆导演/摘要使用云端辅助', 'Allow cloud auxiliary for Tavern director/summaries'),
+                subtitle: _t('关闭时离线或无授权直接跳过，绝不重复占用本机 Gemma', 'When off, skips auxiliary work instead of running Gemma twice'),
+                value: cloudPerms.allowTavernAuxiliary,
+                onChanged: (v) =>
+                    unawaited(ref.read(familyCloudPermissionsProvider.notifier).update(allowTavernAuxiliary: v)),
+              ),
+            SettingsSwitchTile(
+              key: const ValueKey('family-cloud-allow-distill'),
+              icon: AppIcons.cloud,
+              title: _t('本机模型不可用时允许云端整理记忆', 'Allow cloud distillation when local MLX is unavailable'),
+              value: cloudPerms.allowLocalDistill,
+              onChanged: (v) =>
+                  unawaited(ref.read(familyCloudPermissionsProvider.notifier).update(allowLocalDistill: v)),
             ),
           ],
         ),

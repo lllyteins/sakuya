@@ -8,8 +8,10 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../runtime/android_background_turns.dart';
+import '../../runtime/runtime_state.dart';
 import '../../state/sessions_state.dart';
 import '../../state/ui_mode_state.dart';
+import '../family/family_assistant_home.dart';
 import '../modes/mode_switch.dart';
 import '../shell/home_shell.dart';
 import '../theme/theme.dart';
@@ -37,6 +39,7 @@ class _ModeHomeState extends ConsumerState<ModeHome> {
   @override
   Widget build(BuildContext context) {
     ref.watch(androidBackgroundTurnsProvider);
+    final runtime = ref.watch(localRuntimeProvider);
     final mode = ref.watch(uiModeProvider);
     if (!mode.loaded) {
       // Read back with the rest of the settings: no frame of the other home.
@@ -50,12 +53,16 @@ class _ModeHomeState extends ConsumerState<ModeHome> {
       _handoff = id == null ? const DshWebTarget(newSession: true) : DshWebTarget(sessionId: id);
     }
     _shown = mode.mode;
-    final Widget home = mode.web
+    final useStandaloneFamilyHome = widget.native == null && !runtime.available;
+    final Widget home = (!useStandaloneFamilyHome && mode.web)
         ? KeyedSubtree(
             key: const ValueKey(UiMode.web),
             child: widget.web?.call(_handoff) ?? WebHome(initial: _handoff),
           )
-        : KeyedSubtree(key: const ValueKey(UiMode.native), child: widget.native ?? const HomeShell());
+        : KeyedSubtree(
+            key: const ValueKey(UiMode.native),
+            child: widget.native ?? (useStandaloneFamilyHome ? const FamilyAssistantHome() : const HomeShell()),
+          );
     // A launch into 伙伴 or 酒馆 opens that page over the home first.
     return ModeLaunch(
       child: AnimatedSwitcher(

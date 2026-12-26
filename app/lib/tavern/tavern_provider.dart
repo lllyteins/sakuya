@@ -9,6 +9,7 @@ import 'package:dsh_tavern/dsh_tavern.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:path_provider/path_provider.dart';
 
+import '../family_kb/family_cloud_permissions.dart';
 import '../family_kb/family_providers.dart' show familyGemma4ModelReadyProvider;
 import '../mlx/mlx_channel.dart';
 import '../mlx/mlx_providers.dart';
@@ -59,6 +60,7 @@ final tavernProvider = Provider<Tavern>((ref) {
       keys: keys,
       localMlx: localMlx ?? ref.read(mlxStatusProvider).asData?.value,
       localGemmaReady: ref.read(familyGemma4ModelReadyProvider),
+      allowCloudAuxiliary: ref.read(familyCloudPermissionsProvider).allowTavernAuxiliary,
     ),
   );
   configure(ref.read(tavernSettingsProvider));
@@ -67,6 +69,9 @@ final tavernProvider = Provider<Tavern>((ref) {
     if (next.hasValue) configure(ref.read(tavernSettingsProvider), localMlx: next.value);
   });
   ref.listen(familyGemma4ModelReadyProvider, (_, _) => configure(ref.read(tavernSettingsProvider)));
+  ref.listen(familyCloudPermissionsProvider.select((p) => p.allowTavernAuxiliary), (_, _) {
+    configure(ref.read(tavernSettingsProvider));
+  });
   return tavern;
 });
 
@@ -89,10 +94,12 @@ bool tavernLocalGemmaActive(
     localMlx.thermalLevel != 'critical';
 
 /// What the engine talks to under [settings]: the channel in use, and the
-/// 辅助模型 when one is chosen. When [settings] explicitly opts into local
-/// Gemma 4 E2B and [localMlx] has that active slot, verified weights and no
-/// custom channel, main replies run on the loopback while auxiliary tasks
-/// offload to cloud `deepseek-flash` (or defer when offline).
+/// 辅助模型 when one is chosen. When [settings] opts into local Gemma 4 E2B and
+/// [localMlx] has that active slot, verified weights and no custom channel,
+/// main replies run on the loopback while auxiliary tasks offload to cloud
+/// `deepseek-flash` ONLY when online, explicitly authorized, and a key exists
+/// (otherwise `deferAuxiliary: true` explicitly skips helper calls so Gemma is
+/// never invoked twice per turn).
 TavernModelConfig tavernModelConfig(
   TavernSettings settings, {
   required String Function() appKey,
@@ -100,6 +107,7 @@ TavernModelConfig tavernModelConfig(
   MlxStatus? localMlx,
   bool localGemmaReady = false,
   bool online = true,
+  bool allowCloudAuxiliary = true,
 }) {
   // DeepSeek's own (null) or an added channel.
   TavernModelConfig config(
@@ -121,6 +129,7 @@ TavernModelConfig tavernModelConfig(
   );
 
   if (localMlx != null && tavernLocalGemmaActive(settings, localMlx: localMlx, localGemmaReady: localGemmaReady)) {
+    final canUseCloudAux = online && allowCloudAuxiliary && appKey().trim().isNotEmpty;
     return TavernModelConfig(
       apiKey: () async => localMlx.loopbackToken,
       baseUrl: '${localMlx.loopbackBaseUrl}/v1',
@@ -128,9 +137,8 @@ TavernModelConfig tavernModelConfig(
       deepseek: false,
       thinking: false,
       headers: const {},
-      // Offload background director/summary work to cloud deepseek-flash so the phone GPU
-      // runs only once per turn; defer when offline.
-      auxiliary: online ? config(null, tavernModels.first) : null,
+      auxiliary: canUseCloudAux ? config(null, tavernModels.first) : null,
+      deferAuxiliary: !canUseCloudAux,
     );
   }
 

@@ -734,6 +734,9 @@ Future<void> _runSecretDirector(_DirectorCoordinator coordinator, _DirectorJob j
     'slots': capability.catalog,
   });
   if (utf8.encode(input).length > 1024 * 1024) throw const FormatException('Secret input exceeds 1 MiB.');
+  if (job.originalConfig.deferAuxiliary && job.originalConfig.auxiliary == null) {
+    return;
+  }
   final config = _auxiliaryModelConfig(job.originalConfig);
   final tool = capability.strictTool();
   if (tool == null) throw const FormatException('No secret slot is available.');

@@ -12,6 +12,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../feel/feel.dart';
 import '../../l10n/l10n.dart';
+import '../../runtime/runtime_state.dart';
 import '../../state/app_mode_state.dart';
 import '../../state/slim_mode_state.dart';
 import '../../state/ui_mode_state.dart';
@@ -283,8 +284,13 @@ class _ModeLaunchState extends ConsumerState<ModeLaunch> {
     // 精简模式 too, so nothing put away shows for a frame.
     final slim = ref.watch(slimModeProvider);
     if (!mode.loaded || !slim.loaded) return const AppBackdrop(child: SizedBox.expand());
-    // A mode put away opens 工作 instead (the choice stays for when it is back).
-    final startup = slim.showsMode(mode.startup) ? mode.startup : AppMode.work;
+    // A mode put away opens the default home instead (the choice stays for when it is back).
+    // On standalone FamilyPocket (no bundled DSH runtime), legacy `companion` startup also
+    // lands on the text-first FamilyAssistantHome so users never hit the Live2D ZIP gate.
+    final resolvedStartup = (!ref.watch(localRuntimeProvider).available && mode.startup == AppMode.companion)
+        ? AppMode.work
+        : mode.startup;
+    final startup = slim.showsMode(resolvedStartup) ? resolvedStartup : AppMode.work;
     if (startup == AppMode.work) {
       WidgetsBinding.instance.addPostFrameCallback((_) => ref.read(appModeLaunchedProvider.notifier).mark());
       return widget.child;

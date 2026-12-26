@@ -17,6 +17,7 @@ import '../state/settings_state.dart';
 import 'deepseek_delegate.dart';
 import 'family_kb_store.dart';
 import 'family_sync_client.dart';
+import 'local_kb_distiller.dart';
 import 'media_lru_cache.dart';
 
 /// Application-support root used for persistent FamilyPocket data (overridden in `main.dart`).
@@ -71,7 +72,18 @@ final familyKbStoreProvider = Provider<FamilyKbStore>((ref) {
   return store;
 });
 
-typedef NasEndpointConfig = ({Uri? lanUri, Uri? tailscaleUri, String bearerToken});
+typedef NasEndpointConfig = ({
+  Uri? lanUri,
+  Uri? tailscaleUri,
+  String bearerToken,
+  bool autoDiscoverLan,
+});
+
+/// True only when the user has explicitly paired a NAS endpoint or opted into
+/// automatic LAN Bonjour discovery. When false, the app stays in quiet
+/// standalone mode with zero background LAN/mDNS probes or sync errors.
+bool isNasPaired(NasEndpointConfig cfg) =>
+    cfg.lanUri != null || cfg.tailscaleUri != null || cfg.autoDiscoverLan;
 
 /// Parse and validate a NAS base URL (scheme defaults to http; credentials/queries are rejected).
 Uri? normalizeNasUrl(String? raw) {
@@ -97,6 +109,7 @@ final nasEndpointConfigProvider = NotifierProvider<NasEndpointConfigController, 
 class NasEndpointConfigController extends Notifier<NasEndpointConfig> {
   static const lanUrlKey = 'family_nas_lan_url';
   static const tailscaleUrlKey = 'family_nas_tailscale_url';
+  static const autoDiscoverKey = 'family_nas_auto_discover';
   static const tokenKey = 'family_nas_bearer_token';
   static const _secure = AppSecureStorage();
 
@@ -106,7 +119,7 @@ class NasEndpointConfigController extends Notifier<NasEndpointConfig> {
   @override
   NasEndpointConfig build() {
     _loaded = _load();
-    return (lanUri: null, tailscaleUri: null, bearerToken: '');
+    return (lanUri: null, tailscaleUri: null, bearerToken: '', autoDiscoverLan: false);
   }
 
   static Uri? _tryParse(String? raw) {
@@ -120,11 +133,13 @@ class NasEndpointConfigController extends Notifier<NasEndpointConfig> {
   Future<void> _load() async {
     Uri? lan;
     Uri? tailscale;
+    var autoDiscoverLan = false;
     var bearerToken = '';
     try {
       final prefs = await SharedPreferences.getInstance();
       lan = _tryParse(prefs.getString(lanUrlKey));
       tailscale = _tryParse(prefs.getString(tailscaleUrlKey));
+      autoDiscoverLan = prefs.getBool(autoDiscoverKey) ?? false;
     } catch (_) {
       // Unreadable preferences leave the endpoints unset.
     }
@@ -133,17 +148,26 @@ class NasEndpointConfigController extends Notifier<NasEndpointConfig> {
     } catch (_) {
       // Keychain unavailable: no token for this run.
     }
-    if (ref.mounted) state = (lanUri: lan, tailscaleUri: tailscale, bearerToken: bearerToken);
+    if (ref.mounted) {
+      state = (
+        lanUri: lan,
+        tailscaleUri: tailscale,
+        bearerToken: bearerToken,
+        autoDiscoverLan: autoDiscoverLan,
+      );
+    }
   }
 
   Future<void> save({
     required String lanUrl,
     required String tailscaleUrl,
     required String bearerToken,
+    bool? autoDiscoverLan,
   }) async {
     final lan = normalizeNasUrl(lanUrl);
     final tailscale = normalizeNasUrl(tailscaleUrl);
     final token = bearerToken.trim();
+    final discover = autoDiscoverLan ?? state.autoDiscoverLan;
     final prefs = await SharedPreferences.getInstance();
     if (lan == null) {
       await prefs.remove(lanUrlKey);
@@ -155,6 +179,7 @@ class NasEndpointConfigController extends Notifier<NasEndpointConfig> {
     } else {
       await prefs.setString(tailscaleUrlKey, tailscale.toString());
     }
+    await prefs.setBool(autoDiscoverKey, discover);
     try {
       if (token.isEmpty) {
         await _secure.delete(key: tokenKey);
@@ -165,14 +190,38 @@ class NasEndpointConfigController extends Notifier<NasEndpointConfig> {
       // Kept in memory for this run when the keychain is unavailable.
     }
     if (ref.mounted) {
-      state = (lanUri: lan, tailscaleUri: tailscale, bearerToken: token);
+      state = (
+        lanUri: lan,
+        tailscaleUri: tailscale,
+        bearerToken: token,
+        autoDiscoverLan: discover,
+      );
+    }
+  }
+
+  Future<void> setAutoDiscoverLan(bool enabled) async {
+    state = (
+      lanUri: state.lanUri,
+      tailscaleUri: state.tailscaleUri,
+      bearerToken: state.bearerToken,
+      autoDiscoverLan: enabled,
+    );
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setBool(autoDiscoverKey, enabled);
+    } catch (_) {
+      // Kept for this run only.
     }
   }
 }
 
 final endpointResolverProvider = Provider<EndpointResolver>((ref) {
   final cfg = ref.watch(nasEndpointConfigProvider);
-  return EndpointResolver(staticLanUri: cfg.lanUri, tailscaleUri: cfg.tailscaleUri);
+  return EndpointResolver(
+    staticLanUri: cfg.lanUri,
+    tailscaleUri: cfg.tailscaleUri,
+    discover: cfg.autoDiscoverLan ? null : () async => null,
+  );
 });
 
 final familySyncClientProvider = Provider<FamilySyncClient>((ref) {
@@ -180,13 +229,15 @@ final familySyncClientProvider = Provider<FamilySyncClient>((ref) {
   final cfg = ref.watch(nasEndpointConfigProvider);
   final store = ref.watch(familyKbStoreProvider);
   final resolver = ref.watch(endpointResolverProvider);
-  return FamilySyncClient(
+  final client = FamilySyncClient(
     store: store,
     resolver: resolver,
     deviceId: preset.deviceId,
     bearerToken: cfg.bearerToken,
     scopes: preset.scopes,
   );
+  ref.onDispose(client.close);
+  return client;
 });
 
 class FamilySyncState {
@@ -209,6 +260,8 @@ class FamilySyncState {
 
 /// Runs `FamilySyncClient.syncNow()` manually, on launch if already on home Wi-Fi,
 /// and automatically whenever connectivity switches to Wi-Fi/Ethernet.
+/// When no NAS is paired, stays completely quiet and falls back to on-device
+/// [LocalKbDistiller] on nightly wakeups.
 final familySyncControllerProvider = NotifierProvider<FamilySyncController, FamilySyncState>(
   FamilySyncController.new,
 );
@@ -237,12 +290,24 @@ class FamilySyncController extends Notifier<FamilySyncState> {
     }
     try {
       _mlxEvents = MlxChannel.events.listen((event) {
-        if (ref.mounted && event['type'] == 'nightly_sync_due') unawaited(syncNow());
+        if (ref.mounted && event['type'] == 'nightly_sync_due') {
+          unawaited(_handleNightlyTrigger());
+        }
       }, onError: (Object _) {});
     } catch (_) {
       // Non-iOS or missing native MLX channel: no nightly background trigger.
     }
     await syncIfHome();
+  }
+
+  Future<void> _handleNightlyTrigger() async {
+    await ref.read(nasEndpointConfigProvider.notifier).ready;
+    if (!ref.mounted) return;
+    if (!isNasPaired(ref.read(nasEndpointConfigProvider))) {
+      await ref.read(localKbDistillerProvider).distillPendingLocally();
+      return;
+    }
+    await syncNow();
   }
 
   static bool _isHomeNetwork(List<ConnectivityResult> results) =>
@@ -260,6 +325,12 @@ class FamilySyncController extends Notifier<FamilySyncState> {
 
   Future<FamilySyncReport?> syncNow() async {
     if (state.syncing) return state.report;
+    await ref.read(nasEndpointConfigProvider.notifier).ready;
+    await ref.read(familyDevicePresetProvider.notifier).ready;
+    if (!ref.mounted) return null;
+    if (!isNasPaired(ref.read(nasEndpointConfigProvider))) {
+      return null;
+    }
     state = FamilySyncState(
       syncing: true,
       report: state.report,
@@ -267,9 +338,6 @@ class FamilySyncController extends Notifier<FamilySyncState> {
       lastSyncedAt: state.lastSyncedAt,
     );
     try {
-      await ref.read(nasEndpointConfigProvider.notifier).ready;
-      await ref.read(familyDevicePresetProvider.notifier).ready;
-      if (!ref.mounted) return null;
       final report = await ref.read(familySyncClientProvider).syncNow();
       if (!ref.mounted) return report;
       if (report != null) {

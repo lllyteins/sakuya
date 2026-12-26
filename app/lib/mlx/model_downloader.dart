@@ -1,9 +1,11 @@
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:crypto/crypto.dart';
 
-/// Resumable HTTP Range downloader for NAS static models & `.voicepack` assets.
-/// Downloads into `<target>.tmp`, verifies SHA-256, and atomically renames into place.
+/// Resumable HTTP Range downloader for public cloud (HF / hf-mirror) & NAS static models.
+/// Downloads into `<target>.tmp`, verifies SHA-256 (for LFS/NAS blobs) or exact size + JSON
+/// validity (for non-LFS metadata files), handles HTTP 416 cleanly, and atomically renames.
 class ModelDownloader {
   ModelDownloader({HttpClient? client}) : _client = client ?? HttpClient();
 
@@ -12,41 +14,73 @@ class ModelDownloader {
   Future<File> downloadVerified({
     required Uri url,
     required File targetFile,
-    required String expectedSha256,
+    String? expectedSha256,
+    int? expectedBytes,
     String? bearerToken,
     void Function(int receivedBytes, int totalBytes)? onProgress,
+    bool allowRetryOn416 = true,
   }) async {
+    final normalizedSha = expectedSha256?.trim().toLowerCase();
+    final hasSha = normalizedSha != null && normalizedSha.length == 64;
+
     if (await targetFile.exists()) {
-      final existing = await _sha256File(targetFile);
-      if (existing == expectedSha256.toLowerCase()) {
-        return targetFile;
+      if (hasSha) {
+        if (await _sha256File(targetFile) == normalizedSha) return targetFile;
+      } else if (expectedBytes != null && expectedBytes > 0) {
+        if (await targetFile.length() == expectedBytes && await _validIfJson(targetFile)) {
+          return targetFile;
+        }
       }
     }
 
     await targetFile.parent.create(recursive: true);
     final tmpFile = File('${targetFile.path}.tmp');
-    final existingLen = await tmpFile.exists() ? await tmpFile.length() : 0;
+    // Non-SHA files are small (<10 MB); always download clean from byte 0 to avoid corrupt partial merges.
+    if (!hasSha && await tmpFile.exists()) {
+      await tmpFile.delete();
+    }
+    final existingLen = (hasSha && await tmpFile.exists()) ? await tmpFile.length() : 0;
+    if (hasSha && expectedBytes != null && expectedBytes > 0 && existingLen > expectedBytes) {
+      await tmpFile.delete();
+    }
+    final resumeFrom = (hasSha && await tmpFile.exists()) ? await tmpFile.length() : 0;
 
-    final req = await _client.getUrl(url);
+    final req = await _client.getUrl(url).timeout(const Duration(seconds: 20));
     if (bearerToken != null && bearerToken.isNotEmpty) {
       req.headers.set(HttpHeaders.authorizationHeader, 'Bearer $bearerToken');
     }
-    if (existingLen > 0) {
-      req.headers.set(HttpHeaders.rangeHeader, 'bytes=$existingLen-');
+    if (resumeFrom > 0) {
+      req.headers.set(HttpHeaders.rangeHeader, 'bytes=$resumeFrom-');
     }
 
-    final resp = await req.close();
+    final resp = await req.close().timeout(const Duration(seconds: 20));
+    if (resp.statusCode == HttpStatus.requestedRangeNotSatisfiable && allowRetryOn416) {
+      await resp.drain<void>();
+      if (await tmpFile.exists()) await tmpFile.delete();
+      return downloadVerified(
+        url: url,
+        targetFile: targetFile,
+        expectedSha256: expectedSha256,
+        expectedBytes: expectedBytes,
+        bearerToken: bearerToken,
+        onProgress: onProgress,
+        allowRetryOn416: false,
+      );
+    }
     final isPartial = resp.statusCode == HttpStatus.partialContent;
     if (resp.statusCode != HttpStatus.ok && !isPartial) {
+      await resp.drain<void>();
       throw HttpException('Download failed with HTTP ${resp.statusCode}', uri: url);
     }
 
     final sink = tmpFile.openWrite(mode: isPartial ? FileMode.append : FileMode.write);
-    var received = isPartial ? existingLen : 0;
-    final total = resp.contentLength >= 0 ? (isPartial ? existingLen + resp.contentLength : resp.contentLength) : -1;
+    var received = isPartial ? resumeFrom : 0;
+    final total = resp.contentLength >= 0
+        ? (isPartial ? resumeFrom + resp.contentLength : resp.contentLength)
+        : (expectedBytes ?? -1);
 
     try {
-      await for (final chunk in resp) {
+      await for (final chunk in resp.timeout(const Duration(seconds: 60))) {
         sink.add(chunk);
         received += chunk.length;
         onProgress?.call(received, total);
@@ -56,12 +90,31 @@ class ModelDownloader {
       await sink.close();
     }
 
-    final actual = await _sha256File(tmpFile);
-    if (actual != expectedSha256.toLowerCase()) {
+    if (expectedBytes != null && expectedBytes > 0 && received != expectedBytes) {
       await tmpFile.delete();
-      throw StateError('SHA-256 mismatch for ${targetFile.path}: expected $expectedSha256 got $actual');
+      throw StateError('Size mismatch for ${targetFile.path}: expected $expectedBytes got $received');
+    }
+    if (hasSha) {
+      final actual = await _sha256File(tmpFile);
+      if (actual != normalizedSha) {
+        await tmpFile.delete();
+        throw StateError('SHA-256 mismatch for ${targetFile.path}: expected $normalizedSha got $actual');
+      }
+    } else if (!await _validIfJson(tmpFile)) {
+      await tmpFile.delete();
+      throw StateError('Invalid JSON payload downloaded for ${targetFile.path}');
     }
     return tmpFile.rename(targetFile.path);
+  }
+
+  static Future<bool> _validIfJson(File file) async {
+    if (!file.path.endsWith('.json')) return true;
+    try {
+      jsonDecode(await file.readAsString());
+      return true;
+    } catch (_) {
+      return false;
+    }
   }
 
   static Future<String> _sha256File(File file) async {

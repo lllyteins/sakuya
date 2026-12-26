@@ -1,4 +1,6 @@
-/// Dual-device FamilyPocket configuration presets (spec section 1.1 & Phase 5).
+import '../mlx/mlx_models.dart';
+
+/// Dual-device FamilyPocket configuration presets (spec section 1.1 & v3.0 Standalone-First).
 class FamilyDevicePreset {
   const FamilyDevicePreset({
     required this.deviceId,
@@ -21,24 +23,26 @@ class FamilyDevicePreset {
     familySimpleMode: false,
     scopes: ['real:family', 'real:husband'],
     modelsToSync: [
-      'mlx-community/Qwen3.5-4B-4bit',
-      'mlx-community/gemma-4-e2b-it-4bit',
-      'mlx-community/Qwen3-ASR-0.6B-4bit',
-      'mlx-community/Qwen3-TTS-12Hz-0.6B-Base-5bit',
-      'flux2-klein-4b-pruned-4bit',
+      mlxQwen35ModelId,
+      mlxGemma4E2bModelId,
+      mlxQwen3AsrModelId,
+      mlxKokoroTtsModelId,
+      mlxQwen3TtsModelId,
+      mlxFlux2KleinModelId,
     ],
   );
 
-  /// Wife (iPhone 16 Pro): Simple parenting mode (~3.4 GB), skips Tavern Gemma 4 & FLUX.2.
+  /// Wife (iPhone 16 Pro): Simple parenting mode, skips Tavern Gemma 4 & FLUX.2.
   static const wifeSimple = FamilyDevicePreset(
     deviceId: 'dev_wife',
     displayName: 'Family Simple Mode',
     familySimpleMode: true,
     scopes: ['real:family', 'real:wife'],
     modelsToSync: [
-      'mlx-community/Qwen3.5-4B-4bit',
-      'mlx-community/Qwen3-ASR-0.6B-4bit',
-      'mlx-community/Qwen3-TTS-12Hz-0.6B-Base-5bit',
+      mlxQwen35ModelId,
+      mlxQwen3AsrModelId,
+      mlxKokoroTtsModelId,
+      mlxQwen3TtsModelId,
     ],
   );
 }

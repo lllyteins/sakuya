@@ -13,6 +13,7 @@ final class MlxTtsEngine: NSObject, AVSpeechSynthesizerDelegate {
   static let ttsWired = false
 
   private let synthesizer = AVSpeechSynthesizer()
+  private let audioSession = IOSAudioSessionLease(role: .companion)
   private var activeUtteranceId: String?
   private var utteranceIds: [ObjectIdentifier: String] = [:]
   private var routeChangeObserver: NSObjectProtocol?
@@ -21,6 +22,9 @@ final class MlxTtsEngine: NSObject, AVSpeechSynthesizerDelegate {
   override init() {
     super.init()
     synthesizer.delegate = self
+    audioSession.onRevoked = { [weak self] _ in
+      self?.stop()
+    }
     routeChangeObserver = NotificationCenter.default.addObserver(
       forName: AVAudioSession.routeChangeNotification,
       object: nil,
@@ -81,6 +85,7 @@ final class MlxTtsEngine: NSObject, AVSpeechSynthesizerDelegate {
     synthesizer.stopSpeaking(at: .immediate)
     activeUtteranceId = nil
     utteranceIds.removeAll()
+    audioSession.release()
   }
 
   /// On-device 4-second custom voicepack encoding: evicts the 4B brain slot first so the
@@ -105,6 +110,12 @@ final class MlxTtsEngine: NSObject, AVSpeechSynthesizerDelegate {
   }
 
   private func speakWithSystemVoice(utteranceId: String, text: String) {
+    if !audioSession.isHeld {
+      audioSession.setOutputStop { [synthesizer] in
+        synthesizer.stopSpeaking(at: .immediate)
+      }
+      try? audioSession.acquire()
+    }
     let utt = AVSpeechUtterance(string: text)
     // Prefer .premium or .enhanced zh-CN voice for zero-GPU thermal fallback.
     let voices = AVSpeechSynthesisVoice.speechVoices().filter { $0.language.hasPrefix("zh") }
@@ -126,11 +137,17 @@ final class MlxTtsEngine: NSObject, AVSpeechSynthesizerDelegate {
       onProgress?(id, "done")
       if activeUtteranceId == id { activeUtteranceId = nil }
     }
+    if utteranceIds.isEmpty {
+      audioSession.release()
+    }
   }
 
   func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didCancel utterance: AVSpeechUtterance) {
     let id = utteranceIds.removeValue(forKey: ObjectIdentifier(utterance))
     if let id, activeUtteranceId == id { activeUtteranceId = nil }
+    if utteranceIds.isEmpty {
+      audioSession.release()
+    }
   }
 
   private func handleRouteChange(_ note: Notification) {

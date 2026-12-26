@@ -36,12 +36,16 @@ class FamilySyncClient {
     http.Client? httpClient,
   }) : _http = httpClient ?? http.Client();
 
+  static const _httpTimeout = Duration(seconds: 15);
+
   final FamilyKbStore store;
   final EndpointResolver resolver;
   final String deviceId;
   final String bearerToken;
   final List<String> scopes;
   final http.Client _http;
+
+  void close() => _http.close();
 
   Map<String, String> get _headers => {
     'Content-Type': 'application/json',
@@ -58,38 +62,45 @@ class FamilySyncClient {
     final pendingOutbox = store.queuedMcpOutbox();
 
     // 1. Handshake
-    final hsResp = await _http.post(
-      baseUri.resolve('/family/v1/sync/handshake'),
-      headers: _headers,
-      body: jsonEncode({
-        'device_id': deviceId,
-        'local_head_seq': (cursor?['last_pushed_seq'] as int?) ?? 0,
-        'kb_revision': localKbRev,
-        'lexicon_ts': 0,
-        'voicepacks_manifest_hash': '',
-        'pending_outbox_count': pendingOutbox.length,
-      }),
-    );
+    final hsResp = await _http
+        .post(
+          baseUri.resolve('/family/v1/sync/handshake'),
+          headers: _headers,
+          body: jsonEncode({
+            'device_id': deviceId,
+            'local_head_seq': (cursor?['last_pushed_seq'] as int?) ?? 0,
+            'kb_revision': localKbRev,
+            'lexicon_ts': 0,
+            'voicepacks_manifest_hash': '',
+            'pending_outbox_count': pendingOutbox.length,
+          }),
+        )
+        .timeout(_httpTimeout);
     if (hsResp.statusCode != 200) {
       throw StateError('handshake failed: HTTP ${hsResp.statusCode}');
     }
     final hsJson = jsonDecode(hsResp.body) as Map<String, Object?>;
     final nasKnownSeq = (hsJson['nas_known_seq'] as num?)?.toInt() ?? 0;
+    if (nasKnownSeq > 0) {
+      store.markAckedUpTo(deviceId, nasKnownSeq);
+    }
 
     // 2. Push unacked raw_events + queued mcp_outbox
     final eventsToPush = store.unackedEvents(deviceId, afterSeq: nasKnownSeq);
     var ackedSeq = nasKnownSeq;
     var pushedOutbox = 0;
     if (eventsToPush.isNotEmpty || pendingOutbox.isNotEmpty) {
-      final pushResp = await _http.post(
-        baseUri.resolve('/family/v1/sync/push'),
-        headers: _headers,
-        body: jsonEncode({
-          'device_id': deviceId,
-          'events': eventsToPush,
-          'outbox_jobs': pendingOutbox,
-        }),
-      );
+      final pushResp = await _http
+          .post(
+            baseUri.resolve('/family/v1/sync/push'),
+            headers: _headers,
+            body: jsonEncode({
+              'device_id': deviceId,
+              'events': eventsToPush,
+              'outbox_jobs': pendingOutbox,
+            }),
+          )
+          .timeout(_httpTimeout);
       if (pushResp.statusCode != 200) {
         throw StateError('push failed: HTTP ${pushResp.statusCode}');
       }
@@ -108,7 +119,7 @@ class FamilySyncClient {
         'scopes': scopes.join(','),
       },
     );
-    final pullResp = await _http.get(pullUri, headers: _headers);
+    final pullResp = await _http.get(pullUri, headers: _headers).timeout(_httpTimeout);
     if (pullResp.statusCode != 200) {
       throw StateError('pull failed: HTTP ${pullResp.statusCode}');
     }

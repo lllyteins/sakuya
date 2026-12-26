@@ -21,7 +21,7 @@ import 'family_kb/family_providers.dart';
 import 'family_kb/media_lru_cache.dart';
 import 'feel/feel.dart';
 import 'launch/launch_state.dart';
-import 'links/page_links.dart' show registerPageLink, tavernPageLink;
+import 'links/page_links.dart' show companionPageLink, registerPageLink, tavernPageLink;
 import 'runtime/local_paths.dart';
 import 'speech/read_aloud.dart' show mlxVoicepackPathProvider;
 import 'state/agent_backend_state.dart' show AgentBackendChoiceController;
@@ -78,8 +78,9 @@ Future<void> _startApp([List<String> args = const []]) async {
   unawaited(Feel.load(deferRest: true));
   registerThirdPartyLicenses();
   registerFontLicenses();
-  // dshgo://open/tavern: use appModePage so _ModePageTracker updates currentAppModeProvider for MlxSlotArbiter.
+  // dshgo://open/{tavern,companion}: use appModePage so _ModePageTracker updates currentAppModeProvider for MlxSlotArbiter.
   registerPageLink(tavernPageLink, () => appModePage(AppMode.tavern));
+  registerPageLink(companionPageLink, () => appModePage(AppMode.companion));
   // Edge-to-edge with transparent system bars; pages refine the icon brightness
   // through AnnotatedRegion(dshSystemOverlay(...)).
   if (isDesktop) {

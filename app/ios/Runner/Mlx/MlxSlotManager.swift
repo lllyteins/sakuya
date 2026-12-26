@@ -158,7 +158,7 @@ final class MlxSlotManager {
     let previous = queue.sync { (activeSlot, activeModelPath) }
     _ = switchBrainSlot(to: .none, modelPath: nil)
     defer {
-      if previous.0 != .none {
+      if previous.0 != .none && isGpuExecutionAllowed {
         _ = switchBrainSlot(to: previous.0, modelPath: previous.1)
       }
     }
@@ -231,10 +231,18 @@ final class MlxSlotManager {
   }
 
   @objc private func handleDidEnterBackground() {
-    backgroundTimer?.cancel()
-    endBackgroundTaskIfNeeded()
-    backgroundTaskId = UIApplication.shared.beginBackgroundTask(withName: "familypocket.mlx.evict") { [weak self] in
-      // Expiration handler: CPU-only eviction (never submit Metal kernels in background).
+    let oldId = queue.sync { () -> UIBackgroundTaskIdentifier in
+      backgroundTimer?.cancel()
+      backgroundTimer = nil
+      let id = backgroundTaskId
+      backgroundTaskId = .invalid
+      return id
+    }
+    if oldId != .invalid {
+      UIApplication.shared.endBackgroundTask(oldId)
+    }
+    let newId = UIApplication.shared.beginBackgroundTask(withName: "familypocket.mlx.evict") { [weak self] in
+      // Expiration handler may run off-main: CPU-only eviction (never submit Metal kernels in background).
       self?.evictAll(reason: "background_expired", allowGpuCalls: false)
       self?.endBackgroundTaskIfNeeded()
     }
@@ -242,15 +250,25 @@ final class MlxSlotManager {
       self?.evictAll(reason: "background_timeout", allowGpuCalls: false)
       self?.endBackgroundTaskIfNeeded()
     }
-    backgroundTimer = item
+    queue.sync {
+      backgroundTaskId = newId
+      backgroundTimer = item
+    }
     DispatchQueue.main.asyncAfter(deadline: .now() + Self.backgroundEvictionDelay, execute: item)
   }
 
   @objc private func handleWillEnterForeground() {
-    backgroundTimer?.cancel()
-    backgroundTimer = nil
-    endBackgroundTaskIfNeeded()
-    queue.sync { gpuExecutionAllowed = true }
+    let oldId = queue.sync { () -> UIBackgroundTaskIdentifier in
+      backgroundTimer?.cancel()
+      backgroundTimer = nil
+      gpuExecutionAllowed = true
+      let id = backgroundTaskId
+      backgroundTaskId = .invalid
+      return id
+    }
+    if oldId != .invalid {
+      UIApplication.shared.endBackgroundTask(oldId)
+    }
   }
 
   @objc private func handleMemoryWarning() {
@@ -259,9 +277,12 @@ final class MlxSlotManager {
   }
 
   private func endBackgroundTaskIfNeeded() {
-    if backgroundTaskId != .invalid {
-      let id = backgroundTaskId
+    let id = queue.sync { () -> UIBackgroundTaskIdentifier in
+      let current = backgroundTaskId
       backgroundTaskId = .invalid
+      return current
+    }
+    if id != .invalid {
       UIApplication.shared.endBackgroundTask(id)
     }
   }

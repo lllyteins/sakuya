@@ -16,10 +16,13 @@ final class CoreMlEmbedFace {
     let embedding: [Float]
   }
 
+  private let anchorsLock = NSLock()
   private var anchors: [FaceAnchorRecord] = []
 
   func updateAnchors(_ newAnchors: [FaceAnchorRecord]) {
+    anchorsLock.lock()
     anchors = newAnchors
+    anchorsLock.unlock()
   }
 
   /// Produces a deterministic L2-normalized 512-d embedding vector (fallback hash projection
@@ -62,8 +65,11 @@ final class CoreMlEmbedFace {
   }
 
   func matchEmbedding(_ query: [Float], threshold: Float = 0.55) -> (personId: String, displayName: String, ageStageTag: String?, score: Float)? {
+    anchorsLock.lock()
+    let snapshot = anchors
+    anchorsLock.unlock()
     var best: (FaceAnchorRecord, Float)?
-    for anchor in anchors {
+    for anchor in snapshot {
       let score = Self.cosineSimilarity(query, anchor.embedding)
       if score >= threshold && (best == nil || score > best!.1) {
         best = (anchor, score)

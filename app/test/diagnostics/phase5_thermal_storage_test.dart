@@ -58,11 +58,11 @@ void main() {
   test('Husband and Wife presets match full vs simple family parenting configurations', () {
     expect(FamilyDevicePreset.husbandStandard.familySimpleMode, isFalse);
     expect(FamilyDevicePreset.husbandStandard.scopes, containsAll(['real:family', 'real:husband']));
-    expect(FamilyDevicePreset.husbandStandard.modelsToSync, contains('flux2-klein-4b-pruned-4bit'));
+    expect(FamilyDevicePreset.husbandStandard.modelsToSync, contains('mlx-community/FLUX.2-klein-4B-4bit'));
 
     expect(FamilyDevicePreset.wifeSimple.familySimpleMode, isTrue);
     expect(FamilyDevicePreset.wifeSimple.scopes, containsAll(['real:family', 'real:wife']));
-    expect(FamilyDevicePreset.wifeSimple.modelsToSync, isNot(contains('flux2-klein-4b-pruned-4bit')));
+    expect(FamilyDevicePreset.wifeSimple.modelsToSync, isNot(contains('mlx-community/FLUX.2-klein-4B-4bit')));
     expect(FamilyDevicePreset.husbandStandard.modelsToSync, contains('mlx-community/gemma-4-e2b-it-4bit'));
     expect(FamilyDevicePreset.wifeSimple.modelsToSync, isNot(contains('mlx-community/gemma-4-e2b-it-4bit')));
   });

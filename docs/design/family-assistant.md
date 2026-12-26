@@ -19,34 +19,35 @@
   * 自研「宝宝相册 & 健康记录 App」：**一期暂不直接耦合代码**，预留通过 **MCP（Model Context Protocol）** 在二期无感接入。
 * **家里电脑（Mac Apple Silicon）**：用于 ① `ssh` 登录绿联 NAS 操作 **`familyctl` 终端控制台**；② 运行离线重算力烘焙脚本（`family-bakery`：微信 4.x 历史记录本地解密、TTS 音色参考音频预编码 `.voicepack`、`FLUX.2 [klein] 4B` 文本编码器剪枝瘦身、初始家庭人脸锚点提取）。
 
-### 1.2 已锁定的架构边界（Do & Don't）
-1. **网络连通**：一期**不依赖 Tailscale**。在外使用走「手机本地离线模型 + 4G/5G 直连公网 `api.deepseek.com`」；回家连上局域网 Wi-Fi（Bonjour/mDNS 自动发现 + 静态 IP 回退）自动与绿联 NAS 双向同步并回放离线任务队列。所有 NAS 请求必须统一经过 `EndpointResolver`，预留配置项以便未来填入 Tailscale 地址即可零代码改造升级为异地实时直连。
+### 1.2 已锁定的架构边界（Do & Don't — v3.0 Standalone-First）
+0. **手机端完全独立自洽准则（Rule 0 — Standalone-First Autonomy）**：iOS IPA（`< 45 MB`）安装后**严禁对绿联 NAS 或 Mac `bakery` 存在任何运行时/安装/模型下载强耦合**。未配对 NAS 时处于默认健康的独立运行态：零报错横幅、零未经触发的 iOS 局域网 Bonjour 弹窗；开源 MLX 模型直接经三级源解析（已配对 NAS → `hf-mirror.com` → `huggingface.co`）按需拉取；本地 SQLite 三分区记忆卡、热词与端侧蒸馏（`LocalKbDistiller`）即时写穿可用；家庭 NAS 作为**可选的延迟接入（Late-Binding）多端同步、冷归档与重型 MCP 中枢**，未来随时配对后通过单写者事件流无损合并历史。
+1. **网络连通**：一期**不依赖 Tailscale**。未配对 NAS 时零局域网探测；配置 NAS 后支持「手机本地离线模型 + 4G/5G 直连公网 `api.deepseek.com`」与回家 Wi-Fi（显式开启 Bonjour/mDNS 或静态 IP）自动同步回放。所有 NAS 请求统一经过 `EndpointResolver`，预留 Tailscale 地址实现零代码升级。
 2. **视觉生成边界**：**只做手机端本地生图（`FLUX.2 [klein] 4B`），不做生视频**。生图既可从日常助手跳转完成小任务，也可在酒馆对话内直接触发生成角色/场景插画。
 3. **合规、付费签名与私有自用**：`dsh-go` 核心为 AGPL-3.0 协议，衍生构建仅供家庭内部自签/TestFlight 使用；**必须使用 \$99/年 付费 Apple Developer Program 账号签名**（免费 Apple ID 个人签名无法开启 `increased-memory-limit`、`AlarmKit` 与跨 Widget 的 `App Groups`，会导致 8 GB 机型被系统锁死在 ~3 GB 内存上限而必然 Jetsam 崩溃）；按规范替换自有应用名、Bundle ID、App Group 与图标，不保留原项目品牌标识与吉祥物素材，并彻底关闭匿名统计上报。
 
 ---
 
-## 2. 全栈模型选型总表（含本地 TTS 详细规格与精确仓库 ID）
+## 2. 全栈模型选型总表（含三级下载源与精确公开仓库 ID）
 
-所有端侧模型**严禁打入 iOS IPA 安装包**（保持 IPA 净体积 `< 45 MB`）。大模型权重存放在绿联 NAS `/family_ai/models/`，轻量 `.voicepack` 与 `manifest.json` 存放在 SSD 热区以保机械盘休眠；手机连家庭 Wi-Fi 按需拉取（老婆手机跳过酒馆与生图，搭配 `Kokoro-82M` 约占 ~3.7 GB，若启用 `Qwen3-TTS` 约占 ~5.3 GB）。
+所有端侧模型**严禁打入 iOS IPA 安装包**（保持 IPA 净体积 `< 45 MB`）。模型拉取统一由 **`ModelSourceResolver` 三级源** 驱动（`auto`: 已配对 NAS 3s 探测 → `https://hf-mirror.com` → `https://huggingface.co`，支持切换 `hfMirror` / `huggingFace` / `nasOnly`），独立模式无需 NAS 即可直接从公开云镜像断点续传校验下载；若配置了绿联 NAS，大模型可缓存在 `/family_ai/models/` 提供局域网千兆加速，轻量 `.voicepack` 存放在 SSD 热区以保机械盘休眠（老婆手机跳过酒馆与生图，搭配 `Kokoro-82M` 约占 ~3.7 GB，若启用 `Qwen3-TTS` 约占 ~5.3 GB）。
 
 ### 2.1 移动端本地与云端模型矩阵（实测 Hugging Face 权重体积与 8 GB 内存红线）
 
 > **8 GB 内存并发铁律**：iPhone 16 / 16 Pro 开启 `increased-memory-limit` 后可用上限约 ~4.8–5.2 GB。**严禁同时驻留 4B LLM + ASR + Qwen3-TTS**；语音对话模式采用分时互斥（ASR 转写完毕释放后再跑 LLM，或日常朗读优先用 ~150 MB `Kokoro-82M` / 系统 `.premium` 语音），酒馆 8 GB 机型默认使用 `gemma-4-e2b-it-4bit`（实测权重 3.55 GB / 3.31 GiB）。
 
-| 模块角色 | 首选模型名称 | 精确权重 ID (Hugging Face) | 量化与推理运行时 | 实测权重 / 活跃内存 | 核心职责与选型依据 |
+| 模块角色 | 首选模型名称 | 精确权重 ID (Hugging Face 公开仓库) | 量化与推理运行时 | 实测权重 / 活跃内存 | 核心职责与选型依据 |
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | **日常助手主脑** | **`Qwen3.5-4B`** *(语音低内存备选: `Qwen3.5-2B`)* | `mlx-community/Qwen3.5-4B-4bit` | MLX 4-bit (`mlx-swift-lm`) | **~2.89 GB** *(2B 约 1.4 GB)* | 默认 Non-Thinking 秒回；中文口语最地道无翻译腔；`3:1` Gated DeltaNet 混合线性注意力省 70%+ KV Cache；原生支持图文理解与并行 Tool Calling |
 | **酒馆 RP 主脑** | **`Gemma 4 E2B`** | `mlx-community/gemma-4-e2b-it-4bit` | MLX 4-bit (`mlx-swift-lm`) | **~3.55 GB（3.31 GiB）** | 小说级细腻文笔、心理与氛围渲染极强，无机械说教感；进入酒馆时由槽位管理器自动卸载 Qwen 切入 |
 | **语音检测 (VAD)** | **`Silero VAD v5`** | `snakers4/silero-vad` (CoreML/ONNX) | CPU 推理 | **~10 MB** | 按键 0.15s 瞬时启动人声切分与静音判停 (`1.0s`)，防静音段触发 ASR 幻觉 |
 | **上下文语音识别 (ASR)** | **`Qwen3-ASR-0.6B`** | `mlx-community/Qwen3-ASR-0.6B-4bit` *(或 `6bit`)* | MLX 4/6-bit (`mlx-audio-swift`) | **~675 MB** | LLM-Decoder 架构，原生支持 System Prompt 上下文注入 + 解码期 Token-ID Trie 动态热词偏置；覆盖普通话、中英混说及 22 种中文方言 |
 | **本地情感克隆 TTS (酒馆主力)** | **`Qwen3-TTS-12Hz-0.6B`** | 克隆版: `mlx-community/Qwen3-TTS-12Hz-0.6B-Base-5bit`（支持 `.voicepack` 克隆，**无 `style` 自然语言分支**）；指令版: `Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice`（9 个内置说话人支持 `style:`） | MLX 5-bit (`mlx-audio-swift` / `MLXAudioTTS`) | **权重 1.69 GB** *(仅挂解码器 ~1.2 GB，分时互斥)* | 3~5 秒零样本音色克隆靠切换 5 个预编码情绪 `.safetensors` 控制情绪；12Hz 多码本流式解码首包 `<100ms`，输出 `24kHz` 单声道 PCM |
-| **本地超轻 TTS (日常主力)** | **`Kokoro-82M v1.1 中文版`** | 原版 `hexgrad/Kokoro-82M-v1.1-zh`（经 `bakery/convert_kokoro_zh_mlx.py` 导出至 NAS `/family_ai/models/kokoro-82m-v1.1-zh/`） | MLX / CoreML ANE | **~150 MB** | 仅 82M 参数（StyleTTS2 架构），日常问答低功耗高自然度中英朗读（生成速度 >10× 实时），可与 4B 主脑安全共存 |
+| **本地超轻 TTS (日常主力)** | **`Kokoro-82M`** | `mlx-community/Kokoro-82M-bf16` *(公开云直拉，自动过滤 `samples/` 与 `.pt`；可选 Mac `bakery/convert_kokoro_zh_mlx.py` 预烘焙中文 v1.1 版至 NAS)* | MLX (`mlx-audio-swift`) | **~150 MB** | 仅 82M 参数（StyleTTS2 架构），日常问答低功耗高自然度朗读（生成速度 >10× 实时），可与 4B 主脑安全共存 |
 | **零功耗温控兜底 TTS** | **iOS 原生增强语音** | `AVSpeechSynthesizer` (筛选 `.premium`/`.enhanced`) | iOS 系统守护进程 | **0 MB** | 系统进程托管，0 App 内存与 0 GPU 发热；当机身温控 `>= .serious` 或夜间极简确认时自动无感接管 |
-| **本地图像生成** | **`FLUX.2 [klein] 4B`** | `black-forest-labs/FLUX.2-klein-4B` (自烘焙 MLX `int4` + 27 层剪枝编码器) | MLX `int4` (`flux-2-swift-mlx` 改造) | **峰值 ≤ 2.9 GB** *(三段串行)* | Apache 2.0；4 步蒸馏直出高清图并支持参考图编辑；助手与酒馆共用，运行时暂卸聊天主脑确保绝不 OOM |
+| **本地图像生成** | **`FLUX.2 [klein] 4B`** | `mlx-community/FLUX.2-klein-4B-4bit` *(iPhone `MlxFluxEngine.swift` 加载时自动跳过 `layers.28..35` 与 `lm_head` 实现 ~1.5 GB 编码器，无需 Mac 预剪枝；`bakery/prune_flux2_klein.py` 保留为 NAS 可选预烘焙)* | MLX `int4` (`flux-2-swift-mlx` 改造) | **峰值 ≤ 2.9 GB** *(三段串行)* | Apache 2.0；4 步蒸馏直出高清图并支持参考图编辑；助手与酒馆共用，运行时暂卸聊天主脑确保绝不 OOM |
 | **端侧语义向量** | **`bge-small-zh-v1.5`** *(或 `Qwen3-Embedding-0.6B`)* | `BAAI/bge-small-zh-v1.5` (CoreML FP16) | CoreML ANE | **~48 MB** | 走 ANE 不占 GPU，专供本地 SQLite `sqlite-vec` 语义检索与 MCP 工具 Top-K 动态路由匹配 |
 | **端侧人脸识别** | **Apple `Vision` + `ArcFace`** | `VNDetectFaceRectangles` + `w600k_mbf.onnx` (MobileFaceNet CoreML) | CoreML ANE | **~12 MB** | 5ms 内本地提取 512 维人脸向量比对 `<50KB` 的 `face_anchors.bin`，认出爸妈与小宝宝后注入 VLM 上下文 |
-| **云端委派与联网模型** | **DeepSeek API** | `deepseek-flash` / `deepseek-reasoner` (`https://api.deepseek.com/anthropic`) | HTTPS SSE 直连 | **0 MB** | 复杂推理委派、内置联网检索 (`deepseek_web_search` / `deepseek_read_url`)、酒馆后台异步总结辅助模型、以及 NAS 夜间家庭记忆蒸馏 |
+| **云端委派与联网模型** | **DeepSeek API** | `deepseek-flash` / `deepseek-reasoner` (`https://api.deepseek.com/anthropic`) | HTTPS SSE 直连 | **0 MB** | 复杂推理委派、内置联网检索 (`deepseek_web_search` / `deepseek_read_url`)、酒馆后台异步总结辅助模型、以及本地/NAS 家庭记忆蒸馏 |
 
 ### 2.2 本地情感克隆 TTS（`Qwen3-TTS-12Hz-0.6B`）深度定制与防爆内存规范
 1. **能力边界澄清（Base 克隆 vs CustomVoice 指令）**：`Qwen3-TTS-12Hz-0.6B-Base` 支持 3~5 秒零样本克隆但**架构上不含自然语言 `instruct/style` 分支**；因此自定义克隆音色（`.voicepack`）完全通过 `[emo:<tag>]` 切换 5 个预编码情绪锚点 `.safetensors` 控制情绪，仅当选用内置 `CustomVoice` 说话人时才透传 `style:` 指令。
@@ -67,7 +68,7 @@
 ### 3.1 `dsh-go` 瘦身裁剪清单（去掉所有非家庭核心包袱）
 1. **彻底剥离移动端 NodeMobile 与 iSH Linux 本机引擎（立省 160MB+ 包体积与常驻内存）**：
    * 构建 iOS 时**不执行** `tooling/ios/prepare-engine.sh` 和 `build-ish.sh`（不嵌入 `DshNodeHost.framework`、`DshGuest.framework`）。`app/ios/Runner/DshPlugin.swift` 已有 `EngineChannel.isBundled == false` 时的 `SilentEvents("dsh/runtime/events")` 优雅降级。
-   * 引导页（`app/lib/ui/shell/root_gate.dart`）移除“解压安装本机引擎”步骤，首次启动直接进入「家庭助手就绪（连接家里 NAS 同步模型与知识库 / 配置 DeepSeek API Key）」。
+   * 引导页（`app/lib/ui/shell/root_gate.dart`）移除“解压安装本机引擎”步骤，首次启动**直接进入独立就绪态（Standalone Ready）**，无需配对 NAS 即可直接配置 DeepSeek API Key 或从公开云镜像下载端侧模型并开始使用；家庭 NAS 同步在设置页作为可选增强项随时接入。
 2. **默认冻结并隐藏泛社交与游戏化模块**：
    * 在 `app/lib/state/slim_mode_state.dart` 中将 **门廊盲信箱社交（`porch`）、3D 鲸屿盒庭（`whale_island`）、社区论坛（`forum`）、创意工坊（`workshop`）、悬浮桌宠 PiP（`pets`）** 默认硬关闭，不初始化其后台轮询与 Cloudflare `share-worker` 请求；关闭 `usage_stats.dart` 外部遥测上报。
    * **女主手机预设**：在设置中提供一键切换「家人极简视图」，进一步隐藏酒馆、科技资讯分区、模型参数调试与生图工坊，首页仅呈现清爽对话流、家庭知识速查卡片与输入框上方的 `dock_stack` 任务提示条。
@@ -214,23 +215,24 @@ CREATE TABLE IF NOT EXISTS raw_events (
     hub_seq         INTEGER NOT NULL DEFAULT 0,  -- NAS 全局单调入库序号（消除多端 seq 大小不一的因果倒置）
     event_id        TEXT NOT NULL UNIQUE,        -- UUIDv7
     scope           TEXT NOT NULL,               -- 'real:family' | 'real:husband' | 'real:wife'
-    kind            TEXT NOT NULL,               -- 'voice_note' | 'chat_turn' | 'share_url' | 'photo_note' | 'lexicon_fix'
-    payload_json    TEXT NOT NULL,               -- 原文、附件 sha256 引用、时间戳与时区偏移
+    kind            TEXT NOT NULL,               -- 'voice_note' | 'chat_turn' | 'share_url' | 'photo_note' | 'card_upsert' | 'card_delete' | 'lexicon_upsert' | 'lexicon_fix' | 'face_anchor_upsert'
+    payload_json    TEXT NOT NULL,               -- 原文、结构化写穿负载、附件 sha256 引用、时间戳与时区偏移
     created_at_ms   INTEGER NOT NULL,
     nas_acked       INTEGER NOT NULL DEFAULT 0,  -- 0: 待同步, 1: NAS 已持久化确认
+    local_distilled INTEGER NOT NULL DEFAULT 0,  -- 0: 待手机端 LocalKbDistiller 蒸馏, 1: 已本地整理
     PRIMARY KEY (device_id, seq)
 );
 CREATE INDEX IF NOT EXISTS idx_raw_events_unacked ON raw_events(nas_acked, created_at_ms);
 CREATE INDEX IF NOT EXISTS idx_raw_events_hub_seq ON raw_events(hub_seq);
 
--- 2. L2 09s 证据锚定家庭知识记忆卡（由 NAS 夜间蒸馏或本地明确口令更新）
+-- 2. L2 09s 证据锚定家庭知识记忆卡（独立模式本地即时写穿，延迟接入 NAS 后按 (updated_at_ms, current_basis_seq) 无损合并）
 CREATE TABLE IF NOT EXISTS memory_cards (
     card_id             TEXT PRIMARY KEY,
     scope               TEXT NOT NULL,           -- 'real:family' | 'real:husband' | 'real:wife'
     kind                TEXT NOT NULL,           -- 'fact' | 'preference' | 'episode'
-    status              TEXT NOT NULL DEFAULT 'current', -- 'current' | 'past' | 'withdrawn'
+    status              TEXT NOT NULL DEFAULT 'current', -- 'current' | 'past' | 'withdrawn' | 'archived'
     row_rev             INTEGER NOT NULL DEFAULT 1,
-    current_basis_seq   INTEGER NOT NULL,        -- 绑定 NAS 全局单调 hub_seq，防旧事件晚到覆写新决定
+    current_basis_seq   INTEGER NOT NULL,        -- 独立模式为 0；NAS 同步后绑定全局单调 hub_seq，冲突比较优先 updated_at_ms，同毫秒再比正 hub_seq
     title               TEXT NOT NULL,
     body_text           TEXT NOT NULL,
     keywords_json       TEXT NOT NULL,           -- JSON string array (同时供 ASR 话题热词激活)

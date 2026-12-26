@@ -3,6 +3,7 @@ package syncfeed_test
 import (
 	"context"
 	"database/sql"
+	"encoding/base64"
 	"fmt"
 	"path/filepath"
 	"sync"
@@ -268,3 +269,102 @@ func TestHandshakeAndPullIncludeRunningOutboxSessionKey(t *testing.T) {
 		t.Fatalf("pull outbox job=%+v", job)
 	}
 }
+
+func TestLateBindingPushMaterializesStandaloneEvents(t *testing.T) {
+	store, svc := openTestService(t)
+	ctx := context.Background()
+	now := time.Now().UnixMilli()
+	embedB64 := base64.StdEncoding.EncodeToString(make([]byte, 512*4))
+
+	// Phone ran standalone for months, accumulating local card_upsert, card_delete,
+	// lexicon_upsert, and face_anchor_upsert events. Pairing NAS later replays them.
+	_, err := svc.Push(ctx, syncfeed.PushRequest{
+		DeviceID: "dev_husband",
+		Events: []syncfeed.RawEvent{
+			{
+				DeviceID:    "dev_husband",
+				Seq:         1,
+				EventID:     "ev-card-1",
+				Scope:       "real:family",
+				Kind:        "card_upsert",
+				PayloadJSON: `{"card_id":"local-1","kind":"fact","title":"奶粉段位","body_text":"已经换到2段","keywords_json":"[\"奶粉\"]","evidence_json":"[{\"quote\":\"换到2段\"}]","updated_at_ms":1000}`,
+				CreatedAtMs: now - 5000,
+			},
+			{
+				DeviceID:    "dev_husband",
+				Seq:         2,
+				EventID:     "ev-card-2",
+				Scope:       "real:family",
+				Kind:        "card_upsert",
+				PayloadJSON: `{"card_id":"local-2","kind":"fact","title":"临时提醒","body_text":"待归档","updated_at_ms":1100}`,
+				CreatedAtMs: now - 4000,
+			},
+			{
+				DeviceID:    "dev_husband",
+				Seq:         3,
+				EventID:     "ev-card-2-del",
+				Scope:       "real:family",
+				Kind:        "card_delete",
+				PayloadJSON: `{"card_id":"local-2","updated_at_ms":1200}`,
+				CreatedAtMs: now - 3000,
+			},
+			{
+				DeviceID:    "dev_husband",
+				Seq:         4,
+				EventID:     "ev-lex-1",
+				Scope:       "real:family",
+				Kind:        "lexicon_upsert",
+				PayloadJSON: `{"term":"糯米","category":"family","pinyin_norm":"nuomi","wrong_aliases":["诺米"],"logit_boost":2.5,"updated_at_ms":1300}`,
+				CreatedAtMs: now - 2000,
+			},
+			{
+				DeviceID:    "dev_husband",
+				Seq:         5,
+				EventID:     "ev-face-1",
+				Scope:       "real:family",
+				Kind:        "face_anchor_upsert",
+				PayloadJSON: fmt.Sprintf(`{"anchor_id":"face-1","person_id":"baby","display_name":"糯米","age_stage_tag":"12m","embedding_f32_b64":%q,"active":1,"created_at_ms":1400}`, embedB64),
+				CreatedAtMs: now - 1000,
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("late-binding push failed: %v", err)
+	}
+
+	pull, err := svc.Pull(ctx, 0, []string{"real:family"})
+	if err != nil {
+		t.Fatalf("pull failed: %v", err)
+	}
+	if pull.KBRevision <= 0 {
+		t.Fatalf("expected kb_revision > 0 after materialized push, got %d", pull.KBRevision)
+	}
+
+	cards := map[string]syncfeed.MemoryCard{}
+	for _, c := range pull.MemoryCards {
+		cards[c.CardID] = c
+	}
+	if c, ok := cards["local-1"]; !ok || c.Status != "current" || c.BodyText != "已经换到2段" {
+		t.Fatalf("expected materialized local-1 card, got %+v", cards["local-1"])
+	}
+	if c, ok := cards["local-2"]; !ok || c.Status != "archived" {
+		t.Fatalf("expected archived local-2 card after card_delete, got %+v", cards["local-2"])
+	}
+
+	// Archived card must not remain in FTS5 index.
+	var ftsHits int
+	if err := store.DB.QueryRow(`SELECT COUNT(*) FROM memory_cards_fts WHERE card_id = 'local-2'`).Scan(&ftsHits); err != nil {
+		t.Fatal(err)
+	}
+	if ftsHits != 0 {
+		t.Fatalf("expected archived local-2 removed from FTS5, got %d rows", ftsHits)
+	}
+
+	if len(pull.LexiconEntries) != 1 || pull.LexiconEntries[0].Term != "糯米" {
+		t.Fatalf("expected materialized lexicon entry 糯米, got %+v", pull.LexiconEntries)
+	}
+	if len(pull.FaceAnchors) != 1 || pull.FaceAnchors[0].DisplayName != "糯米" {
+		t.Fatalf("expected materialized face anchor 糯米, got %+v", pull.FaceAnchors)
+	}
+}
+

@@ -183,10 +183,16 @@ func (g *Gate) DispatchQueued(ctx context.Context) (dispatched int, err error) {
 	return dispatched, firstErr
 }
 
+const maxUpstreamRespBytes = 1 << 20
+
 func (g *Gate) invokeUpstream(ctx context.Context, endpoint, token, toolName, argsJSON string) upstreamResult {
+	rawArgs := strings.TrimSpace(argsJSON)
+	if rawArgs == "" || !json.Valid([]byte(rawArgs)) {
+		rawArgs = "{}"
+	}
 	body, _ := json.Marshal(map[string]any{
 		"tool": toolName,
-		"args": json.RawMessage(argsJSON),
+		"args": json.RawMessage(rawArgs),
 	})
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimRight(endpoint, "/")+"/invoke", bytes.NewReader(body))
 	if err != nil {
@@ -201,7 +207,7 @@ func (g *Gate) invokeUpstream(ctx context.Context, endpoint, token, toolName, ar
 		return upstreamResult{state: "failed", summary: err.Error()}
 	}
 	defer resp.Body.Close()
-	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+	raw, _ := io.ReadAll(io.LimitReader(resp.Body, maxUpstreamRespBytes))
 	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
 		var res struct {
 			State           string `json:"state"`
@@ -235,7 +241,7 @@ func (g *Gate) pollUpstream(ctx context.Context, endpoint, token, sessionKey str
 		return upstreamResult{}, err
 	}
 	defer resp.Body.Close()
-	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+	raw, _ := io.ReadAll(io.LimitReader(resp.Body, maxUpstreamRespBytes))
 	if resp.StatusCode == http.StatusNotFound {
 		return upstreamResult{
 			state:      "failed",

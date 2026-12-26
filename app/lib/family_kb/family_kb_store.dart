@@ -20,6 +20,12 @@ class FamilyKbStore {
     db.execute('PRAGMA auto_vacuum = INCREMENTAL;');
     db.execute('PRAGMA foreign_keys = ON;');
     db.execute(_schemaSql);
+    // Idempotent v3.0 migration for existing on-disk DBs missing raw_events.local_distilled.
+    final cols = db.select('PRAGMA table_info(raw_events)');
+    final hasLocalDistilled = cols.any((r) => r['name'] == 'local_distilled');
+    if (!hasLocalDistilled) {
+      db.execute('ALTER TABLE raw_events ADD COLUMN local_distilled INTEGER NOT NULL DEFAULT 0;');
+    }
     return FamilyKbStore._(db);
   }
 
@@ -33,6 +39,7 @@ class FamilyKbStore {
     required String kind,
     required Map<String, Object?> payload,
     required int createdAtMs,
+    bool localDistilled = false,
   }) {
     final res = _db.select(
       'SELECT COALESCE(MAX(seq), 0) AS max_seq FROM raw_events WHERE device_id = ?',
@@ -40,11 +47,37 @@ class FamilyKbStore {
     );
     final nextSeq = (res.first['max_seq'] as int) + 1;
     _db.execute(
-      '''INSERT INTO raw_events(device_id, seq, event_id, scope, kind, payload_json, created_at_ms, nas_acked)
-         VALUES (?, ?, ?, ?, ?, ?, ?, 0)''',
-      [deviceId, nextSeq, eventId, scope, kind, jsonEncode(payload), createdAtMs],
+      '''INSERT INTO raw_events(device_id, seq, event_id, scope, kind, payload_json, created_at_ms, nas_acked, local_distilled)
+         VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?)''',
+      [deviceId, nextSeq, eventId, scope, kind, jsonEncode(payload), createdAtMs, localDistilled ? 1 : 0],
     );
     return nextSeq;
+  }
+
+  List<Map<String, Object?>> pendingLocalDistillEvents({String? deviceId, int limit = 30}) {
+    final rows = deviceId == null
+        ? _db.select(
+            '''SELECT device_id, seq, event_id, scope, kind, payload_json, created_at_ms
+               FROM raw_events
+               WHERE local_distilled = 0 AND kind IN ('chat_turn', 'quick_note', 'voice_note')
+               ORDER BY seq ASC LIMIT ?''',
+            [limit],
+          )
+        : _db.select(
+            '''SELECT device_id, seq, event_id, scope, kind, payload_json, created_at_ms
+               FROM raw_events
+               WHERE device_id = ? AND local_distilled = 0 AND kind IN ('chat_turn', 'quick_note', 'voice_note')
+               ORDER BY seq ASC LIMIT ?''',
+            [deviceId, limit],
+          );
+    return [for (final r in rows) Map<String, Object?>.from(r)];
+  }
+
+  void markLocalDistilledUpTo(String deviceId, int maxSeq) {
+    _db.execute(
+      'UPDATE raw_events SET local_distilled = 1 WHERE device_id = ? AND seq <= ?',
+      [deviceId, maxSeq],
+    );
   }
 
   List<Map<String, Object?>> unackedEvents(String deviceId, {int afterSeq = 0}) {
@@ -78,17 +111,23 @@ class FamilyKbStore {
     return _db.updatedRows;
   }
 
-  /// Upserts a memory card with `current_basis_seq` anti-overwrite protection and FTS5 sync.
+  /// Upserts a memory card using `(updated_at_ms, current_basis_seq)` conflict ordering and FTS5 sync.
   bool upsertMemoryCard(Map<String, Object?> card) {
     final cardId = card['card_id'] as String;
-    final incomingBasis = (card['current_basis_seq'] as num).toInt();
+    final incomingBasis = ((card['current_basis_seq'] as num?) ?? 0).toInt();
+    final incomingUpdated = ((card['updated_at_ms'] as num?) ?? DateTime.now().millisecondsSinceEpoch).toInt();
+    final status = (card['status'] as String?) ?? 'current';
     final existing = _db.select(
-      'SELECT current_basis_seq, row_rev FROM memory_cards WHERE card_id = ?',
+      'SELECT current_basis_seq, updated_at_ms, row_rev FROM memory_cards WHERE card_id = ?',
       [cardId],
     );
     if (existing.isNotEmpty) {
       final curBasis = existing.first['current_basis_seq'] as int;
-      if (incomingBasis < curBasis) return false;
+      final curUpdated = existing.first['updated_at_ms'] as int;
+      if (incomingUpdated < curUpdated) return false;
+      if (incomingUpdated == curUpdated && curBasis > 0 && incomingBasis > 0 && incomingBasis < curBasis) {
+        return false;
+      }
       final nextRev = (existing.first['row_rev'] as int) + 1;
       _db.execute(
         '''UPDATE memory_cards
@@ -99,7 +138,7 @@ class FamilyKbStore {
         [
           card['scope'],
           card['kind'],
-          card['status'] ?? 'current',
+          status,
           nextRev,
           incomingBasis,
           card['title'],
@@ -108,7 +147,7 @@ class FamilyKbStore {
           card['evidence_json'] ?? '[]',
           card['pinned'] ?? 0,
           card['expires_at_ms'],
-          card['updated_at_ms'] ?? DateTime.now().millisecondsSinceEpoch,
+          incomingUpdated,
           cardId,
         ],
       );
@@ -122,7 +161,7 @@ class FamilyKbStore {
           cardId,
           card['scope'],
           card['kind'],
-          card['status'] ?? 'current',
+          status,
           incomingBasis,
           card['title'],
           card['body_text'],
@@ -130,35 +169,202 @@ class FamilyKbStore {
           card['evidence_json'] ?? '[]',
           card['pinned'] ?? 0,
           card['expires_at_ms'],
-          card['updated_at_ms'] ?? DateTime.now().millisecondsSinceEpoch,
+          incomingUpdated,
         ],
       );
     }
     _db.execute('DELETE FROM memory_cards_fts WHERE card_id = ?', [cardId]);
-    _db.execute(
-      '''INSERT INTO memory_cards_fts(card_id, scope, title, body_text, keywords_json)
-         VALUES (?, ?, ?, ?, ?)''',
-      [cardId, card['scope'], card['title'], card['body_text'], card['keywords_json'] ?? '[]'],
-    );
+    if (status == 'current') {
+      _db.execute(
+        '''INSERT INTO memory_cards_fts(card_id, scope, title, body_text, keywords_json)
+           VALUES (?, ?, ?, ?, ?)''',
+        [cardId, card['scope'], card['title'], card['body_text'], card['keywords_json'] ?? '[]'],
+      );
+    }
     return true;
+  }
+
+  static final Random _rand = Random();
+
+  static String _randHex(int len) =>
+      List.generate(len, (_) => _rand.nextInt(16).toRadixString(16)).join();
+
+  /// Standalone write-through: materializes a card immediately into `memory_cards` + FTS5
+  /// AND appends a `card_upsert` L0 event for lossless late-binding NAS sync.
+  String saveLocalMemoryCard({
+    required String deviceId,
+    String? cardId,
+    required String scope,
+    required String kind,
+    required String title,
+    required String bodyText,
+    List<String> keywords = const [],
+    List<Map<String, Object?>> evidence = const [],
+    bool pinned = false,
+    int? expiresAtMs,
+    int? nowMs,
+  }) {
+    final ts = nowMs ?? DateTime.now().millisecondsSinceEpoch;
+    final id = (cardId != null && cardId.isNotEmpty) ? cardId : 'local_${deviceId}_${ts}_${_randHex(6)}';
+    final cardMap = <String, Object?>{
+      'card_id': id,
+      'scope': scope,
+      'kind': kind,
+      'status': 'current',
+      'current_basis_seq': 0,
+      'title': title,
+      'body_text': bodyText,
+      'keywords_json': jsonEncode(keywords),
+      'evidence_json': jsonEncode(evidence),
+      'pinned': pinned ? 1 : 0,
+      'expires_at_ms': expiresAtMs,
+      'updated_at_ms': ts,
+    };
+    _db.execute('BEGIN IMMEDIATE');
+    try {
+      upsertMemoryCard(cardMap);
+      appendRawEvent(
+        deviceId: deviceId,
+        eventId: 'cardup_${id}_${ts}_${_randHex(4)}',
+        scope: scope,
+        kind: 'card_upsert',
+        payload: cardMap,
+        createdAtMs: ts,
+        localDistilled: true,
+      );
+      _db.execute('COMMIT');
+    } catch (_) {
+      _db.execute('ROLLBACK');
+      rethrow;
+    }
+    return id;
+  }
+
+  /// Archives a local card, removes it from FTS5, and appends a `card_delete` L0 event.
+  void archiveLocalMemoryCard({
+    required String deviceId,
+    required String cardId,
+    required String scope,
+    int? nowMs,
+  }) {
+    final ts = nowMs ?? DateTime.now().millisecondsSinceEpoch;
+    _db.execute('BEGIN IMMEDIATE');
+    try {
+      _db.execute(
+        '''UPDATE memory_cards
+           SET status = 'archived', row_rev = row_rev + 1, updated_at_ms = ?
+           WHERE card_id = ?''',
+        [ts, cardId],
+      );
+      _db.execute('DELETE FROM memory_cards_fts WHERE card_id = ?', [cardId]);
+      appendRawEvent(
+        deviceId: deviceId,
+        eventId: 'carddel_${cardId}_${ts}_${_randHex(4)}',
+        scope: scope,
+        kind: 'card_delete',
+        payload: {'card_id': cardId, 'updated_at_ms': ts},
+        createdAtMs: ts,
+        localDistilled: true,
+      );
+      _db.execute('COMMIT');
+    } catch (_) {
+      _db.execute('ROLLBACK');
+      rethrow;
+    }
+  }
+
+  /// Standalone write-through for ASR lexicon hotwords: upserts locally + appends `lexicon_upsert`.
+  void saveLocalLexiconEntry({
+    required String deviceId,
+    required String term,
+    required String pinyinNorm,
+    String scope = 'real:family',
+    String category = 'custom',
+    List<String> wrongAliases = const [],
+    double logitBoost = 2.0,
+    int? nowMs,
+  }) {
+    final ts = nowMs ?? DateTime.now().millisecondsSinceEpoch;
+    _db.execute('BEGIN IMMEDIATE');
+    try {
+      upsertLexiconEntry(
+        term: term,
+        pinyinNorm: pinyinNorm,
+        scope: scope,
+        category: category,
+        wrongAliases: wrongAliases,
+        logitBoost: logitBoost,
+        updatedAtMs: ts,
+      );
+      appendRawEvent(
+        deviceId: deviceId,
+        eventId: 'lexup_${ts}_${_randHex(6)}',
+        scope: scope,
+        kind: 'lexicon_upsert',
+        payload: {
+          'term': term,
+          'scope': scope,
+          'category': category,
+          'pinyin_norm': pinyinNorm,
+          'wrong_aliases': wrongAliases,
+          'logit_boost': logitBoost,
+          'updated_at_ms': ts,
+        },
+        createdAtMs: ts,
+        localDistilled: true,
+      );
+      _db.execute('COMMIT');
+    } catch (_) {
+      _db.execute('ROLLBACK');
+      rethrow;
+    }
+  }
+
+  List<Map<String, Object?>> listMemoryCards({List<String>? scopes, int limit = 100}) {
+    if (scopes != null && scopes.isEmpty) return const [];
+    final scopeClause = scopes == null
+        ? ''
+        : ' AND scope IN (${List.filled(scopes.length, '?').join(', ')})';
+    final rows = _db.select(
+      '''SELECT * FROM memory_cards
+         WHERE status = 'current'$scopeClause
+         ORDER BY pinned DESC, updated_at_ms DESC
+         LIMIT ?''',
+      [...?scopes, limit],
+    );
+    return [for (final r in rows) Map<String, Object?>.from(r)];
+  }
+
+  List<Map<String, Object?>> listLexiconEntries({List<String>? scopes}) {
+    if (scopes != null && scopes.isEmpty) return const [];
+    final scopeClause = scopes == null
+        ? ''
+        : ' WHERE scope IN (${List.filled(scopes.length, '?').join(', ')})';
+    final rows = _db.select(
+      'SELECT * FROM lexicon_entries$scopeClause ORDER BY hit_count DESC, updated_at_ms DESC',
+      [...?scopes],
+    );
+    return [for (final r in rows) Map<String, Object?>.from(r)];
   }
 
   List<Map<String, Object?>> searchCardsFts(String query, {List<String>? scopes, int limit = 6}) {
     final trimmed = query.trim();
     if (trimmed.isEmpty) return const [];
+    if (scopes != null && scopes.isEmpty) return const [];
     final safeQuery = '"${trimmed.replaceAll('"', '""')}"';
+    final scopeClause = scopes == null
+        ? ''
+        : ' AND c.scope IN (${List.filled(scopes.length, '?').join(', ')})';
     final rows = _db.select(
       '''SELECT c.*
          FROM memory_cards_fts f
          JOIN memory_cards c ON c.card_id = f.card_id
-         WHERE memory_cards_fts MATCH ? AND c.status = 'current'
+         WHERE memory_cards_fts MATCH ? AND c.status = 'current'$scopeClause
+         ORDER BY c.pinned DESC, c.updated_at_ms DESC
          LIMIT ?''',
-      [safeQuery, limit * 2],
+      [safeQuery, ...?scopes, limit],
     );
-    return [
-      for (final r in rows)
-        if (scopes == null || scopes.contains(r['scope'])) Map<String, Object?>.from(r),
-    ].take(limit).toList();
+    return [for (final r in rows) Map<String, Object?>.from(r)];
   }
 
   void upsertLexiconEntry({

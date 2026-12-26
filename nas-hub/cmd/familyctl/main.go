@@ -181,10 +181,16 @@ func handleMCP(ctx context.Context, store *storage.Store, args []string) {
 		if args[0] == "enable" {
 			flagVal = 1
 		}
-		_ = store.WithWriteTx(ctx, func(tx *sql.Tx) error {
-			_, err := tx.ExecContext(ctx, `UPDATE mcp_tools_catalog SET enabled = ? WHERE server_id = ?`, flagVal, args[1])
+		if err := store.WithWriteTx(ctx, func(tx *sql.Tx) error {
+			if _, err := tx.ExecContext(ctx, `UPDATE mcp_tools_catalog SET enabled = ? WHERE server_id = ?`, flagVal, args[1]); err != nil {
+				return err
+			}
+			_, err := store.BumpKBRevisionTx(ctx, tx)
 			return err
-		})
+		}); err != nil {
+			fmt.Fprintf(os.Stderr, "update mcp server %s failed: %v\n", args[1], err)
+			return
+		}
 		fmt.Printf("mcp server %s enabled=%d\n", args[1], flagVal)
 		return
 	}

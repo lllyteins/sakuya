@@ -113,6 +113,29 @@ List<CompanionAgentToolBinding> companionFamilyKbTools({
         try {
           final ts = now();
           counter += 1;
+          if (kind == 'fact' || kind == 'episode') {
+            final cardId = store.saveLocalMemoryCard(
+              deviceId: preset.deviceId,
+              cardId: 'local_${preset.deviceId}_${ts.microsecondsSinceEpoch}_$counter',
+              scope: scope,
+              kind: kind,
+              title: text.length > 24 ? text.substring(0, 24) : text,
+              bodyText: text,
+              evidence: [
+                {'quote': text, 'source': 'companion'},
+              ],
+              nowMs: ts.millisecondsSinceEpoch,
+            );
+            return CompanionAgentToolResult(
+              content: jsonEncode({
+                'ok': true,
+                'card_id': cardId,
+                'scope': scope,
+                'local_searchable': true,
+                'queued_for_nas_sync': true,
+              }),
+            );
+          }
           final eventId = 'family_${preset.deviceId}_${ts.microsecondsSinceEpoch}_$counter';
           final seq = store.appendRawEvent(
             deviceId: preset.deviceId,

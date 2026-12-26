@@ -191,6 +191,9 @@ class ReadAloudController extends Notifier<ReadAloudState> {
         }
         enqueueFinished = true;
       } catch (error) {
+        if (lastAcceptedUtteranceId != null) {
+          unawaited(MlxChannel.stopTts());
+        }
         if (run == _run && ref.mounted) {
           _clearMlx(sub, done);
           state = const ReadAloudState();

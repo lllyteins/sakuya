@@ -84,6 +84,13 @@
 		D5480000000000000000D004 /* Localizable.strings in Resources */ = {isa = PBXBuildFile; fileRef = D5480000000000000000D005 /* Localizable.strings */; };
 		7884E8682EC3CC0700C636F2 /* SceneDelegate.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7884E8672EC3CC0400C636F2 /* SceneDelegate.swift */; };
 		78A318202AECB46A00862997 /* FlutterGeneratedPluginSwiftPackage in Frameworks */ = {isa = PBXBuildFile; productRef = 78A3181F2AECB46A00862997 /* FlutterGeneratedPluginSwiftPackage */; };
+		F1A000030000000000000101 /* MLX in Frameworks */ = {isa = PBXBuildFile; productRef = F1A000020000000000000101 /* MLX */; };
+		F1A000030000000000000102 /* MLXLLM in Frameworks */ = {isa = PBXBuildFile; productRef = F1A000020000000000000102 /* MLXLLM */; };
+		F1A000030000000000000103 /* MLXVLM in Frameworks */ = {isa = PBXBuildFile; productRef = F1A000020000000000000103 /* MLXVLM */; };
+		F1A000030000000000000104 /* MLXAudioTTS in Frameworks */ = {isa = PBXBuildFile; productRef = F1A000020000000000000104 /* MLXAudioTTS */; };
+		F1A000030000000000000105 /* MLXAudioSTT in Frameworks */ = {isa = PBXBuildFile; productRef = F1A000020000000000000105 /* MLXAudioSTT */; };
+		F1A000030000000000000106 /* MLXLMCommon in Frameworks */ = {isa = PBXBuildFile; productRef = F1A000020000000000000106 /* MLXLMCommon */; };
+		F1A000030000000000000107 /* MLXAudioCore in Frameworks */ = {isa = PBXBuildFile; productRef = F1A000020000000000000107 /* MLXAudioCore */; };
 		97C146FC1CF9000F007C117D /* Main.storyboard in Resources */ = {isa = PBXBuildFile; fileRef = 97C146FA1CF9000F007C117D /* Main.storyboard */; };
 		97C146FE1CF9000F007C117D /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 97C146FD1CF9000F007C117D /* Assets.xcassets */; };
 		97C147011CF9000F007C117D /* LaunchScreen.storyboard in Resources */ = {isa = PBXBuildFile; fileRef = 97C146FF1CF9000F007C117D /* LaunchScreen.storyboard */; };
@@ -368,6 +375,13 @@
 				D5480000000000000000F00A /* libsqlite3.tbd in Frameworks */,
 				D5480000000000000000F00C /* libz.tbd in Frameworks */,
 				78A318202AECB46A00862997 /* FlutterGeneratedPluginSwiftPackage in Frameworks */,
+				F1A000030000000000000101 /* MLX in Frameworks */,
+				F1A000030000000000000102 /* MLXLLM in Frameworks */,
+				F1A000030000000000000103 /* MLXVLM in Frameworks */,
+				F1A000030000000000000104 /* MLXAudioTTS in Frameworks */,
+				F1A000030000000000000105 /* MLXAudioSTT in Frameworks */,
+				F1A000030000000000000106 /* MLXLMCommon in Frameworks */,
+				F1A000030000000000000107 /* MLXAudioCore in Frameworks */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -632,6 +646,8 @@
 				F1A000020000000000000103 /* MLXVLM */,
 				F1A000020000000000000104 /* MLXAudioTTS */,
 				F1A000020000000000000105 /* MLXAudioSTT */,
+				F1A000020000000000000106 /* MLXLMCommon */,
+				F1A000020000000000000107 /* MLXAudioCore */,
 			);
 			productName = Runner;
 			productReference = 97C146EE1CF9000F007C117D /* Runner.app */;
@@ -1634,6 +1650,16 @@
 			isa = XCSwiftPackageProductDependency;
 			package = F1A000020000000000000003 /* XCRemoteSwiftPackageReference */;
 			productName = MLXAudioSTT;
+		};
+		F1A000020000000000000106 /* MLXLMCommon */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = F1A000020000000000000002 /* XCRemoteSwiftPackageReference */;
+			productName = MLXLMCommon;
+		};
+		F1A000020000000000000107 /* MLXAudioCore */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = F1A000020000000000000003 /* XCRemoteSwiftPackageReference */;
+			productName = MLXAudioCore;
 		};
 /* End XCSwiftPackageProductDependency section */
 /* Begin XCRemoteSwiftPackageReference section */

@@ -95,6 +95,7 @@ func (d *Distiller) DistillScope(ctx context.Context, scope string, sinceMs, now
 		SELECT device_id, seq, hub_seq, event_id, scope, kind, payload_json, created_at_ms
 		FROM raw_events
 		WHERE scope = ? AND created_at_ms >= ? AND created_at_ms <= ?
+		  AND kind NOT IN ('card_upsert', 'card_delete', 'lexicon_upsert', 'lexicon_fix', 'face_anchor_upsert')
 		ORDER BY created_at_ms ASC, hub_seq ASC`, scope, sinceMs, nowMs)
 	if err != nil {
 		return 0, 0, 0, err

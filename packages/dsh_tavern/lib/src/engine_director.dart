@@ -219,6 +219,7 @@ class _DirectorJob {
     required this.settings,
     required this.persona,
     required this.originalConfig,
+    required this.auxAuthEpoch,
     required this.at,
     required this.automatic,
     required this.cardRevision,
@@ -245,6 +246,8 @@ class _DirectorJob {
   final Map<String, Object?> settings;
   final Map<String, Object?> persona;
   final TavernModelConfig originalConfig;
+  final int auxAuthEpoch;
+  bool auxRevoked = false;
   final DateTime at;
   final bool automatic;
   final bool secret;
@@ -421,6 +424,7 @@ class _DirectorCoordinator {
       settings: _copy(options),
       persona: _directorPersona(chosen, options),
       originalConfig: config ?? engine._config,
+      auxAuthEpoch: engine._auxiliaryAuthEpoch,
       at: engine._clock(),
       automatic: automatic,
       secret: secret,
@@ -430,6 +434,27 @@ class _DirectorCoordinator {
       gameplay: gameplay,
       gameplayAdmission: admission,
     );
+  }
+
+  bool _isAuxiliaryAuthorized(_DirectorJob job) {
+    if (job.auxRevoked) return false;
+    if (job.auxAuthEpoch != engine._auxiliaryAuthEpoch) return false;
+    if (job.originalConfig.deferAuxiliary && job.originalConfig.auxiliary == null) return false;
+    if (engine._config.deferAuxiliary && engine._config.auxiliary == null) return false;
+    return true;
+  }
+
+  /// R4.1: Revokes all queued or running auxiliary jobs captured under an earlier authorization epoch.
+  /// Revoked jobs cannot be resurrected even if a subsequent configure() re-enables cloud auxiliary.
+  void revokeAuxiliaryJobs(int newEpoch) {
+    for (final queue in _queues.values.toList()) {
+      for (final job in queue.toList()) {
+        if (job.auxAuthEpoch < newEpoch) {
+          job.auxRevoked = true;
+          job.cancellation.cancel();
+        }
+      }
+    }
   }
 
   Future<TavernDirectorRun> manual(String chatId) {
@@ -768,7 +793,7 @@ class _DirectorCoordinator {
       if (input.length > 1024 * 1024 || utf8.encode(input).length > 1024 * 1024) {
         throw const TavernModelException(TavernFailure.contextTooLong, 'director_input_limit');
       }
-      if (job.originalConfig.deferAuxiliary && job.originalConfig.auxiliary == null) {
+      if (!_isAuxiliaryAuthorized(job)) {
         result = _publish(job, failure: 'auxiliary_deferred');
       } else {
         final config = _auxiliaryModelConfig(job.originalConfig);
@@ -866,6 +891,9 @@ class _DirectorCoordinator {
     try {
       final cancellation = _gameplayRequestCancellation(engine, job.gameplayAdmission, job.cancellation);
       cancellation.check();
+      if (!_isAuxiliaryAuthorized(job)) {
+        throw const TavernModelException(TavernFailure.cancelled, 'cancelled');
+      }
       subscription = engine._modelClient
           .generate(config: config, body: _copy(body), cancellation: cancellation)
           .listen(

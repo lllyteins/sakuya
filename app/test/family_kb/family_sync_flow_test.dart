@@ -152,8 +152,16 @@ void main() {
     expect(report.pulledLexicon, 1);
     expect(report.kbRevision, 7);
 
-    // 4. Verify 14-day acked L0 trim removed the 20 old events and kept the 30 recent events.
-    expect(report.trimmedRawEvents, 20);
+    // 4. Verify retention is measured by ack time and never trims events pending local distillation:
+    // on day 0 (just acked, not yet locally distilled), 0 events are trimmed.
+    expect(report.trimmedRawEvents, 0);
+    expect(store.rawEventCount(deviceId: 'dev_husband'), 50);
+
+    // Once events 1..20 complete local distillation and 15 days elapse after NAS ack,
+    // exactly those 20 events are trimmed while 21..50 remain protected.
+    store.markLocalDistilledUpTo('dev_husband', 20);
+    final laterReport = await syncClient.syncNow(now: now.add(const Duration(days: 15)));
+    expect(laterReport!.trimmedRawEvents, 20);
     expect(store.rawEventCount(deviceId: 'dev_husband'), 30);
     expect(store.queuedMcpOutbox(), isEmpty);
 

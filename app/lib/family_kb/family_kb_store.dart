@@ -2,7 +2,24 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:math';
 
+import 'package:crypto/crypto.dart';
 import 'package:sqlite3/sqlite3.dart';
+
+enum SaveLocalCardOutcome { created, replayed, conflict, rejected }
+
+class SaveLocalCardResult {
+  const SaveLocalCardResult({
+    required this.outcome,
+    this.cardId,
+    this.reason,
+  });
+
+  final SaveLocalCardOutcome outcome;
+  final String? cardId;
+  final String? reason;
+
+  bool get ok => outcome == SaveLocalCardOutcome.created || outcome == SaveLocalCardOutcome.replayed;
+}
 
 /// Local SQLite Family Knowledge Base matching spec section 5.2 DDL exactly.
 /// Supports 3-scope memory cards (`real:family`, `real:husband`, `real:wife`),
@@ -20,11 +37,17 @@ class FamilyKbStore {
     db.execute('PRAGMA auto_vacuum = INCREMENTAL;');
     db.execute('PRAGMA foreign_keys = ON;');
     db.execute(_schemaSql);
-    // Idempotent v3.0 migration for existing on-disk DBs missing raw_events.local_distilled.
+    // Idempotent migrations for existing on-disk DBs.
     final cols = db.select('PRAGMA table_info(raw_events)');
-    final hasLocalDistilled = cols.any((r) => r['name'] == 'local_distilled');
-    if (!hasLocalDistilled) {
+    final colNames = cols.map((r) => r['name'] as String).toSet();
+    if (!colNames.contains('local_distilled')) {
       db.execute('ALTER TABLE raw_events ADD COLUMN local_distilled INTEGER NOT NULL DEFAULT 0;');
+    }
+    if (!colNames.contains('pushed_attempt')) {
+      db.execute('ALTER TABLE raw_events ADD COLUMN pushed_attempt INTEGER NOT NULL DEFAULT 0;');
+    }
+    if (!colNames.contains('acked_at_ms')) {
+      db.execute('ALTER TABLE raw_events ADD COLUMN acked_at_ms INTEGER NOT NULL DEFAULT 0;');
     }
     // Idempotent R5b migration: seed persistent per-device seq watermarks from existing raw_events.
     db.execute('''
@@ -66,8 +89,8 @@ class FamilyKbStore {
     final wmMax = wmRes.isEmpty ? 0 : (wmRes.first['last_seq'] as int);
     final nextSeq = max(rawMax, wmMax) + 1;
     _db.execute(
-      '''INSERT INTO raw_events(device_id, seq, event_id, scope, kind, payload_json, created_at_ms, nas_acked, local_distilled)
-         VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?)''',
+      '''INSERT INTO raw_events(device_id, seq, event_id, scope, kind, payload_json, created_at_ms, nas_acked, local_distilled, pushed_attempt, acked_at_ms)
+         VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, 0, 0)''',
       [deviceId, nextSeq, eventId, scope, kind, jsonEncode(payload), createdAtMs, localDistilled ? 1 : 0],
     );
     _db.execute(
@@ -132,10 +155,112 @@ class FamilyKbStore {
     return [for (final r in rows) Map<String, Object?>.from(r)];
   }
 
-  void markAckedUpTo(String deviceId, int ackedSeq) {
+  /// Marks specific seqs as having been sent over the wire to NAS (`pushed_attempt = 1`).
+  /// Used by [reconcileHandshakeSeq] to distinguish truly undelivered local events (which must be
+  /// rebased on seq collision after a legacy upgrade) from in-flight events whose HTTP ack was lost.
+  void markPushAttempted(String deviceId, Iterable<int> seqs) {
+    final list = seqs.toList();
+    if (list.isEmpty) return;
+    final placeholders = List.filled(list.length, '?').join(', ');
     _db.execute(
-      'UPDATE raw_events SET nas_acked = 1 WHERE device_id = ? AND seq <= ?',
-      [deviceId, ackedSeq],
+      'UPDATE raw_events SET pushed_attempt = 1 WHERE device_id = ? AND seq IN ($placeholders)',
+      [deviceId, ...list],
+    );
+  }
+
+  /// R5.1: Atomically reconciles local unacked events with [nasKnownSeq] returned by handshake.
+  /// - Any unacked event with `seq <= nasKnownSeq` and `pushed_attempt = 0` was NEVER sent to NAS
+  ///   (e.g. legacy DB trimmed empty before upgrade, so offline write got `seq = 1`). It is
+  ///   rebased atomically to `> max(nasKnownSeq, maxExistingSeq)` while preserving exact order
+  ///   and `event_id` so it is never silently swallowed by `markAckedUpTo(nasKnownSeq)`.
+  /// - Any unacked event with `seq <= nasKnownSeq` and `pushed_attempt = 1` was already sent
+  ///   and is confirmed by NAS, so it is safely marked acked without re-sending.
+  int reconcileHandshakeSeq(String deviceId, int nasKnownSeq, {int? ackedAtMs}) {
+    if (nasKnownSeq <= 0) return 0;
+    var rebasedCount = 0;
+    _db.execute('BEGIN IMMEDIATE');
+    try {
+      final colliding = _db.select(
+        '''SELECT seq, event_id FROM raw_events
+           WHERE device_id = ? AND nas_acked = 0 AND pushed_attempt = 0 AND seq <= ?
+           ORDER BY seq ASC''',
+        [deviceId, nasKnownSeq],
+      );
+      if (colliding.isNotEmpty) {
+        // Also collect any higher unpushed unacked events so relative ordering stays monotonic.
+        final allUnpushed = _db.select(
+          '''SELECT seq, event_id FROM raw_events
+             WHERE device_id = ? AND nas_acked = 0 AND pushed_attempt = 0
+             ORDER BY seq ASC''',
+          [deviceId],
+        );
+        final maxRawRes = _db.select(
+          'SELECT COALESCE(MAX(seq), 0) AS m FROM raw_events WHERE device_id = ?',
+          [deviceId],
+        );
+        final wmRes = _db.select(
+          'SELECT last_seq FROM device_seq_watermarks WHERE device_id = ?',
+          [deviceId],
+        );
+        var base = max(nasKnownSeq, max(maxRawRes.first['m'] as int, wmRes.isEmpty ? 0 : wmRes.first['last_seq'] as int));
+
+        // Phase 1: move to temporary negative seqs to avoid PRIMARY KEY (device_id, seq) collisions.
+        for (var i = 0; i < allUnpushed.length; i++) {
+          final evId = allUnpushed[i]['event_id'] as String;
+          _db.execute(
+            'UPDATE raw_events SET seq = ? WHERE device_id = ? AND event_id = ?',
+            [-(i + 1), deviceId, evId],
+          );
+        }
+        // Phase 2: assign strictly monotonic seqs starting at base + 1.
+        for (var i = 0; i < allUnpushed.length; i++) {
+          base += 1;
+          final evId = allUnpushed[i]['event_id'] as String;
+          _db.execute(
+            'UPDATE raw_events SET seq = ? WHERE device_id = ? AND event_id = ?',
+            [base, deviceId, evId],
+          );
+        }
+        rebasedCount = colliding.length;
+        _db.execute(
+          '''INSERT INTO device_seq_watermarks(device_id, last_seq)
+             VALUES (?, ?)
+             ON CONFLICT(device_id) DO UPDATE SET last_seq = MAX(device_seq_watermarks.last_seq, excluded.last_seq)''',
+          [deviceId, base],
+        );
+      }
+
+      // Now safe to mark seq <= nasKnownSeq as acked (only pushed or already-acked rows remain <= nasKnownSeq).
+      final ackTs = ackedAtMs ?? 0;
+      _db.execute(
+        '''UPDATE raw_events
+           SET nas_acked = 1,
+               acked_at_ms = CASE WHEN acked_at_ms > 0 THEN acked_at_ms ELSE ? END
+           WHERE device_id = ? AND seq <= ?''',
+        [ackTs, deviceId, nasKnownSeq],
+      );
+      _db.execute(
+        '''INSERT INTO device_seq_watermarks(device_id, last_seq)
+           VALUES (?, ?)
+           ON CONFLICT(device_id) DO UPDATE SET last_seq = MAX(device_seq_watermarks.last_seq, excluded.last_seq)''',
+        [deviceId, nasKnownSeq],
+      );
+      _db.execute('COMMIT');
+    } catch (_) {
+      _db.execute('ROLLBACK');
+      rethrow;
+    }
+    return rebasedCount;
+  }
+
+  void markAckedUpTo(String deviceId, int ackedSeq, {int? ackedAtMs}) {
+    final ackTs = ackedAtMs ?? 0;
+    _db.execute(
+      '''UPDATE raw_events
+         SET nas_acked = 1,
+             acked_at_ms = CASE WHEN acked_at_ms > 0 THEN acked_at_ms ELSE ? END
+         WHERE device_id = ? AND seq <= ?''',
+      [ackTs, deviceId, ackedSeq],
     );
     if (ackedSeq > 0) {
       _db.execute(
@@ -154,9 +279,16 @@ class FamilyKbStore {
     return rows.first['c'] as int;
   }
 
-  /// Trims acked L0 events older than `cutoffMs` (spec: 14 days after NAS ack).
+  /// Trims acked L0 events older than `cutoffMs` measured by ack time (falling back to creation
+  /// time only for legacy rows without `acked_at_ms`), while never trimming events pending local distillation.
   int trimAckedRawEvents(int cutoffMs) {
-    _db.execute('DELETE FROM raw_events WHERE nas_acked = 1 AND created_at_ms < ?', [cutoffMs]);
+    _db.execute(
+      '''DELETE FROM raw_events
+         WHERE nas_acked = 1
+           AND (local_distilled = 1 OR kind NOT IN ('chat_turn', 'quick_note', 'voice_note'))
+           AND (CASE WHEN acked_at_ms > 0 THEN acked_at_ms ELSE created_at_ms END) < ?''',
+      [cutoffMs],
+    );
     return _db.updatedRows;
   }
 
@@ -257,16 +389,25 @@ class FamilyKbStore {
     return parts.take(16).toList();
   }
 
-  /// Standalone write-through: materializes a card immediately into `memory_cards` + FTS5
-  /// AND appends a `card_upsert` L0 event for lossless late-binding NAS sync.
-  /// When [sourceId] is supplied, both `card_id` and `event_id` are derived
-  /// deterministically so retries of the same operation ID are idempotent without
-  /// bumping `row_rev` or emitting duplicate events.
-  String saveLocalMemoryCard({
+  static String _payloadHash({
+    required String scope,
+    required String kind,
+    required String title,
+    required String bodyText,
+  }) => sha256.convert(utf8.encode('$scope\u0000$kind\u0000$title\u0000$bodyText')).toString();
+
+  /// Standalone write-through with explicit [SaveLocalCardOutcome] (R5.2 / R5.3):
+  /// - Uses persistent `operation_ledger` (storing only payload SHA-256 hash, no raw private text)
+  ///   independent of trimmed `raw_events`, so replaying an already-executed operation after
+  ///   archive + trim NEVER resurrects the archived card or bumps `row_rev`.
+  /// - Same operation key with a DIFFERENT payload returns [SaveLocalCardOutcome.conflict]
+  ///   with zero writes to `memory_cards`, FTS5, or `raw_events`.
+  SaveLocalCardResult saveLocalMemoryCardChecked({
     required String deviceId,
     String? cardId,
     String? sourceId,
     required String scope,
+    Iterable<String>? allowedScopes,
     required String kind,
     required String title,
     required String bodyText,
@@ -276,19 +417,26 @@ class FamilyKbStore {
     int? expiresAtMs,
     int? nowMs,
   }) {
+    final authorized = authorizedScopesForDevice(deviceId, allowedScopes: allowedScopes);
+    if (!authorized.contains(scope)) {
+      return const SaveLocalCardResult(outcome: SaveLocalCardOutcome.rejected, reason: 'scope_not_authorized');
+    }
     final ts = nowMs ?? DateTime.now().millisecondsSinceEpoch;
     final cleanSource = sourceId?.trim();
+    final hasOpKey = cleanSource != null && cleanSource.isNotEmpty;
+    final opKey = hasOpKey ? 'op_${deviceId}_$cleanSource' : null;
     final id = (cardId != null && cardId.isNotEmpty)
         ? cardId
-        : (cleanSource != null && cleanSource.isNotEmpty)
+        : hasOpKey
             ? 'src_${deviceId}_$cleanSource'
             : 'local_${deviceId}_${ts}_${_randHex(6)}';
     final effectiveKeywords = keywords.isNotEmpty
         ? keywords
         : extractNormalizedKeywords(title, bodyText);
-    final eventId = (cleanSource != null && cleanSource.isNotEmpty)
+    final eventId = hasOpKey
         ? 'cardup_${deviceId}_$cleanSource'
         : 'cardup_${id}_${ts}_${_randHex(4)}';
+    final hash = _payloadHash(scope: scope, kind: kind, title: title, bodyText: bodyText);
     final cardMap = <String, Object?>{
       'card_id': id,
       'scope': scope,
@@ -305,56 +453,151 @@ class FamilyKbStore {
     };
     _db.execute('BEGIN IMMEDIATE');
     try {
+      if (opKey != null) {
+        final ledger = _db.select(
+          'SELECT card_id, payload_hash, outcome FROM operation_ledger WHERE op_key = ?',
+          [opKey],
+        );
+        if (ledger.isNotEmpty) {
+          final existingCardId = ledger.first['card_id'] as String;
+          final existingHash = ledger.first['payload_hash'] as String;
+          _db.execute('COMMIT');
+          if (existingHash == hash) {
+            return SaveLocalCardResult(outcome: SaveLocalCardOutcome.replayed, cardId: existingCardId);
+          }
+          return SaveLocalCardResult(
+            outcome: SaveLocalCardOutcome.conflict,
+            cardId: existingCardId,
+            reason: 'operation_payload_conflict',
+          );
+        }
+      }
       final dup = _db.select('SELECT seq FROM raw_events WHERE event_id = ?', [eventId]);
       if (dup.isNotEmpty) {
         _db.execute('COMMIT');
-        return id;
+        return SaveLocalCardResult(outcome: SaveLocalCardOutcome.replayed, cardId: id);
       }
       final applied = upsertMemoryCard(cardMap);
-      if (applied) {
-        appendRawEvent(
-          deviceId: deviceId,
-          eventId: eventId,
-          scope: scope,
-          kind: 'card_upsert',
-          payload: cardMap,
-          createdAtMs: ts,
-          localDistilled: true,
+      if (!applied) {
+        _db.execute('COMMIT');
+        return const SaveLocalCardResult(outcome: SaveLocalCardOutcome.rejected, reason: 'upsert_rejected');
+      }
+      appendRawEvent(
+        deviceId: deviceId,
+        eventId: eventId,
+        scope: scope,
+        kind: 'card_upsert',
+        payload: cardMap,
+        createdAtMs: ts,
+        localDistilled: true,
+      );
+      if (opKey != null) {
+        _db.execute(
+          '''INSERT INTO operation_ledger(op_key, device_id, scope, card_id, payload_hash, outcome, created_at_ms)
+             VALUES (?, ?, ?, ?, ?, 'applied', ?)''',
+          [opKey, deviceId, scope, id, hash, ts],
         );
       }
       _db.execute('COMMIT');
+      return SaveLocalCardResult(outcome: SaveLocalCardOutcome.created, cardId: id);
     } catch (_) {
       _db.execute('ROLLBACK');
       rethrow;
     }
-    return id;
+  }
+
+  /// Backward-compatible wrapper returning the saved `card_id` (or throwing on rejected/conflict).
+  String saveLocalMemoryCard({
+    required String deviceId,
+    String? cardId,
+    String? sourceId,
+    required String scope,
+    Iterable<String>? allowedScopes,
+    required String kind,
+    required String title,
+    required String bodyText,
+    List<String> keywords = const [],
+    List<Map<String, Object?>> evidence = const [],
+    bool pinned = false,
+    int? expiresAtMs,
+    int? nowMs,
+  }) {
+    final res = saveLocalMemoryCardChecked(
+      deviceId: deviceId,
+      cardId: cardId,
+      sourceId: sourceId,
+      scope: scope,
+      allowedScopes: allowedScopes,
+      kind: kind,
+      title: title,
+      bodyText: bodyText,
+      keywords: keywords,
+      evidence: evidence,
+      pinned: pinned,
+      expiresAtMs: expiresAtMs,
+      nowMs: nowMs,
+    );
+    if (!res.ok || res.cardId == null) {
+      throw StateError('saveLocalMemoryCard failed: ${res.outcome.name} (${res.reason ?? ''})');
+    }
+    return res.cardId!;
+  }
+
+  /// Canonical scope authorization for a device actor (R3.3).
+  static Set<String> authorizedScopesForDevice(String deviceId, {Iterable<String>? allowedScopes}) {
+    if (allowedScopes != null) return allowedScopes.toSet();
+    return switch (deviceId) {
+      'dev_husband' => const {'real:family', 'real:husband'},
+      'dev_wife' => const {'real:family', 'real:wife'},
+      _ => {'real:family', 'real:$deviceId'},
+    };
   }
 
   /// Archives a local card, removes it from FTS5, and appends a `card_delete` L0 event
-  /// ONLY when a `current` card matching `(cardId, scope)` was actually updated (R3).
+  /// ONLY when:
+  /// 1. The persisted row's real `scope` is authorized for [deviceId] (R3.3),
+  /// 2. The persisted row matches `(cardId, scope, status='current')`, and
+  /// 3. The row was actually updated.
   bool archiveLocalMemoryCard({
     required String deviceId,
     required String cardId,
     required String scope,
+    Iterable<String>? allowedScopes,
     int? nowMs,
   }) {
+    final authorized = authorizedScopesForDevice(deviceId, allowedScopes: allowedScopes);
     final ts = nowMs ?? DateTime.now().millisecondsSinceEpoch;
     var archived = false;
     _db.execute('BEGIN IMMEDIATE');
     try {
+      final existing = _db.select(
+        'SELECT scope, status FROM memory_cards WHERE card_id = ?',
+        [cardId],
+      );
+      if (existing.isEmpty) {
+        _db.execute('COMMIT');
+        return false;
+      }
+      final storedScope = existing.first['scope'] as String? ?? '';
+      final storedStatus = existing.first['status'] as String? ?? '';
+      if (storedStatus != 'current' || storedScope != scope || !authorized.contains(storedScope)) {
+        _db.execute('COMMIT');
+        return false;
+      }
       _db.execute(
         '''UPDATE memory_cards
            SET status = 'archived', row_rev = row_rev + 1, updated_at_ms = ?
            WHERE card_id = ? AND scope = ? AND status = 'current' ''',
-        [ts, cardId, scope],
+        [ts, cardId, storedScope],
       );
       if (_db.updatedRows > 0) {
         archived = true;
         _db.execute('DELETE FROM memory_cards_fts WHERE card_id = ?', [cardId]);
+        _db.execute("UPDATE operation_ledger SET outcome = 'archived' WHERE card_id = ?", [cardId]);
         appendRawEvent(
           deviceId: deviceId,
           eventId: 'carddel_${cardId}_${ts}_${_randHex(4)}',
-          scope: scope,
+          scope: storedScope,
           kind: 'card_delete',
           payload: {'card_id': cardId, 'updated_at_ms': ts},
           createdAtMs: ts,
@@ -907,5 +1150,16 @@ CREATE TABLE IF NOT EXISTS device_seq_watermarks (
     device_id       TEXT PRIMARY KEY,
     last_seq        INTEGER NOT NULL DEFAULT 0
 );
+
+CREATE TABLE IF NOT EXISTS operation_ledger (
+    op_key          TEXT PRIMARY KEY,
+    device_id       TEXT NOT NULL,
+    scope           TEXT NOT NULL,
+    card_id         TEXT NOT NULL,
+    payload_hash    TEXT NOT NULL,
+    outcome         TEXT NOT NULL DEFAULT 'applied',
+    created_at_ms   INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_operation_ledger_card ON operation_ledger(card_id);
 ''';
 }

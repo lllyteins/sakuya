@@ -135,6 +135,60 @@ void main() {
     expect(model.generated, 0);
     await engine.close().timeout(const Duration(seconds: 2));
   });
+
+  test('R4.1: revoking cloud auxiliary after enqueue blocks dispatch and allow->deny->allow never resurrects old job', () async {
+    final h = await _open();
+    final allowed = TavernModelConfig(
+      apiKey: () async => 'tok-local',
+      baseUrl: 'http://127.0.0.1:18080/v1',
+      model: 'gemma4_e2b',
+      deepseek: false,
+      deferAuxiliary: false,
+      auxiliary: TavernModelConfig(
+        apiKey: () async => 'sk-cloud-aux',
+        baseUrl: 'https://api.deepseek.com',
+        model: 'deepseek-flash',
+        deepseek: true,
+      ),
+    );
+    final denied = TavernModelConfig(
+      apiKey: () async => 'tok-local',
+      baseUrl: 'http://127.0.0.1:18080/v1',
+      model: 'gemma4_e2b',
+      deepseek: false,
+      deferAuxiliary: true,
+      auxiliary: null,
+    );
+
+    // 1) Enqueue under allowed, then immediately revoke (no await in between) -> 0 model calls.
+    final call1 = h.model.prepare();
+    unawaited(call1.listening.future.then((_) => call1.finish()));
+    h.engine.configure(allowed);
+    final pending1 = h.engine.runDirector(h.chatId);
+    expect(h.model.generated, 0);
+    h.engine.configure(denied);
+    final result1 = await pending1.timeout(const Duration(seconds: 2));
+    expect(h.model.generated, 0);
+    expect(call1.body, isNull);
+    expect(result1.success, isFalse);
+
+    // 2) Enqueue under allowed, revoke, then immediately re-allow -> old job STILL never resurrects!
+    h.engine.configure(allowed);
+    final pending2 = h.engine.runDirector(h.chatId);
+    h.engine.configure(denied);
+    h.engine.configure(allowed);
+    final result2 = await pending2.timeout(const Duration(seconds: 2));
+    expect(h.model.generated, 0);
+    expect(result2.success, isFalse);
+
+    // 3) A NEW job enqueued under the re-allowed config dispatches normally.
+    final pending3 = h.engine.runDirector(h.chatId);
+    await pending3.timeout(const Duration(seconds: 2));
+    expect(h.model.generated, 1);
+    expect(call1.body, isNotNull);
+
+    await h.engine.close().timeout(const Duration(seconds: 2));
+  });
 }
 
 const _deadline = Duration(seconds: 10);

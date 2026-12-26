@@ -52,9 +52,9 @@ class FamilySyncClient {
     if (bearerToken.isNotEmpty) 'Authorization': 'Bearer $bearerToken',
   };
 
-  String get _cursorPeerId {
+  String _cursorPeerId(Uri baseUri) {
     final sorted = List<String>.from(scopes)..sort();
-    return 'hub_nas:$deviceId:${sorted.join(",")}';
+    return 'hub_nas:${baseUri.origin}:$deviceId:${sorted.join(",")}';
   }
 
   Future<FamilySyncReport?> syncNow({DateTime? now}) async {
@@ -62,7 +62,8 @@ class FamilySyncClient {
     if (baseUri == null) return null;
 
     final clock = now ?? DateTime.now();
-    final cursor = store.getSyncCursor(_cursorPeerId);
+    final peerKey = _cursorPeerId(baseUri);
+    final cursor = store.getSyncCursor(peerKey);
     final localKbRev = (cursor?['kb_revision'] as int?) ?? 0;
     final pendingOutbox = store.queuedMcpOutbox();
 
@@ -87,7 +88,8 @@ class FamilySyncClient {
     final hsJson = jsonDecode(hsResp.body) as Map<String, Object?>;
     final nasKnownSeq = (hsJson['nas_known_seq'] as num?)?.toInt() ?? 0;
     if (nasKnownSeq > 0) {
-      store.markAckedUpTo(deviceId, nasKnownSeq);
+      // R5.1: Reconcile any unpushed local seq collisions BEFORE acknowledging <= nasKnownSeq.
+      store.reconcileHandshakeSeq(deviceId, nasKnownSeq, ackedAtMs: clock.millisecondsSinceEpoch);
     }
 
     // 2. Push unacked raw_events + queued mcp_outbox
@@ -95,6 +97,9 @@ class FamilySyncClient {
     var ackedSeq = nasKnownSeq;
     var pushedOutbox = 0;
     if (eventsToPush.isNotEmpty || pendingOutbox.isNotEmpty) {
+      if (eventsToPush.isNotEmpty) {
+        store.markPushAttempted(deviceId, [for (final ev in eventsToPush) (ev['seq']! as num).toInt()]);
+      }
       final pushResp = await _http
           .post(
             baseUri.resolve('/family/v1/sync/push'),
@@ -113,7 +118,7 @@ class FamilySyncClient {
       ackedSeq = (pushJson['acked_seq'] as num?)?.toInt() ?? nasKnownSeq;
       pushedOutbox = (pushJson['outbox_queued'] as num?)?.toInt() ?? pendingOutbox.length;
       if (ackedSeq > 0) {
-        store.markAckedUpTo(deviceId, ackedSeq);
+        store.markAckedUpTo(deviceId, ackedSeq, ackedAtMs: clock.millisecondsSinceEpoch);
       }
     }
 
@@ -195,7 +200,7 @@ class FamilySyncClient {
     }
 
     store.upsertSyncCursor(
-      peerId: _cursorPeerId,
+      peerId: peerKey,
       lastPulledSeq: ackedSeq,
       lastPushedSeq: ackedSeq,
       kbRevision: newKbRev,

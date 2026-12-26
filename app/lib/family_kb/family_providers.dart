@@ -302,9 +302,14 @@ class FamilySyncController extends Notifier<FamilySyncState> {
 
   Future<void> _handleNightlyTrigger() async {
     await ref.read(nasEndpointConfigProvider.notifier).ready;
+    await ref.read(familyDevicePresetProvider.notifier).ready;
     if (!ref.mounted) return;
     if (!isNasPaired(ref.read(nasEndpointConfigProvider))) {
-      await ref.read(localKbDistillerProvider).distillPendingLocally();
+      try {
+        await ref.read(localKbDistillerProvider).distillPendingLocally();
+      } catch (_) {
+        // Offline / loopback idle during background wake: retry next cycle.
+      }
       return;
     }
     await syncNow();

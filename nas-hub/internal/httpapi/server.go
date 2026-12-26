@@ -260,6 +260,10 @@ func (s *Server) handlePush(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusForbidden, map[string]string{"error": "scope not allowed for device"})
 			return
 		}
+		if ev.Kind == "face_anchor_upsert" && (ev.Scope != "real:family" || !scopeAllowed("real:family", allowed)) {
+			writeJSON(w, http.StatusForbidden, map[string]string{"error": "face_anchor_upsert requires real:family scope"})
+			return
+		}
 	}
 	resp, err := s.feed.Push(r.Context(), req)
 	if err != nil {

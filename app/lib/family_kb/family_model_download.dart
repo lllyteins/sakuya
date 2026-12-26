@@ -1,10 +1,12 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 import 'dart:ui' show PlatformDispatcher;
 
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+import '../mlx/mlx_channel.dart';
 import '../mlx/mlx_models.dart';
 import '../mlx/mlx_slot_arbiter.dart';
 import '../mlx/model_downloader.dart';
@@ -183,6 +185,11 @@ class FamilyModelDownloadController extends Notifier<Map<String, FamilyModelDown
 
       final modelDir = mlxModelDirectory(root, modelId);
       await modelDir.create(recursive: true);
+      final sentinel = File('${modelDir.path}${Platform.pathSeparator}$mlxDownloadingSentinel');
+      final completeFile = File('${modelDir.path}${Platform.pathSeparator}$mlxCompleteManifest');
+      if (await completeFile.exists()) await completeFile.delete();
+      await sentinel.writeAsString(modelId, flush: true);
+
       final totalBytes = resolved.files.fold<int>(0, (sum, entry) => sum + entry.sizeBytes);
       var completedBytes = 0;
 
@@ -220,6 +227,15 @@ class FamilyModelDownloadController extends Notifier<Map<String, FamilyModelDown
         );
       }
 
+      await completeFile.writeAsString(
+        jsonEncode({
+          'model_id': modelId,
+          'files': [for (final f in resolved.files) f.relativePath],
+        }),
+        flush: true,
+      );
+      if (await sentinel.exists()) await sentinel.delete();
+
       _set(
         modelId,
         status: FamilyModelDownloadStatus.done,
@@ -233,11 +249,24 @@ class FamilyModelDownloadController extends Notifier<Map<String, FamilyModelDown
     }
   }
 
-  /// Deletes on-disk weights for [modelId], invalidates readiness providers, and
-  /// reconciles [MlxSlotArbiter] so an evicted model is unloaded immediately.
+  /// Evicts any active MLX brain slot backed by [modelId] FIRST so mmap-ed
+  /// `.safetensors` buffers are released before unlinking files on disk.
   Future<void> deleteLocalModel(String modelId) async {
     final root = ref.read(familyStorageRootProvider);
     if (root == null) return;
+    final targetSlot = modelId == familyQwen35ModelId
+        ? 'qwen35_4b'
+        : modelId == familyGemma4ModelId
+            ? 'gemma4_e2b'
+            : null;
+    if (targetSlot != null) {
+      try {
+        final status = await MlxChannel.getStatus();
+        if (status?.activeBrainSlot == targetSlot) {
+          await MlxChannel.switchBrainSlot(slot: 'none');
+        }
+      } catch (_) {}
+    }
     final dir = mlxModelDirectory(root, modelId);
     if (await dir.exists()) {
       await dir.delete(recursive: true);

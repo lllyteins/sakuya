@@ -5,6 +5,7 @@ import 'package:crypto/crypto.dart';
 import 'package:dsh_app/family_kb/family_kb_store.dart';
 import 'package:dsh_app/family_kb/family_providers.dart';
 import 'package:dsh_app/family_kb/local_kb_distiller.dart';
+import 'package:dsh_app/mlx/mlx_models.dart';
 import 'package:dsh_app/mlx/model_downloader.dart';
 import 'package:dsh_app/mlx/model_registry.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -328,4 +329,60 @@ void main() {
       expect(container.read(familySyncControllerProvider).error, isNull);
     });
   });
+
+  group('Round 9 model integrity & saveLocalFaceAnchor', () {
+    test('hasVerifiedMlxModel rejects .downloading sentinel and partial multi-shard index', () {
+      final tmp = Directory.systemTemp.createTempSync('fp_v3_verify_');
+      addTearDown(() => tmp.deleteSync(recursive: true));
+
+      final dir = mlxModelDirectory(tmp, mlxQwen35ModelId)..createSync(recursive: true);
+      File('${dir.path}/config.json').writeAsStringSync('{"ok":true}');
+      File('${dir.path}/model-00001-of-00002.safetensors').writeAsBytesSync([1, 2, 3]);
+      File('${dir.path}/model.safetensors.index.json').writeAsStringSync(
+        jsonEncode({
+          'weight_map': {
+            'layer.0': 'model-00001-of-00002.safetensors',
+            'layer.1': 'model-00002-of-00002.safetensors',
+          },
+        }),
+      );
+      // Missing shard 2 -> must be false.
+      expect(hasVerifiedMlxModel(tmp, mlxQwen35ModelId), isFalse);
+
+      // Add shard 2 -> valid.
+      File('${dir.path}/model-00002-of-00002.safetensors').writeAsBytesSync([4, 5, 6]);
+      expect(hasVerifiedMlxModel(tmp, mlxQwen35ModelId), isTrue);
+
+      // Active .downloading sentinel -> must be false.
+      final sentinel = File('${dir.path}/$mlxDownloadingSentinel')..writeAsStringSync(mlxQwen35ModelId);
+      expect(hasVerifiedMlxModel(tmp, mlxQwen35ModelId), isFalse);
+      sentinel.deleteSync();
+      expect(hasVerifiedMlxModel(tmp, mlxQwen35ModelId), isTrue);
+    });
+
+    test('saveLocalFaceAnchor writes face_anchors and queues real:family face_anchor_upsert event', () {
+      final store = FamilyKbStore.open(':memory:');
+      addTearDown(store.close);
+
+      final embed = List<int>.filled(512 * 4, 7);
+      store.saveLocalFaceAnchor(
+        deviceId: 'dev_husband',
+        anchorId: 'face-baby-1',
+        personId: 'baby',
+        displayName: '糯米',
+        ageStageTag: '12m',
+        embeddingF32Bytes: embed,
+        nowMs: 9000,
+      );
+
+      final queued = store.unackedEvents('dev_husband');
+      expect(queued, hasLength(1));
+      expect(queued.single['kind'], 'face_anchor_upsert');
+      expect(queued.single['scope'], 'real:family');
+      final payload = jsonDecode(queued.single['payload_json']! as String) as Map<String, Object?>;
+      expect(payload['active'], 1);
+      expect(payload['embedding_f32_b64'], base64Encode(embed));
+    });
+  });
 }
+

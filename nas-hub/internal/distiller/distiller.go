@@ -78,6 +78,11 @@ func (d *Distiller) ExpirePastCards(ctx context.Context, nowMs int64) (int64, er
 			return err
 		}
 		if affected > 0 {
+			if _, err := tx.ExecContext(ctx, `
+				DELETE FROM memory_cards_fts
+				WHERE card_id IN (SELECT card_id FROM memory_cards WHERE status != 'current')`); err != nil {
+				return err
+			}
 			_, err = d.store.BumpKBRevisionTx(ctx, tx)
 		}
 		return err

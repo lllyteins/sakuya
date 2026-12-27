@@ -1045,7 +1045,7 @@ class TavernEngine implements Tavern, TavernSPresetLogApi, TavernSPresetPageLife
         final preset = ChatPreset({
           ...(rawPreset.isEmpty ? ChatPreset.stDefault().raw : rawPreset),
           if (!rawPreset.containsKey('show_thoughts')) 'show_thoughts': !config.deepseek || config.thinking,
-        });
+        }, localGemma: config.isLocalGemma);
         void checkGameplay() {
           if (!_gameplayResourcesCurrent(this, gameplayCapture)) {
             _gameplayCaptureConflict();
@@ -2257,13 +2257,25 @@ class TavernEngine implements Tavern, TavernSPresetLogApi, TavernSPresetPageLife
   );
 
   int _auxiliaryAuthEpoch = 0;
+  final Map<String, String> _localSessions = {};
+
+  String _localSessionForChat(String chatId) => _localSessions.putIfAbsent(chatId, _randomHex32);
+
+  static String _randomHex32() {
+    final rng = Random.secure();
+    final buffer = StringBuffer();
+    for (var i = 0; i < 16; i++) {
+      buffer.write(rng.nextInt(256).toRadixString(16).padLeft(2, '0'));
+    }
+    return buffer.toString();
+  }
 
   @override
   void configure(TavernModelConfig config) {
     _ensureOpen();
     _config = config;
     _authoringConfigVersion = Object();
-    if (config.deferAuxiliary && config.auxiliary == null) {
+    if (!_isAuxiliaryAllowed(config)) {
       _auxiliaryAuthEpoch += 1;
       _directors.revokeAuxiliaryJobs(_auxiliaryAuthEpoch);
     }
@@ -4111,7 +4123,7 @@ class TavernEngine implements Tavern, TavernSPresetLogApi, TavernSPresetPageLife
     final preset = ChatPreset({
       ...(presetRaw.isEmpty ? ChatPreset.stDefault().raw : presetRaw),
       if (!presetRaw.containsKey('show_thoughts')) 'show_thoughts': !config.deepseek || config.thinking,
-    });
+    }, localGemma: config.isLocalGemma);
     final environment = _MacroEnvironment(
       _effectiveCard(record.card.data, settings),
       settings,
@@ -4567,6 +4579,7 @@ class TavernEngine implements Tavern, TavernSPresetLogApi, TavernSPresetPageLife
               },
           ],
         ),
+        localGemma: turn.config.isLocalGemma,
       );
       turn.effectiveShowThoughts = presetTruthy(preset.settings['show_thoughts']);
       final worldSettings = WorldInfoSettings.fromJson(_map(turn.settings['worldInfo']));
@@ -5197,10 +5210,14 @@ class TavernEngine implements Tavern, TavernSPresetLogApi, TavernSPresetPageLife
     final requestCancellation = _ModelRequestCancellation(
       _gameplayRequestCancellation(this, turn.gameplayAdmission, turn.cancellation),
     );
-    final requestContext = request == null && turn.spreset == null
+    final localSession = turn.config.isLocalGemma && !turn.config.auxiliaryRequest
+        ? _localSessionForChat(turn.chat.id)
+        : null;
+    final requestContext = request == null && turn.spreset == null && localSession == null
         ? null
         : ModelRequestContext(
             preparedBody: turn.spreset != null,
+            localSession: localSession,
             onResponseStarted: turn.spreset?.observeResponseStarted,
             onResponseFrame: turn.spreset?.nativeResponseFrameObserver,
             onResponseBytes: turn.spreset?.observeResponseBytes,

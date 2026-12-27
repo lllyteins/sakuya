@@ -113,7 +113,7 @@ class _PhoneControlScreenState extends ConsumerState<PhoneControlScreen> {
     _lifecycle = AppLifecycleListener(onResume: _onResume);
     // A fresh read each time the page opens (the provider may be older).
     WidgetsBinding.instance.addPostFrameCallback((_) async {
-      if (!mounted) return;
+      if (!mounted || ref.read(standaloneIosProvider)) return;
       await _phone.refresh();
     });
   }
@@ -125,6 +125,7 @@ class _PhoneControlScreenState extends ConsumerState<PhoneControlScreen> {
   }
 
   Future<void> _onResume() async {
+    if (ref.read(standaloneIosProvider)) return;
     unawaited(ref.read(phoneLinkProvider.notifier).refresh());
     // Notifications, 实时活动 or the vendor's permission may have changed in the system settings.
     ref.invalidate(phoneSystemIslandProvider);
@@ -342,6 +343,21 @@ class _PhoneControlScreenState extends ConsumerState<PhoneControlScreen> {
 
   @override
   Widget build(BuildContext context) {
+    if (ref.watch(standaloneIosProvider)) {
+      return AppPage.list(
+        title: context.l10n.phoneControlTitle,
+        children: [
+          Padding(
+            padding: const EdgeInsets.all(16),
+            child: OverviewCard(
+              leading: const FeatureTile(FeatureKind.phone, size: OverviewCard.avatarSize),
+              title: const Text('iOS 独立版暂不支持手机操控'),
+              subtitle: const Text('当前设备以独立模式运行，未接入旧主机或系统无障碍桥接，手机操控功能已禁用。'),
+            ),
+          ),
+        ],
+      );
+    }
     if (ref.watch(operatingSystemProvider) == 'ios') return _buildIOS();
     ref.watch(phoneSettingsObservingProvider);
     final l10n = context.l10n;

@@ -20,6 +20,9 @@ final class MlxChannel: NSObject, FlutterStreamHandler {
     MlxSlotManager.shared.onSlotEvicted = { [weak self] reason in
       self?.emit(["type": "slot_evicted", "reason": reason])
     }
+    MlxSlotManager.shared.onInferenceSample = { [weak self] metrics in
+      self?.emit(["type": "inference_sample", "metrics": metrics])
+    }
     MlxTtsEngine.shared.onProgress = { [weak self] utteranceId, state in
       self?.emit(["type": "tts_progress", "utteranceId": utteranceId, "state": state])
     }
@@ -101,9 +104,10 @@ final class MlxChannel: NSObject, FlutterStreamHandler {
       let slotName = (args["slot"] as? String) ?? "none"
       let slot = BrainSlot(rawValue: slotName) ?? .none
       let modelPath = args["modelPath"] as? String
+      let retry = (args["retry"] as? Bool) ?? false
       workQueue.async {
-        let res = MlxSlotManager.shared.switchBrainSlot(to: slot, modelPath: modelPath)
-        onMain { result(["ok": res.ok, "loadMs": res.loadMs]) }
+        let res = MlxSlotManager.shared.switchBrainSlot(to: slot, modelPath: modelPath, retry: retry)
+        onMain { result(["ok": res.ok, "loadMs": res.loadMs, "code": res.code]) }
       }
 
     case "startQuickVoiceCapture":

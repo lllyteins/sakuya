@@ -17,6 +17,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../l10n/l10n.dart';
+import '../runtime/runtime_state.dart';
 import '../state/android_features.dart';
 import '../ui/companion/companion_page.dart';
 import '../ui/features/feature_catalog.dart';
@@ -88,6 +89,9 @@ typedef PageResolver = Widget? Function(String id, String? sessionId);
 /// ([registerPageLinks] says so). Android and iOS have nothing of HarmonyOS's own;
 /// iOS has none of Android's own but what it has too ([SettingSpot.iosToo]).
 final pageLinkResolverProvider = Provider<PageResolver>((ref) {
+  if (ref.watch(standaloneIosProvider)) {
+    return (id, sessionId) => isStandaloneIosAllowedLink(id) ? pageForId(id, sessionId) : null;
+  }
   final os = ref.watch(operatingSystemProvider);
   if (os == 'ohos') {
     return (id, sessionId) {

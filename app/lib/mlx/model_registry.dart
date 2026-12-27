@@ -3,8 +3,9 @@ import 'dart:io';
 
 import 'package:http/http.dart' as http;
 
+import 'mlx_models.dart';
+
 /// Allowed runtime extensions when downloading from HuggingFace / `hf-mirror.com`.
-/// Skips `README.md`, `samples/*.wav`, and duplicate PyTorch `voices/*.pt` files.
 const kAllowedModelFileExtensions = <String>{
   '.json',
   '.jinja',
@@ -13,14 +14,15 @@ const kAllowedModelFileExtensions = <String>{
   '.model',
   '.safetensors',
   '.spm',
+  '.litertlm',
 };
 
 /// 3-tier model download source preference (Architecture v3.0 Pillar A).
 enum ModelRegistryPreference {
-  auto, // 1. Paired NAS (if configured & HTTP 200) -> 2. hf-mirror.com -> 3. huggingface.co
-  hfMirror, // https://hf-mirror.com only
-  huggingFace, // https://huggingface.co only
-  nasOnly; // Paired NAS only
+  auto,
+  hfMirror,
+  huggingFace,
+  nasOnly;
 
   static ModelRegistryPreference parse(String? raw) => ModelRegistryPreference.values.firstWhere(
     (v) => v.name == raw,
@@ -50,10 +52,26 @@ class ResolvedModelManifest {
   const ResolvedModelManifest({
     required this.sourceLabel,
     required this.files,
+    this.revision,
   });
 
   final String sourceLabel;
   final List<RemoteModelFile> files;
+  final String? revision;
+}
+
+/// Validates and filters resolved files for pinned Gemma 4 E2B so mirrors/NAS
+/// can NEVER override filename, size, or SHA-256, and unrelated entries are dropped.
+List<RemoteModelFile> filterPinnedGemmaFiles(List<RemoteModelFile> candidates) {
+  final matches = <RemoteModelFile>[];
+  for (final file in candidates) {
+    if (file.relativePath != kPinnedGemma4E2bArtifact.filePath) continue;
+    if (file.sizeBytes != kPinnedGemma4E2bArtifact.sizeBytes) continue;
+    if ((file.expectedSha256 ?? '').trim().toLowerCase() != kPinnedGemma4E2bArtifact.sha256) continue;
+    matches.add(file);
+  }
+  if (matches.length != 1) return const [];
+  return matches;
 }
 
 /// Parses a NAS `/family/v1/static/models/<id>/manifest.json` response into [RemoteModelFile] entries.
@@ -66,7 +84,7 @@ List<RemoteModelFile> parseNasManifestFiles({
   final rawFiles = (manifest['files'] as List<Object?>? ?? const []).whereType<Map>();
   final out = <RemoteModelFile>[];
   for (final entry in rawFiles) {
-    final rawName = entry['name'];
+    final rawName = entry['name'] ?? entry['path'];
     final sha = (entry['sha256'] as String?)?.trim().toLowerCase() ?? '';
     if (rawName is! String || rawName.isEmpty || sha.length != 64) {
       throw const FormatException('invalid manifest file entry');
@@ -89,19 +107,26 @@ List<RemoteModelFile> parseNasManifestFiles({
   return out;
 }
 
-/// Parses a HuggingFace `/api/models/<repoId>?blobs=true` JSON response into filtered
-/// [RemoteModelFile] entries pinned to the snapshot commit `sha`.
+/// Parses a HuggingFace `/api/models/<repoId>[/revision/<rev>]?blobs=true` JSON response
+/// into filtered [RemoteModelFile] entries pinned to the snapshot commit `sha`.
 List<RemoteModelFile> parseHuggingFaceModelFiles({
   required Uri hubBase,
   required String repoId,
   required Map<String, Object?> data,
+  String? expectedRevision,
   String? bearerToken,
 }) {
   final commitSha = (data['sha'] as String?)?.trim();
+  if (expectedRevision != null && expectedRevision.isNotEmpty) {
+    if (commitSha == null || commitSha != expectedRevision) {
+      return const [];
+    }
+  }
   final revision = (commitSha != null && commitSha.isNotEmpty) ? commitSha : 'main';
   final repoSegments = repoId.split('/').where((s) => s.isNotEmpty).map(Uri.encodeComponent).join('/');
   final siblings = (data['siblings'] as List<Object?>? ?? const []).whereType<Map>();
 
+  final isPinnedGemma = repoId == mlxGemma4E2bModelId;
   final files = <RemoteModelFile>[];
   var hasMeta = false;
   var hasWeights = false;
@@ -122,7 +147,7 @@ List<RemoteModelFile> parseHuggingFaceModelFiles({
     final fileName = segments.last.toLowerCase();
     if (fileName == 'config.json' || fileName == 'model_index.json' || fileName == 'model.safetensors.index.json') {
       hasMeta = true;
-    } else if (fileName.endsWith('.safetensors')) {
+    } else if (fileName.endsWith('.safetensors') || fileName.endsWith('.litertlm')) {
       hasWeights = true;
     }
 
@@ -150,6 +175,9 @@ List<RemoteModelFile> parseHuggingFaceModelFiles({
         bearerToken: (bearerToken != null && bearerToken.isNotEmpty) ? bearerToken : null,
       ),
     );
+  }
+  if (isPinnedGemma) {
+    return filterPinnedGemmaFiles(files);
   }
   if (!hasMeta || !hasWeights) {
     return const [];
@@ -187,11 +215,13 @@ class ModelSourceResolver {
   }) async {
     final segments = modelId.split('/').where((s) => s.isNotEmpty).toList();
     if (segments.isEmpty || segments.any((s) => s == '.' || s == '..')) {
-      throw const FormatException('模型 ID 无效');
+      throw const FormatException('invalid_model_id');
     }
     final encodedModel = segments.map(Uri.encodeComponent).join('/');
+    final isPinnedGemma = modelId == mlxGemma4E2bModelId;
+    final pinnedRev = isPinnedGemma ? kPinnedGemma4E2bArtifact.revision : null;
 
-    // Tier 1: Paired NAS (LAN Gigabit speed) when auto or nasOnly.
+    // Tier 1: Paired NAS (only when paired!).
     if (preference == ModelRegistryPreference.auto || preference == ModelRegistryPreference.nasOnly) {
       if (nasPaired && resolveNasBase != null) {
         try {
@@ -207,14 +237,26 @@ class ModelSourceResolver {
             if (resp.statusCode == HttpStatus.ok) {
               final decoded = jsonDecode(utf8.decode(resp.bodyBytes));
               if (decoded is Map) {
-                final files = parseNasManifestFiles(
-                  nasBase: base,
-                  encodedModel: encodedModel,
-                  manifest: Map<String, Object?>.from(decoded),
-                  bearerToken: nasBearerToken,
-                );
-                if (files.isNotEmpty) {
-                  return ResolvedModelManifest(sourceLabel: 'NAS', files: files);
+                final map = Map<String, Object?>.from(decoded);
+                if (isPinnedGemma && map['revision'] != null && map['revision'] != pinnedRev) {
+                  // Reject mismatched NAS revision for pinned Gemma.
+                } else {
+                  var files = parseNasManifestFiles(
+                    nasBase: base,
+                    encodedModel: encodedModel,
+                    manifest: map,
+                    bearerToken: nasBearerToken,
+                  );
+                  if (isPinnedGemma) {
+                    files = filterPinnedGemmaFiles(files);
+                  }
+                  if (files.isNotEmpty) {
+                    return ResolvedModelManifest(
+                      sourceLabel: 'NAS',
+                      files: files,
+                      revision: pinnedRev ?? (map['revision'] as String?),
+                    );
+                  }
                 }
               }
             }
@@ -224,7 +266,7 @@ class ModelSourceResolver {
         }
       }
       if (preference == ModelRegistryPreference.nasOnly) {
-        throw StateError('当前设为仅从 NAS 下载，请先配对 NAS 或切换为公开云镜像源');
+        throw StateError('source_nas_unavailable');
       }
     }
 
@@ -237,10 +279,12 @@ class ModelSourceResolver {
       ModelRegistryPreference.nasOnly => const <String>[],
     };
 
-    Object? lastError;
     for (final rawHub in candidates) {
       final hubBase = Uri.parse(rawHub);
-      final apiUrl = hubBase.resolve('/api/models/$encodedModel?blobs=true');
+      final apiPath = pinnedRev != null
+          ? '/api/models/$encodedModel/revision/$pinnedRev?blobs=true'
+          : '/api/models/$encodedModel?blobs=true';
+      final apiUrl = hubBase.resolve(apiPath);
       try {
         final resp = await _client
             .get(
@@ -249,29 +293,32 @@ class ModelSourceResolver {
             )
             .timeout(const Duration(seconds: 10));
         if (resp.statusCode != HttpStatus.ok) {
-          lastError = HttpException('HTTP ${resp.statusCode}', uri: apiUrl);
           continue;
         }
         final decoded = jsonDecode(utf8.decode(resp.bodyBytes));
         if (decoded is! Map) {
-          lastError = const FormatException('invalid HuggingFace model response');
           continue;
         }
+        final data = Map<String, Object?>.from(decoded);
         final files = parseHuggingFaceModelFiles(
           hubBase: hubBase,
           repoId: modelId,
-          data: Map<String, Object?>.from(decoded),
+          data: data,
+          expectedRevision: pinnedRev,
           bearerToken: hfBearerToken,
         );
         if (files.isEmpty) {
-          lastError = const FormatException('model repository missing config or safetensors');
           continue;
         }
-        return ResolvedModelManifest(sourceLabel: hubBase.host, files: files);
-      } catch (e) {
-        lastError = e;
+        return ResolvedModelManifest(
+          sourceLabel: hubBase.host,
+          files: files,
+          revision: pinnedRev ?? (data['sha'] as String?),
+        );
+      } catch (_) {
+        // Try next mirror.
       }
     }
-    throw StateError('无法从公开云镜像获取 $modelId 清单: $lastError');
+    throw StateError('source_manifest_unavailable');
   }
 }

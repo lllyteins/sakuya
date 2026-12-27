@@ -483,6 +483,10 @@ class TavernModelConfig {
     this.headers = const {},
     this.auxiliary,
     this.deferAuxiliary = false,
+    this.isLocalGemma = false,
+    this.auxiliaryRequest = false,
+    this.allowCloudAuxiliary = true,
+    this.directorEndpoint,
   });
 
   final Future<String?> Function() apiKey;
@@ -509,6 +513,25 @@ class TavernModelConfig {
   /// are explicitly skipped/deferred instead of falling back to the main model
   /// (prevents running on-device Gemma twice per turn when offline or unauthorized).
   final bool deferAuxiliary;
+
+  /// True only when this config targets the real on-device Gemma 4 E2B
+  /// loopback server. Enables local 32,000-token context budgeting, local
+  /// session tagging, and disables all cloud auxiliary requests.
+  final bool isLocalGemma;
+
+  /// True when this config represents a background auxiliary request
+  /// (director, secret director, auxiliary authoring, etc.). Disables
+  /// `x-fp-session` injection and enables auxiliary route authorization checks.
+  final bool auxiliaryRequest;
+
+  /// Explicit permission for cloud auxiliary requests (director, secrets,
+  /// helper jobs). When false, auxiliary jobs are deferred without falling
+  /// back to the main model.
+  final bool allowCloudAuxiliary;
+
+  /// Optional explicit endpoint URL for director/auxiliary requests. Null when
+  /// director/auxiliary uses the default endpoint or is disabled.
+  final String? directorEndpoint;
 }
 
 /// The tavern. One per app; [open] it on the app's support directory.

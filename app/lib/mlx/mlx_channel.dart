@@ -81,10 +81,11 @@ class MlxChannel {
   static Future<Map<String, dynamic>> switchBrainSlot({
     required String slot,
     String? modelPath,
+    bool retry = false,
   }) async {
     final raw = await _methods.invokeMapMethod<Object?, Object?>(
       'switchBrainSlot',
-      <String, Object?>{'slot': slot, 'modelPath': ?modelPath},
+      <String, Object?>{'slot': slot, 'modelPath': ?modelPath, 'retry': retry},
     );
     return _toStringMap(raw);
   }

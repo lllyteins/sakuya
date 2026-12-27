@@ -2,10 +2,14 @@ package storage
 
 import (
 	"context"
+	"crypto/rand"
 	"database/sql"
+	"encoding/hex"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 
 	_ "modernc.org/sqlite"
@@ -25,6 +29,16 @@ CREATE TABLE IF NOT EXISTS raw_events (
     PRIMARY KEY (device_id, seq)
 );
 CREATE INDEX IF NOT EXISTS idx_raw_events_unacked ON raw_events(nas_acked, created_at_ms);
+
+CREATE TABLE IF NOT EXISTS sync_receipts (
+    device_id       TEXT NOT NULL,
+    seq             INTEGER NOT NULL,
+    event_id        TEXT NOT NULL UNIQUE,
+    scope           TEXT NOT NULL,
+    kind            TEXT NOT NULL,
+    payload_sha256  TEXT NOT NULL,
+    PRIMARY KEY (device_id, seq)
+);
 
 CREATE TABLE IF NOT EXISTS memory_cards (
     card_id             TEXT PRIMARY KEY,
@@ -218,7 +232,33 @@ func Open(dbPath string) (*Store, error) {
 		_ = db.Close()
 		return nil, fmt.Errorf("init next_hub_seq: %w", err)
 	}
+	if err := ensureSyncHubID(db); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
 	return &Store{DB: db, DBPath: dbPath}, nil
+}
+
+func ensureSyncHubID(db *sql.DB) error {
+	var existing string
+	err := db.QueryRow(`SELECT value FROM hub_meta WHERE key = 'sync_hub_id'`).Scan(&existing)
+	if err == nil && strings.TrimSpace(existing) != "" {
+		return nil
+	}
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return fmt.Errorf("read sync_hub_id: %w", err)
+	}
+	var raw [16]byte
+	if _, err := rand.Read(raw[:]); err != nil {
+		return fmt.Errorf("generate sync_hub_id: %w", err)
+	}
+	hubID := hex.EncodeToString(raw[:])
+	if _, err := db.Exec(`
+		INSERT INTO hub_meta(key, value) VALUES ('sync_hub_id', ?)
+		ON CONFLICT(key) DO UPDATE SET value = excluded.value WHERE TRIM(hub_meta.value) = ''`, hubID); err != nil {
+		return fmt.Errorf("init sync_hub_id: %w", err)
+	}
+	return nil
 }
 
 func tableHasColumn(db *sql.DB, table, column string) (bool, error) {
@@ -270,6 +310,20 @@ func (s *Store) KBRevision(ctx context.Context) (int64, error) {
 	var rev int64
 	err := s.DB.QueryRowContext(ctx, `SELECT CAST(value AS INTEGER) FROM hub_meta WHERE key = 'kb_revision'`).Scan(&rev)
 	return rev, err
+}
+
+// SyncHubID returns the permanent, immutable 32-char lowercase hex identifier for this NAS hub DB.
+func (s *Store) SyncHubID(ctx context.Context) (string, error) {
+	var id string
+	err := s.DB.QueryRowContext(ctx, `SELECT value FROM hub_meta WHERE key = 'sync_hub_id'`).Scan(&id)
+	if err != nil {
+		return "", err
+	}
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return "", errors.New("sync_hub_id not initialized")
+	}
+	return id, nil
 }
 
 func (s *Store) BumpKBRevisionTx(ctx context.Context, tx *sql.Tx) (int64, error) {

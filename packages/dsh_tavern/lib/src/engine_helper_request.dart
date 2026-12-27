@@ -73,6 +73,15 @@ class _HelperRequestRuntime {
 
   Future<void> prepare() async {
     custom = options.customApi?.toJson() ?? {};
+    final current = record.config;
+    if ((current.isLocalGemma || owner.engine._modelClient.activeRoute != null) && custom.isNotEmpty) {
+      throw _scriptError(
+        TavernScriptErrorCode.unsupportedCapability,
+        'helperGenerate',
+        'custom_api is disabled under fixed route constraints.',
+        fieldPath: 'custom_api',
+      );
+    }
     _selectNamedPreset();
     final proxyName = custom['proxy_preset'];
     if (proxyName is String && proxyName.isNotEmpty) {
@@ -102,7 +111,6 @@ class _HelperRequestRuntime {
         custom.addAll({'apiurl': proxy.url, 'key': proxy.key});
       }
     }
-    final current = record.config;
     final rawUrl = custom['apiurl'];
     final url = rawUrl is String && rawUrl.isNotEmpty ? trimJsWhitespace(rawUrl).replaceAll(RegExp(r'/+$'), '') : null;
     final declared = custom['source'];
@@ -161,6 +169,11 @@ class _HelperRequestRuntime {
       thinking: true,
       headers: Map.unmodifiable(headers),
       auxiliary: current.auxiliary,
+      deferAuxiliary: current.deferAuxiliary,
+      isLocalGemma: url == null && current.isLocalGemma,
+      auxiliaryRequest: current.auxiliaryRequest,
+      allowCloudAuxiliary: current.allowCloudAuxiliary,
+      directorEndpoint: current.directorEndpoint,
     );
     if (options.ignoredLiteralImages.isNotEmpty) {
       record.hookIssues.add(

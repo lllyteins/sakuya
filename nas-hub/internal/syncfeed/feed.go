@@ -2,8 +2,10 @@ package syncfeed
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -12,6 +14,25 @@ import (
 
 	"github.com/familypocket/nas-hub/internal/storage"
 )
+
+const MaxReceiptChecks = 128
+
+// PayloadSHA256 computes the lowercase hex SHA-256 digest of the raw UTF-8 payload_json.
+func PayloadSHA256(payloadJSON string) string {
+	sum := sha256.Sum256([]byte(payloadJSON))
+	return hex.EncodeToString(sum[:])
+}
+
+func normalizeSHA256(raw string) (string, bool) {
+	s := strings.ToLower(strings.TrimSpace(raw))
+	if len(s) != 64 {
+		return "", false
+	}
+	if _, err := hex.DecodeString(s); err != nil {
+		return "", false
+	}
+	return s, true
+}
 
 type RawEvent struct {
 	DeviceID    string `json:"device_id"`
@@ -82,36 +103,51 @@ type MCPOutboxJob struct {
 	UpdatedAtMs   int64   `json:"updated_at_ms"`
 }
 
+type ReceiptCheck struct {
+	EventID       string `json:"event_id"`
+	Scope         string `json:"scope"`
+	Kind          string `json:"kind"`
+	PayloadSHA256 string `json:"payload_sha256"`
+}
+
 type HandshakeRequest struct {
-	DeviceID               string `json:"device_id"`
-	LocalHeadSeq           int64  `json:"local_head_seq"`
-	KBRevision             int64  `json:"kb_revision"`
-	LexiconTs              int64  `json:"lexicon_ts"`
-	VoicepacksManifestHash string `json:"voicepacks_manifest_hash"`
-	PendingOutboxCount     int    `json:"pending_outbox_count"`
+	DeviceID               string         `json:"device_id"`
+	ExpectedHubID          string         `json:"expected_hub_id,omitempty"`
+	LocalHeadSeq           int64          `json:"local_head_seq"`
+	KBRevision             int64          `json:"kb_revision"`
+	LexiconTs              int64          `json:"lexicon_ts"`
+	VoicepacksManifestHash string         `json:"voicepacks_manifest_hash"`
+	PendingOutboxCount     int            `json:"pending_outbox_count"`
+	ReceiptChecks          []ReceiptCheck `json:"receipt_checks,omitempty"`
 }
 
 type HandshakeResponse struct {
-	NASKnownSeq        int64 `json:"nas_known_seq"`
-	KBRevision         int64 `json:"kb_revision"`
-	NeedsPull          bool  `json:"needs_pull"`
-	LatestLexiconTs    int64 `json:"latest_lexicon_ts"`
-	OutboxUpdatesCount int   `json:"outbox_updates_count"`
+	HubID              string           `json:"hub_id"`
+	NASKnownSeq        int64            `json:"nas_known_seq"`
+	KBRevision         int64            `json:"kb_revision"`
+	NeedsPull          bool             `json:"needs_pull"`
+	LatestLexiconTs    int64            `json:"latest_lexicon_ts"`
+	OutboxUpdatesCount int              `json:"outbox_updates_count"`
+	Receipts           map[string]int64 `json:"receipts"`
 }
 
 type PushRequest struct {
-	DeviceID   string         `json:"device_id"`
-	Events     []RawEvent     `json:"events"`
-	OutboxJobs []MCPOutboxJob `json:"outbox_jobs,omitempty"`
+	ExpectedHubID string         `json:"expected_hub_id,omitempty"`
+	DeviceID      string         `json:"device_id"`
+	Events        []RawEvent     `json:"events"`
+	OutboxJobs    []MCPOutboxJob `json:"outbox_jobs,omitempty"`
 }
 
 type PushResponse struct {
-	AckedSeq      int64 `json:"acked_seq"`
-	AcceptedCount int   `json:"accepted_count"`
-	OutboxQueued  int   `json:"outbox_queued"`
+	HubID             string   `json:"hub_id"`
+	ConfirmedEventIDs []string `json:"confirmed_event_ids"`
+	AckedSeq          int64    `json:"acked_seq"`
+	AcceptedCount     int      `json:"accepted_count"`
+	OutboxQueued      int      `json:"outbox_queued"`
 }
 
 type PullResponse struct {
+	HubID           string         `json:"hub_id"`
 	KBRevision      int64          `json:"kb_revision"`
 	MemoryCards     []MemoryCard   `json:"memory_cards"`
 	LexiconEntries  []LexiconEntry `json:"lexicon_entries"`
@@ -128,13 +164,141 @@ func NewService(store *storage.Store) *Service {
 	return &Service{store: store}
 }
 
-func (s *Service) Handshake(ctx context.Context, req HandshakeRequest) (HandshakeResponse, error) {
-	if req.DeviceID == "" {
-		return HandshakeResponse{}, errors.New("device_id required")
+type rowQueryer interface {
+	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
+}
+
+type eventEvidence struct {
+	DeviceID      string
+	Seq           int64
+	EventID       string
+	Scope         string
+	Kind          string
+	PayloadSHA256 string
+}
+
+func (s *Service) verifyHubID(ctx context.Context, expectedHubID string) (string, error) {
+	hubID, err := s.store.SyncHubID(ctx)
+	if err != nil {
+		return "", err
 	}
-	var knownSeq int64
-	_ = s.store.DB.QueryRowContext(ctx,
-		`SELECT COALESCE(MAX(seq), 0) FROM raw_events WHERE device_id = ?`, req.DeviceID).Scan(&knownSeq)
+	if expectedHubID != "" && expectedHubID != hubID {
+		return "", fmt.Errorf("%w: expected %q, actual %q", ErrHubMismatch, expectedHubID, hubID)
+	}
+	return hubID, nil
+}
+
+func knownSeqForDevice(ctx context.Context, q rowQueryer, deviceID string) (int64, error) {
+	var rawMax, receiptMax int64
+	if err := q.QueryRowContext(ctx,
+		`SELECT COALESCE(MAX(seq), 0) FROM raw_events WHERE device_id = ?`, deviceID).Scan(&rawMax); err != nil {
+		return 0, err
+	}
+	if err := q.QueryRowContext(ctx,
+		`SELECT COALESCE(MAX(seq), 0) FROM sync_receipts WHERE device_id = ?`, deviceID).Scan(&receiptMax); err != nil {
+		return 0, err
+	}
+	if receiptMax > rawMax {
+		return receiptMax, nil
+	}
+	return rawMax, nil
+}
+
+func findEventByID(ctx context.Context, q rowQueryer, eventID string) (eventEvidence, bool, error) {
+	var ev eventEvidence
+	err := q.QueryRowContext(ctx,
+		`SELECT device_id, seq, event_id, scope, kind, payload_sha256 FROM sync_receipts WHERE event_id = ?`,
+		eventID).Scan(&ev.DeviceID, &ev.Seq, &ev.EventID, &ev.Scope, &ev.Kind, &ev.PayloadSHA256)
+	if err == nil {
+		return ev, true, nil
+	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		return eventEvidence{}, false, err
+	}
+	var payloadJSON string
+	err = q.QueryRowContext(ctx,
+		`SELECT device_id, seq, event_id, scope, kind, payload_json FROM raw_events WHERE event_id = ?`,
+		eventID).Scan(&ev.DeviceID, &ev.Seq, &ev.EventID, &ev.Scope, &ev.Kind, &payloadJSON)
+	if err == nil {
+		ev.PayloadSHA256 = PayloadSHA256(payloadJSON)
+		return ev, true, nil
+	}
+	if errors.Is(err, sql.ErrNoRows) {
+		return eventEvidence{}, false, nil
+	}
+	return eventEvidence{}, false, err
+}
+
+func findEventByDeviceSeq(ctx context.Context, q rowQueryer, deviceID string, seq int64) (eventEvidence, bool, error) {
+	var ev eventEvidence
+	err := q.QueryRowContext(ctx,
+		`SELECT device_id, seq, event_id, scope, kind, payload_sha256 FROM sync_receipts WHERE device_id = ? AND seq = ?`,
+		deviceID, seq).Scan(&ev.DeviceID, &ev.Seq, &ev.EventID, &ev.Scope, &ev.Kind, &ev.PayloadSHA256)
+	if err == nil {
+		return ev, true, nil
+	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		return eventEvidence{}, false, err
+	}
+	var payloadJSON string
+	err = q.QueryRowContext(ctx,
+		`SELECT device_id, seq, event_id, scope, kind, payload_json FROM raw_events WHERE device_id = ? AND seq = ?`,
+		deviceID, seq).Scan(&ev.DeviceID, &ev.Seq, &ev.EventID, &ev.Scope, &ev.Kind, &payloadJSON)
+	if err == nil {
+		ev.PayloadSHA256 = PayloadSHA256(payloadJSON)
+		return ev, true, nil
+	}
+	if errors.Is(err, sql.ErrNoRows) {
+		return eventEvidence{}, false, nil
+	}
+	return eventEvidence{}, false, err
+}
+
+func (s *Service) Handshake(ctx context.Context, req HandshakeRequest) (HandshakeResponse, error) {
+	if strings.TrimSpace(req.DeviceID) == "" {
+		return HandshakeResponse{}, fmt.Errorf("%w: device_id required", ErrInvalidRequest)
+	}
+	if req.LocalHeadSeq < 0 || req.KBRevision < 0 || req.LexiconTs < 0 || req.PendingOutboxCount < 0 {
+		return HandshakeResponse{}, fmt.Errorf("%w: negative watermark or counter", ErrInvalidRequest)
+	}
+	if len(req.ReceiptChecks) > MaxReceiptChecks {
+		return HandshakeResponse{}, fmt.Errorf("%w: receipt_checks exceeds max %d", ErrInvalidRequest, MaxReceiptChecks)
+	}
+	hubID, err := s.verifyHubID(ctx, req.ExpectedHubID)
+	if err != nil {
+		return HandshakeResponse{}, err
+	}
+
+	receipts := make(map[string]int64, len(req.ReceiptChecks))
+	for _, chk := range req.ReceiptChecks {
+		if strings.TrimSpace(chk.EventID) == "" {
+			return HandshakeResponse{}, fmt.Errorf("%w: receipt_check event_id required", ErrInvalidRequest)
+		}
+		if strings.TrimSpace(chk.Scope) == "" {
+			return HandshakeResponse{}, fmt.Errorf("%w: receipt_check scope required", ErrInvalidRequest)
+		}
+		if strings.TrimSpace(chk.Kind) == "" {
+			return HandshakeResponse{}, fmt.Errorf("%w: receipt_check kind required", ErrInvalidRequest)
+		}
+		sha, ok := normalizeSHA256(chk.PayloadSHA256)
+		if !ok {
+			return HandshakeResponse{}, fmt.Errorf("%w: invalid receipt_check payload_sha256 for %q", ErrInvalidRequest, chk.EventID)
+		}
+		ev, found, err := findEventByID(ctx, s.store.DB, chk.EventID)
+		if err != nil {
+			return HandshakeResponse{}, err
+		}
+		if found && ev.Seq > 0 && ev.DeviceID == req.DeviceID && ev.Scope == chk.Scope && ev.Kind == chk.Kind && ev.PayloadSHA256 == sha {
+			receipts[chk.EventID] = ev.Seq
+		} else {
+			receipts[chk.EventID] = 0
+		}
+	}
+
+	knownSeq, err := knownSeqForDevice(ctx, s.store.DB, req.DeviceID)
+	if err != nil {
+		return HandshakeResponse{}, err
+	}
 
 	kbRev, err := s.store.KBRevision(ctx)
 	if err != nil {
@@ -149,71 +313,132 @@ func (s *Service) Handshake(ctx context.Context, req HandshakeRequest) (Handshak
 		`SELECT COUNT(*) FROM mcp_outbox WHERE state IN ('running', 'done', 'need_decision', 'failed')`).Scan(&outboxUpdates)
 
 	return HandshakeResponse{
+		HubID:              hubID,
 		NASKnownSeq:        knownSeq,
 		KBRevision:         kbRev,
 		NeedsPull:          kbRev > req.KBRevision || lexTs > req.LexiconTs || outboxUpdates > 0,
 		LatestLexiconTs:    lexTs,
 		OutboxUpdatesCount: outboxUpdates,
+		Receipts:           receipts,
 	}, nil
 }
 
 // Push appends events for a single device_id (single-writer append-only feed) and queues offline MCP jobs.
 func (s *Service) Push(ctx context.Context, req PushRequest) (PushResponse, error) {
-	if req.DeviceID == "" {
-		return PushResponse{}, errors.New("device_id required")
+	if strings.TrimSpace(req.DeviceID) == "" {
+		return PushResponse{}, fmt.Errorf("%w: device_id required", ErrInvalidRequest)
 	}
-	var resp PushResponse
+	hubID, err := s.verifyHubID(ctx, req.ExpectedHubID)
+	if err != nil {
+		return PushResponse{}, err
+	}
+
+	resp := PushResponse{
+		HubID:             hubID,
+		ConfirmedEventIDs: make([]string, 0, len(req.Events)),
+	}
+	confirmedSeen := make(map[string]struct{}, len(req.Events))
 	nowMs := time.Now().UnixMilli()
 
-	err := s.store.WithWriteTx(ctx, func(tx *sql.Tx) error {
+	err = s.store.WithWriteTx(ctx, func(tx *sql.Tx) error {
 		for _, ev := range req.Events {
 			if ev.DeviceID != "" && ev.DeviceID != req.DeviceID {
-				return fmt.Errorf("event device_id %q mismatches push device_id %q", ev.DeviceID, req.DeviceID)
+				return fmt.Errorf("%w: event device_id %q mismatches push device_id %q", ErrInvalidRequest, ev.DeviceID, req.DeviceID)
 			}
 			if ev.Seq <= 0 {
-				return fmt.Errorf("event seq must be positive, got %d", ev.Seq)
+				return fmt.Errorf("%w: event seq must be positive, got %d", ErrInvalidRequest, ev.Seq)
 			}
-			res, err := tx.ExecContext(ctx, `
-				INSERT OR IGNORE INTO raw_events(device_id, seq, hub_seq, event_id, scope, kind, payload_json, created_at_ms, nas_acked)
-				VALUES (?, ?, 0, ?, ?, ?, ?, ?, 1)`,
-				req.DeviceID, ev.Seq, ev.EventID, ev.Scope, ev.Kind, ev.PayloadJSON, ev.CreatedAtMs)
+			if strings.TrimSpace(ev.EventID) == "" {
+				return fmt.Errorf("%w: event_id required", ErrInvalidRequest)
+			}
+			if strings.TrimSpace(ev.Scope) == "" {
+				return fmt.Errorf("%w: event scope required", ErrInvalidRequest)
+			}
+			if strings.TrimSpace(ev.Kind) == "" {
+				return fmt.Errorf("%w: event kind required", ErrInvalidRequest)
+			}
+			evSHA := PayloadSHA256(ev.PayloadJSON)
+
+			existingBySeq, foundBySeq, err := findEventByDeviceSeq(ctx, tx, req.DeviceID, ev.Seq)
 			if err != nil {
 				return err
 			}
-			if n, _ := res.RowsAffected(); n > 0 {
-				hubSeq, err := s.store.NextHubSeqTx(ctx, tx)
-				if err != nil {
+			if foundBySeq && existingBySeq.EventID != ev.EventID {
+				return fmt.Errorf("%w: device %q seq %d already occupied by event %q",
+					ErrEventConflict, req.DeviceID, ev.Seq, existingBySeq.EventID)
+			}
+
+			existingByID, foundByID, err := findEventByID(ctx, tx, ev.EventID)
+			if err != nil {
+				return err
+			}
+			if foundByID {
+				if existingByID.DeviceID != req.DeviceID ||
+					existingByID.Scope != ev.Scope ||
+					existingByID.Kind != ev.Kind ||
+					existingByID.PayloadSHA256 != evSHA {
+					return fmt.Errorf("%w: event_id %q conflicts with existing event", ErrEventConflict, ev.EventID)
+				}
+				// Backfill receipt if the existing row came from a pre-receipt raw_events table.
+				if _, err := tx.ExecContext(ctx, `
+					INSERT OR IGNORE INTO sync_receipts(device_id, seq, event_id, scope, kind, payload_sha256)
+					VALUES (?, ?, ?, ?, ?, ?)`,
+					existingByID.DeviceID, existingByID.Seq, existingByID.EventID,
+					existingByID.Scope, existingByID.Kind, existingByID.PayloadSHA256); err != nil {
 					return err
 				}
-				if _, err := tx.ExecContext(ctx, `UPDATE raw_events SET hub_seq = ? WHERE device_id = ? AND seq = ?`,
-					hubSeq, req.DeviceID, ev.Seq); err != nil {
+				if _, seen := confirmedSeen[ev.EventID]; !seen {
+					confirmedSeen[ev.EventID] = struct{}{}
+					resp.ConfirmedEventIDs = append(resp.ConfirmedEventIDs, ev.EventID)
+				}
+				continue
+			}
+
+			hubSeq, err := s.store.NextHubSeqTx(ctx, tx)
+			if err != nil {
+				return err
+			}
+			if _, err := tx.ExecContext(ctx, `
+				INSERT INTO raw_events(device_id, seq, hub_seq, event_id, scope, kind, payload_json, created_at_ms, nas_acked)
+				VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1)`,
+				req.DeviceID, ev.Seq, hubSeq, ev.EventID, ev.Scope, ev.Kind, ev.PayloadJSON, ev.CreatedAtMs); err != nil {
+				return err
+			}
+			if _, err := tx.ExecContext(ctx, `
+				INSERT INTO sync_receipts(device_id, seq, event_id, scope, kind, payload_sha256)
+				VALUES (?, ?, ?, ?, ?, ?)`,
+				req.DeviceID, ev.Seq, ev.EventID, ev.Scope, ev.Kind, evSHA); err != nil {
+				return err
+			}
+			resp.AcceptedCount++
+			if _, seen := confirmedSeen[ev.EventID]; !seen {
+				confirmedSeen[ev.EventID] = struct{}{}
+				resp.ConfirmedEventIDs = append(resp.ConfirmedEventIDs, ev.EventID)
+			}
+
+			applied := false
+			var applyErr error
+			switch ev.Kind {
+			case "lexicon_fix":
+				applied, applyErr = applyLexiconFixTx(ctx, tx, ev.Scope, ev.PayloadJSON, nowMs)
+			case "lexicon_upsert":
+				applied, applyErr = applyLexiconUpsertTx(ctx, tx, ev.Scope, ev.PayloadJSON, nowMs)
+			case "card_upsert":
+				applied, applyErr = applyCardUpsertTx(ctx, tx, ev.Scope, ev.PayloadJSON, hubSeq, nowMs)
+			case "card_delete":
+				applied, applyErr = applyCardDeleteTx(ctx, tx, ev.Scope, ev.PayloadJSON, hubSeq, nowMs)
+			case "face_anchor_upsert":
+				if ev.Scope != "real:family" {
+					return fmt.Errorf("%w: face_anchor_upsert requires real:family scope, got %q", ErrScopeDenied, ev.Scope)
+				}
+				applied, applyErr = applyFaceAnchorUpsertTx(ctx, tx, ev.PayloadJSON, nowMs)
+			}
+			if applyErr != nil && !errors.Is(applyErr, errSkipEventPayload) {
+				return applyErr
+			}
+			if applied {
+				if _, err := s.store.BumpKBRevisionTx(ctx, tx); err != nil {
 					return err
-				}
-				resp.AcceptedCount++
-				applied := false
-				var applyErr error
-				switch ev.Kind {
-				case "lexicon_fix":
-					applied, applyErr = applyLexiconFixTx(ctx, tx, ev.Scope, ev.PayloadJSON, nowMs)
-				case "lexicon_upsert":
-					applied, applyErr = applyLexiconUpsertTx(ctx, tx, ev.Scope, ev.PayloadJSON, nowMs)
-				case "card_upsert":
-					applied, applyErr = applyCardUpsertTx(ctx, tx, ev.Scope, ev.PayloadJSON, hubSeq, nowMs)
-				case "card_delete":
-					applied, applyErr = applyCardDeleteTx(ctx, tx, ev.Scope, ev.PayloadJSON, hubSeq, nowMs)
-				case "face_anchor_upsert":
-					if ev.Scope != "real:family" {
-						return fmt.Errorf("%w: face_anchor_upsert requires real:family scope, got %q", ErrScopeDenied, ev.Scope)
-					}
-					applied, applyErr = applyFaceAnchorUpsertTx(ctx, tx, ev.PayloadJSON, nowMs)
-				}
-				if applyErr != nil && !errors.Is(applyErr, errSkipEventPayload) {
-					return applyErr
-				}
-				if applied {
-					if _, err := s.store.BumpKBRevisionTx(ctx, tx); err != nil {
-						return err
-					}
 				}
 			}
 		}
@@ -242,12 +467,13 @@ func (s *Service) Push(ctx context.Context, req PushRequest) (PushResponse, erro
 			}
 		}
 
-		if err := tx.QueryRowContext(ctx,
-			`SELECT COALESCE(MAX(seq), 0) FROM raw_events WHERE device_id = ?`, req.DeviceID).Scan(&resp.AckedSeq); err != nil {
+		ackedSeq, err := knownSeqForDevice(ctx, tx, req.DeviceID)
+		if err != nil {
 			return err
 		}
+		resp.AckedSeq = ackedSeq
 
-		_, err := tx.ExecContext(ctx, `
+		_, err = tx.ExecContext(ctx, `
 			INSERT INTO sync_cursors(peer_id, last_pulled_seq, last_pushed_seq, kb_revision, synced_at_ms)
 			VALUES (?, ?, 0, (SELECT CAST(value AS INTEGER) FROM hub_meta WHERE key = 'kb_revision'), ?)
 			ON CONFLICT(peer_id) DO UPDATE SET
@@ -291,6 +517,9 @@ func (s *Service) UpsertMemoryCard(ctx context.Context, card MemoryCard) (bool, 
 var (
 	errSkipEventPayload = errors.New("skip invalid event payload")
 	ErrScopeDenied      = errors.New("cross-scope mutation denied")
+	ErrHubMismatch      = errors.New("sync hub_id mismatch")
+	ErrEventConflict    = errors.New("sync event conflict")
+	ErrInvalidRequest   = errors.New("invalid sync request")
 )
 
 func upsertMemoryCardTx(ctx context.Context, tx *sql.Tx, card MemoryCard) (bool, error) {
@@ -367,11 +596,23 @@ func upsertMemoryCardTx(ctx context.Context, tx *sql.Tx, card MemoryCard) (bool,
 }
 
 func (s *Service) Pull(ctx context.Context, sinceRev int64, scopes []string) (PullResponse, error) {
+	return s.PullWithExpectedHub(ctx, sinceRev, scopes, "")
+}
+
+func (s *Service) PullWithExpectedHub(ctx context.Context, sinceRev int64, scopes []string, expectedHubID string) (PullResponse, error) {
+	if sinceRev < 0 {
+		return PullResponse{}, fmt.Errorf("%w: since_rev must be non-negative", ErrInvalidRequest)
+	}
+	hubID, err := s.verifyHubID(ctx, expectedHubID)
+	if err != nil {
+		return PullResponse{}, err
+	}
 	kbRev, err := s.store.KBRevision(ctx)
 	if err != nil {
 		return PullResponse{}, err
 	}
 	resp := PullResponse{
+		HubID:           hubID,
 		KBRevision:      kbRev,
 		MemoryCards:     []MemoryCard{},
 		LexiconEntries:  []LexiconEntry{},
@@ -499,10 +740,42 @@ func (s *Service) Pull(ctx context.Context, sinceRev int64, scopes []string) (Pu
 	return resp, nil
 }
 
-// TrimAckedRawEvents deletes acked L0 raw_events older than cutoffMs (e.g. 14 days).
+// TrimAckedRawEvents deletes acked L0 raw_events older than cutoffMs (e.g. 14 days),
+// preserving delivery receipts in sync_receipts so expired events can still be claimed.
 func (s *Service) TrimAckedRawEvents(ctx context.Context, cutoffMs int64) (int64, error) {
 	var deleted int64
 	err := s.store.WithWriteTx(ctx, func(tx *sql.Tx) error {
+		rows, err := tx.QueryContext(ctx, `
+			SELECT r.device_id, r.seq, r.event_id, r.scope, r.kind, r.payload_json
+			FROM raw_events r
+			LEFT JOIN sync_receipts sr ON sr.event_id = r.event_id
+			WHERE r.nas_acked = 1 AND r.created_at_ms < ? AND sr.event_id IS NULL`, cutoffMs)
+		if err != nil {
+			return err
+		}
+		var backfill []eventEvidence
+		for rows.Next() {
+			var ev eventEvidence
+			var payloadJSON string
+			if err := rows.Scan(&ev.DeviceID, &ev.Seq, &ev.EventID, &ev.Scope, &ev.Kind, &payloadJSON); err != nil {
+				rows.Close()
+				return err
+			}
+			ev.PayloadSHA256 = PayloadSHA256(payloadJSON)
+			backfill = append(backfill, ev)
+		}
+		if err := rows.Close(); err != nil {
+			return err
+		}
+		for _, ev := range backfill {
+			if _, err := tx.ExecContext(ctx, `
+				INSERT OR IGNORE INTO sync_receipts(device_id, seq, event_id, scope, kind, payload_sha256)
+				VALUES (?, ?, ?, ?, ?, ?)`,
+				ev.DeviceID, ev.Seq, ev.EventID, ev.Scope, ev.Kind, ev.PayloadSHA256); err != nil {
+				return err
+			}
+		}
+
 		res, err := tx.ExecContext(ctx, `DELETE FROM raw_events WHERE nas_acked = 1 AND created_at_ms < ?`, cutoffMs)
 		if err != nil {
 			return err

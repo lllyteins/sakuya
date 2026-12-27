@@ -853,9 +853,15 @@ extension _AuthoringPromptContexts on TavernEngine {
     final gameplay = gameplayAdmission.hasActivePacks || historicalGameplay.referenced ? prospectiveGameplay : null;
     final config = TavernModelConfig(
       apiKey: _noAuthoringTransportKey,
+      baseUrl: selectedConfig.baseUrl,
       model: selectedConfig.model,
       deepseek: selectedConfig.deepseek,
       thinking: selectedConfig.thinking,
+      isLocalGemma: selectedConfig.isLocalGemma,
+      auxiliaryRequest: selectedConfig.auxiliaryRequest,
+      allowCloudAuxiliary: selectedConfig.allowCloudAuxiliary,
+      deferAuxiliary: selectedConfig.deferAuxiliary,
+      directorEndpoint: selectedConfig.directorEndpoint,
     );
     final turn = _Turn(
       chat,

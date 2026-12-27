@@ -1,9 +1,18 @@
 import 'dart:convert';
 import 'dart:io';
 
-/// Canonical public HuggingFace MLX model ids downloaded under `<storage>/models/`.
+/// Canonical on-device Gemma 4 E2B LiteRT-LM artifact (Issue #11 R5 §3).
+/// `mlxGemma4E2bModelId` is the download repository; `mlxGemma4E2bSlot` is the
+/// local slot & request model name — never swap the two.
+const mlxGemma4E2bModelId = 'litert-community/gemma-4-E2B-it-litert-lm';
+const mlxGemma4E2bSlot = 'gemma4_e2b';
+const mlxGemma4E2bRevision = 'c6a1202a829ddd234650c1adaebfa7215c935c8b';
+const mlxGemma4E2bFileName = 'gemma-4-E2B-it.litertlm';
+const mlxGemma4E2bFileSize = 2481831936;
+const mlxGemma4E2bFileSha256 = '3bbd6af6e175fec302cf1a0ebbbf13a0dd15a446215e20abec980042d9f27415';
+
+/// Legacy model IDs kept only as constants for migration/test compatibility.
 const mlxQwen35ModelId = 'mlx-community/Qwen3.5-4B-4bit';
-const mlxGemma4E2bModelId = 'mlx-community/gemma-4-e2b-it-4bit';
 const mlxQwen3AsrModelId = 'mlx-community/Qwen3-ASR-0.6B-4bit';
 const mlxQwen3TtsModelId = 'mlx-community/Qwen3-TTS-12Hz-0.6B-Base-5bit';
 const mlxKokoroTtsModelId = 'mlx-community/Kokoro-82M-bf16';
@@ -12,6 +21,31 @@ const mlxFlux2KleinModelId = 'mlx-community/FLUX.2-klein-4B-4bit';
 const mlxDownloadingSentinel = '.downloading';
 const mlxCompleteManifest = '.complete.json';
 const mlxCompleteManifestVersion = 2;
+
+/// Pinned single-file descriptor for Gemma 4 E2B.
+class PinnedModelArtifact {
+  const PinnedModelArtifact({
+    required this.modelId,
+    required this.revision,
+    required this.filePath,
+    required this.sizeBytes,
+    required this.sha256,
+  });
+
+  final String modelId;
+  final String revision;
+  final String filePath;
+  final int sizeBytes;
+  final String sha256;
+}
+
+const kPinnedGemma4E2bArtifact = PinnedModelArtifact(
+  modelId: mlxGemma4E2bModelId,
+  revision: mlxGemma4E2bRevision,
+  filePath: mlxGemma4E2bFileName,
+  sizeBytes: mlxGemma4E2bFileSize,
+  sha256: mlxGemma4E2bFileSha256,
+);
 
 /// Local directory for [modelId] under the app-support [root].
 Directory mlxModelDirectory(Directory root, String modelId) => Directory(
@@ -22,10 +56,13 @@ Directory mlxModelDirectory(Directory root, String modelId) => Directory(
   ].join(Platform.pathSeparator),
 );
 
-/// True only when no transfer is incomplete (`.downloading` absent), every file listed
-/// in `.complete.json` (v2 `{path, size, sha256}` or v1 `String` list) exists with
-/// valid length, every shard referenced in `model.safetensors.index.json` exists,
-/// and at least one config/index + `.safetensors` weight file exist.
+/// True only when no transfer is incomplete (`.downloading` absent) and the
+/// artifact on disk matches the strict verification rules.
+///
+/// For [mlxGemma4E2bModelId], requires v2 `.complete.json` with exact pinned
+/// `model_id`, `revision`, single file `path`/`size`/`sha256`, regular file type
+/// (not symlink/directory), and exact byte length. Manifest-less legacy
+/// safetensors fallbacks are strictly forbidden for Gemma 4 E2B.
 bool hasVerifiedMlxModel(Directory? root, String modelId) {
   if (root == null) return false;
   final dir = mlxModelDirectory(root, modelId);
@@ -35,7 +72,11 @@ bool hasVerifiedMlxModel(Directory? root, String modelId) {
       return false;
     }
 
-    // If model.safetensors.index.json exists, every referenced shard must be present & non-empty.
+    if (modelId == mlxGemma4E2bModelId) {
+      return _hasVerifiedPinnedGemma(dir);
+    }
+
+    // Legacy multi-file safetensors verification (non-Gemma models only).
     final indexFile = File('${dir.path}${Platform.pathSeparator}model.safetensors.index.json');
     if (indexFile.existsSync()) {
       final idx = jsonDecode(indexFile.readAsStringSync());
@@ -83,7 +124,6 @@ bool hasVerifiedMlxModel(Directory? root, String modelId) {
       return hasMeta && hasWeights;
     }
 
-    // Fallback for pre-seeded / test directories without .complete.json:
     var hasMeta = false;
     var hasWeights = false;
     for (final entity in dir.listSync(recursive: true, followLinks: false)) {
@@ -100,4 +140,31 @@ bool hasVerifiedMlxModel(Directory? root, String modelId) {
     return false;
   }
   return false;
+}
+
+bool _hasVerifiedPinnedGemma(Directory dir) {
+  final completePath = '${dir.path}${Platform.pathSeparator}$mlxCompleteManifest';
+  if (FileSystemEntity.typeSync(completePath, followLinks: false) != FileSystemEntityType.file) {
+    return false;
+  }
+  final decoded = jsonDecode(File(completePath).readAsStringSync());
+  if (decoded is! Map) return false;
+  if ((decoded['version'] as num?)?.toInt() != mlxCompleteManifestVersion) return false;
+  if (decoded['model_id'] != kPinnedGemma4E2bArtifact.modelId) return false;
+  if (decoded['revision'] != kPinnedGemma4E2bArtifact.revision) return false;
+  final files = decoded['files'];
+  if (files is! List || files.length != 1) return false;
+  final entry = files.single;
+  if (entry is! Map) return false;
+  if (entry['path'] != kPinnedGemma4E2bArtifact.filePath) return false;
+  if ((entry['size'] as num?)?.toInt() != kPinnedGemma4E2bArtifact.sizeBytes) return false;
+  final sha = (entry['sha256'] as String?)?.trim().toLowerCase();
+  if (sha != kPinnedGemma4E2bArtifact.sha256) return false;
+
+  final weightPath = '${dir.path}${Platform.pathSeparator}${kPinnedGemma4E2bArtifact.filePath}';
+  if (FileSystemEntity.typeSync(weightPath, followLinks: false) != FileSystemEntityType.file) {
+    return false;
+  }
+  final stat = File(weightPath).statSync();
+  return stat.type == FileSystemEntityType.file && stat.size == kPinnedGemma4E2bArtifact.sizeBytes;
 }

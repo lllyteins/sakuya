@@ -26,6 +26,7 @@ import '../../../plugins/native/native_files.dart';
 import '../../../plugins/native/native_model.dart';
 import '../../../plugins/native/native_state.dart';
 import '../../../plugins/native/native_surface.dart';
+import '../../../runtime/runtime_state.dart';
 import '../../../state/android_features.dart';
 import '../../../state/attachments.dart' show DraftAttachment;
 import '../../../state/chat_reveal.dart';
@@ -43,7 +44,8 @@ import '../../root/root_settings_sheet.dart';
 import '../../session/agent_conversation_panel.dart' show AgentConversationPanel, openAgentDetail;
 import '../../session/session_artifacts.dart' show SessionArtifactsPage;
 import '../../session/session_detail_page.dart' show SessionDetailPage, SessionTab;
-import '../../settings/index/settings_pages.dart' show SettingsIndex, settingsPageForLink;
+import '../../settings/index/settings_pages.dart'
+    show SettingsIndex, isStandaloneIosAllowedLink, settingsPageForLink;
 import '../../settings/settings_screen.dart';
 import '../../terminal/terminal_open.dart' show openRootTerminal, openTerminal;
 import '../canvas/canvas_view.dart' show openNativeCanvasScreen;
@@ -1217,6 +1219,10 @@ Future<void> openNativePage(
   final os = ref.read(operatingSystemProvider);
   // On HarmonyOS, Android's own pages lead to its form of them; with none, say so.
   final page = os == 'ohos' ? SettingsIndex.ohosLink(id) : id;
+  if (ref.read(standaloneIosProvider) && !isStandaloneIosAllowedLink(page)) {
+    _toast(context, context.l10n.harmonyPageUnavailable);
+    return;
+  }
   if (!ref.read(androidSystemFeaturesProvider) && SettingsIndex.androidOnlyLink(page, ios: os == 'ios')) {
     _toast(context, context.l10n.harmonyPageUnavailable);
     return;

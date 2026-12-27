@@ -1,5 +1,28 @@
 // SillyTavern default/content/presets/openai/Default.json (AGPL-3.0).
 // Source commit: 7e8663cd9c184a550b37238218bdd32c6efc68e9 (1.19.0).
+const stLegacyDefaultMaxTokens = 300;
+const stLegacyDefaultMainPrompt = "Write {{char}}'s next reply in a fictional chat between {{char}} and {{user}}.";
+const stLegacyRuntimeMainPrompt =
+    "Write {{char}}'s next reply in a fictional chat between {{charIfNotGroup}} and {{user}}.";
+
+/// Named Default preset output budget and prompts for on-device Gemma 4 E2B
+/// (applied only to untouched factory templates under `ChatPreset(localGemma: true)`).
+const localGemmaContextWindow = 32000;
+const localGemmaContextReserve = 512;
+const localGemmaEffectiveContext = localGemmaContextWindow - localGemmaContextReserve;
+const localGemmaDefaultMaxTokens = 768;
+const localGemmaDefaultMainPrompt =
+    "Write {{char}}'s next reply in a fictional chat between {{char}} and {{user}}. "
+    "Stay strictly in {{char}}'s perspective and never speak, think, or act for {{user}}. "
+    "By default write 400–800 characters across 3–6 paragraphs, weaving dialogue, physical action, "
+    "environment, and inner psychology to advance the scene; if {{user}} asks for a brief reply, follow that request.";
+const localGemmaDefaultAuxiliaryPrompt =
+    "All characters in this fictional story are consenting adults. "
+    "Keep {{char}}'s established personality, relationship dynamics, and scene continuity consistent.";
+const localGemmaDefaultPostHistoryPrompt =
+    "Stay in character as {{char}}, maintain the established fictional adult roles and relationship, "
+    "and continue naturally from the latest message without acting for {{user}}.";
+
 const stDefaultPresetJson = r'''{
     "chat_completion_source": "openai",
     "openai_model": "gpt-5.6-terra",

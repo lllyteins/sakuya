@@ -10,6 +10,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../feel/feel.dart';
 import '../../l10n/l10n.dart';
+import '../../runtime/runtime_state.dart';
 import '../../state/provider_keys.dart';
 import '../../state/providers_state.dart';
 import '../../tavern/tavern_channels.dart';
@@ -34,6 +35,32 @@ class TavernChannelsPage extends ConsumerWidget {
     final l10n = context.l10n;
     final settings = ref.watch(tavernSettingsProvider);
     final controller = ref.read(tavernSettingsProvider.notifier);
+    if (ref.watch(standaloneIosProvider)) {
+      return AppPage.list(
+        title: l10n.tavernChannel,
+        children: [
+          SheetGroup(
+            margin: const EdgeInsets.fromLTRB(16, 0, 16, 8),
+            children: [
+              SettingsTile(
+                key: const ValueKey('tavern-channel-local-gemma'),
+                title: '本机 Gemma 4 E2B',
+                subtitle: '离线运行，32,000 上下文，不上传云端',
+                trailing: SelectionTick(checked: !settings.deepSeekFlashOptIn),
+                onTap: () => unawaited(controller.setDeepSeekFlashOptIn(false)),
+              ),
+              SettingsTile(
+                key: const ValueKey('tavern-channel-deepseek-flash'),
+                title: 'DeepSeek V4.1 Flash（云端）',
+                subtitle: '显式选择后才使用 DeepSeek API Key 发往云端',
+                trailing: SelectionTick(checked: settings.deepSeekFlashOptIn),
+                onTap: () => unawaited(controller.setDeepSeekFlashOptIn(true)),
+              ),
+            ],
+          ),
+        ],
+      );
+    }
     final active = settings.activeChannel;
     Widget row({
       required String id,

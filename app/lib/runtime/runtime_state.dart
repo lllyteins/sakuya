@@ -4,11 +4,22 @@ import 'dart:collection';
 import 'package:flutter/services.dart' show MissingPluginException, PlatformException;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../desktop/platform.dart';
 import '../l10n/l10n.dart';
+import '../state/android_features.dart';
 import '../state/settings_state.dart';
 import '../state/read_list_epoch.dart';
 import 'background_protection.dart';
+import 'local_footprint.dart';
 import 'runtime_bridge.dart';
+
+/// True on iOS builds that run standalone without a local legacy DSH runtime.
+final standaloneIosProvider = Provider<bool>((ref) {
+  if (isDesktop) return false;
+  if (ref.watch(operatingSystemProvider) != 'ios') return false;
+  final runtime = ref.watch(localRuntimeProvider);
+  return !runtime.available || runtime.status.runtimeMissing;
+});
 
 final runtimeBridgeProvider = Provider<RuntimeBridge>((ref) => RuntimeBridge());
 

@@ -9,6 +9,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../l10n/l10n.dart';
+import '../../runtime/runtime_state.dart';
 import '../../state/app_mode_state.dart';
 import '../../state/attachments.dart' show formatBytes;
 import '../../state/settings_state.dart';
@@ -89,14 +90,15 @@ List<Widget> tavernSettingsGroups(BuildContext context, WidgetRef ref) {
       ),
     ],
   );
+  final standaloneIos = ref.watch(standaloneIosProvider);
   final model = SettingsSection(
     key: const ValueKey('tavern-connection'),
     title: l10n.tavernSettingsConnection,
     children: [
       ...tavernModelRows(context, ref, keyPrefix: 'tavern'),
-      const TavernAuxiliaryTile(),
+      if (!standaloneIos) const TavernAuxiliaryTile(),
       // An added channel's key is on that channel.
-      if (settings.activeChannel == null)
+      if (standaloneIos || settings.activeChannel == null)
         SettingsTile(
           key: const ValueKey('tavern-key'),
           icon: hasKey ? AppIcons.apiKey : AppIcons.noApiKey,

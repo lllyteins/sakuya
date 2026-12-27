@@ -40,6 +40,7 @@ export 'account_api.dart';
 /// or this computer's DSH via [HostRef.thisComputer] on desktop): the local
 /// browser must reach `/oauth/callback`, and remote Hosts stay isolated.
 final accountApiProvider = Provider<AccountApi?>((ref) {
+  if (ref.watch(standaloneIosProvider)) return null;
   if (ref.watch(defaultHostProvider).isThisComputer) {
     final client = ref.watch(
       remoteConnectionProvider(HostRef.thisComputer).select((async) {
@@ -98,6 +99,9 @@ final accountBrowserProvider = Provider<AccountBrowser>((ref) => const SystemAcc
 /// Starts the local engine when it is installed but stopped (onboarding can
 /// reach the sign-in step on a relaunch before anything started it).
 final accountEngineStarterProvider = Provider<Future<void> Function()>((ref) {
+  if (ref.watch(standaloneIosProvider)) {
+    return () async {};
+  }
   if (ref.watch(defaultHostProvider).isThisComputer) {
     return () async {
       final link = ref.read(hostLinkProvider(HostRef.thisComputer));
@@ -381,6 +385,14 @@ class AccountController extends Notifier<AccountState> {
   /// Starts (or rejoins) a browser sign-in and resolves when it ends. The
   /// authorization page opens with Platform's `theme` matching [brightness].
   Future<SignInResult> signIn({Brightness? brightness}) {
+    if (ref.read(standaloneIosProvider)) {
+      _set(state.copyWith(
+        phase: AccountPhase.unsupported,
+        failure: const SignInFailure(SignInFailureKind.noRuntime),
+        clearAttempt: true,
+      ));
+      return Future.value(SignInResult.failed);
+    }
     if (state.signedIn) return Future.value(SignInResult.success);
     if (state.phase == AccountPhase.unsupported) return Future.value(SignInResult.failed);
     if (brightness != null) _theme = brightness;

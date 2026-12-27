@@ -1,14 +1,20 @@
 import Foundation
 import Network
+#if canImport(GemmaRuntime)
+import GemmaRuntime
+#endif
 
 /// In-process 127.0.0.1 OpenAI (`/v1/chat/completions`) and Anthropic (`/anthropic/v1/messages`)
-/// streaming & non-streaming loopback gateway backed by `MlxSlotManager`, with static
-/// system-prefix PromptCache tracking and 3x 6-gram repetition loop cutoff.
+/// streaming & non-streaming loopback gateway backed by `MlxSlotManager` + `GemmaRuntime`
+/// (Issue #11 R5 §5 & §6).
 final class MlxLoopbackServer {
   static let shared = MlxLoopbackServer()
 
-  /// Capability flag exposed via `dsh/mlx` getStatus. True whenever this binary links
-  /// `MLX` + `MLXLLM` + `MLXLMCommon`.
+  static let maxHeaderBytes = 65_536
+  static let maxBodyBytes = 4 * 1024 * 1024
+  static let maxKeepaliveComments = 30
+  static let keepaliveIntervalSeconds: UInt64 = 20
+
   static var inferenceWired: Bool { MlxSlotManager.inferenceSupported }
 
   private let listenerQueue = DispatchQueue(label: "app.familypocket.mlx.loopback.net")
@@ -17,9 +23,6 @@ final class MlxLoopbackServer {
   private var listener: NWListener?
   private(set) var port: Int = 0
   let authToken: String = UUID().uuidString.replacingOccurrences(of: "-", with: "")
-
-  /// Hash of the last static system prefix kept warm in PromptCache.
-  private var cachedPrefixHash: Int = 0
 
   func startIfNeeded() -> (port: Int, token: String) {
     startLock.lock()
@@ -119,16 +122,6 @@ final class MlxLoopbackServer {
     return true
   }
 
-  /// Returns true if the static system prompt prefix matches the cached prefix.
-  func recordPrefixCacheHit(systemPrompt: String) -> Bool {
-    stateLock.lock()
-    defer { stateLock.unlock() }
-    let h = systemPrompt.hashValue
-    let hit = (h == cachedPrefixHash && h != 0)
-    cachedPrefixHash = h
-    return hit
-  }
-
   private func handleConnection(_ conn: NWConnection) {
     conn.start(queue: listenerQueue)
     receiveFullRequest(conn, buffer: Data())
@@ -139,110 +132,193 @@ final class MlxLoopbackServer {
       guard let self else { conn.cancel(); return }
       var acc = buffer
       if let data, !data.isEmpty { acc.append(data) }
-      if let sep = acc.range(of: Data("\r\n\r\n".utf8)) {
-        let headerStr = String(data: acc[..<sep.lowerBound], encoding: .utf8) ?? ""
-        let expectedLen = Self.parseContentLength(headerStr)
-        let bodyBytes = acc.count - sep.upperBound
-        if bodyBytes >= expectedLen || isComplete {
-          if let raw = String(data: acc, encoding: .utf8) {
-            self.routeRequest(raw, on: conn)
-          } else {
-            conn.cancel()
-          }
+
+      let sepData = Data("\r\n\r\n".utf8)
+      if let sep = acc.range(of: sepData) {
+        let headerBytes = acc[..<sep.lowerBound]
+        if headerBytes.count > Self.maxHeaderBytes {
+          self.sendControlledError(conn, status: "431 Request Header Fields Too Large", code: "context_too_long", message: "请求头过长。")
           return
         }
-      }
-      if isComplete || error != nil || acc.count > 4 * 1024 * 1024 {
-        if let raw = String(data: acc, encoding: .utf8), !raw.isEmpty {
-          self.routeRequest(raw, on: conn)
-        } else {
-          conn.cancel()
+        guard let headerStr = String(data: headerBytes, encoding: .utf8) else {
+          self.sendControlledError(conn, status: "400 Bad Request", code: "generation_failed", message: "无效请求头。")
+          return
         }
-        return
+        let framing = Self.parseFraming(headerStr)
+        switch framing {
+        case .invalid(let msg):
+          self.sendControlledError(conn, status: "400 Bad Request", code: "generation_failed", message: msg)
+          return
+        case .tooLarge:
+          self.sendControlledError(conn, status: "413 Payload Too Large", code: "context_too_long", message: "请求体超过 4 MiB 上限。")
+          return
+        case .valid(let expectedLen):
+          let bodyStart = sep.upperBound
+          let availableBody = acc.count - bodyStart
+          if availableBody > Self.maxBodyBytes {
+            self.sendControlledError(conn, status: "413 Payload Too Large", code: "context_too_long", message: "请求体超过 4 MiB 上限。")
+            return
+          }
+          if availableBody >= expectedLen {
+            let bodyData = Data(acc[bodyStart..<(bodyStart + expectedLen)])
+            self.routeRequest(headerStr: headerStr, bodyData: bodyData, on: conn)
+            return
+          }
+          if isComplete || error != nil {
+            self.sendControlledError(conn, status: "400 Bad Request", code: "incomplete", message: "请求体不完整。")
+            return
+          }
+        }
+      } else {
+        if acc.count > Self.maxHeaderBytes {
+          self.sendControlledError(conn, status: "431 Request Header Fields Too Large", code: "context_too_long", message: "请求头过长。")
+          return
+        }
+        if isComplete || error != nil {
+          conn.cancel()
+          return
+        }
       }
       self.receiveFullRequest(conn, buffer: acc)
     }
   }
 
-  private static func parseContentLength(_ headers: String) -> Int {
-    for line in headers.components(separatedBy: "\r\n") {
-      let lower = line.lowercased()
-      if lower.hasPrefix("content-length:") {
-        return Int(lower.dropFirst("content-length:".count).trimmingCharacters(in: .whitespaces)) ?? 0
-      }
-    }
-    return 0
+  private enum FramingResult {
+    case valid(Int)
+    case tooLarge
+    case invalid(String)
   }
 
-  private func routeRequest(_ raw: String, on conn: NWConnection) {
-    let parts = raw.components(separatedBy: "\r\n\r\n")
-    let headerLines = (parts.first ?? "").components(separatedBy: "\r\n")
+  /// Strict HTTP framing parser: rejects Transfer-Encoding, duplicate/conflicting Content-Length,
+  /// non-numeric/negative Content-Length, and payloads > 4 MiB.
+  private static func parseFraming(_ headerStr: String) -> FramingResult {
+    var contentLength: Int?
+    for line in headerStr.components(separatedBy: "\r\n").dropFirst() {
+      guard let colon = line.firstIndex(of: ":") else { continue }
+      let name = line[..<colon].trimmingCharacters(in: .whitespaces).lowercased()
+      let val = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
+      if name == "transfer-encoding" {
+        return .invalid("不支持分块传输编码。")
+      }
+      if name == "content-length" {
+        if contentLength != nil {
+          return .invalid("重复的 Content-Length。")
+        }
+        guard !val.isEmpty, val.allSatisfy({ $0.isASCII && $0.isNumber }), let n = Int(val), n >= 0 else {
+          return .invalid("无效的 Content-Length。")
+        }
+        if n > maxBodyBytes {
+          return .tooLarge
+        }
+        contentLength = n
+      }
+    }
+    return .valid(contentLength ?? 0)
+  }
+
+  private static func parseSessionHeader(_ headerLines: [String]) -> String? {
+    var found: [String] = []
+    for line in headerLines.dropFirst() {
+      guard let colon = line.firstIndex(of: ":") else { continue }
+      let name = line[..<colon].trimmingCharacters(in: .whitespaces).lowercased()
+      if name == "x-fp-session" {
+        found.append(line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces))
+      }
+    }
+    guard found.count == 1 else { return nil }
+    let raw = found[0]
+    guard raw.count >= 8 && raw.count <= 64 else { return nil }
+    let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "_-"))
+    guard raw.unicodeScalars.allSatisfy({ allowed.contains($0) }) else { return nil }
+    return raw
+  }
+
+  private func routeRequest(headerStr: String, bodyData: Data, on conn: NWConnection) {
+    let headerLines = headerStr.components(separatedBy: "\r\n")
     let reqLine = headerLines.first ?? ""
-    let authorized = headerLines.contains { line in
-      let lower = line.lowercased()
-      return (lower.hasPrefix("authorization: bearer ") && line.hasSuffix(authToken))
-        || (lower.hasPrefix("x-api-key: ") && line.hasSuffix(authToken))
+    let reqParts = reqLine.split(separator: " ")
+    guard reqParts.count >= 2, reqParts[0] == "POST" else {
+      sendControlledError(conn, status: "405 Method Not Allowed", code: "generation_failed", message: "仅支持 POST。")
+      return
+    }
+    let path = String(reqParts[1])
+
+    let authorized = headerLines.dropFirst().contains { line in
+      guard let colon = line.firstIndex(of: ":") else { return false }
+      let name = line[..<colon].trimmingCharacters(in: .whitespaces).lowercased()
+      let val = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
+      if name == "authorization" && val == "Bearer \(authToken)" { return true }
+      if name == "x-api-key" && val == authToken { return true }
+      return false
     }
     guard authorized else {
-      sendResponse(conn, status: "401 Unauthorized", contentType: "application/json", body: "{\"error\":\"unauthorized\"}")
+      sendControlledError(conn, status: "401 Unauthorized", code: "generation_failed", message: "未授权的回环请求。")
       return
     }
 
-    let isOpenAI = reqLine.contains("/v1/chat/completions")
-    let isAnthropic = reqLine.contains("/anthropic/v1/messages")
+    let isOpenAI = path == "/v1/chat/completions"
+    let isAnthropic = path == "/anthropic/v1/messages"
     guard isOpenAI || isAnthropic else {
-      sendResponse(conn, status: "404 Not Found", contentType: "application/json", body: "{\"error\":\"not_found\"}")
+      sendControlledError(conn, status: "404 Not Found", code: "generation_failed", message: "未找到回环路由。")
       return
     }
 
-    guard Self.inferenceWired else {
-      sendResponse(
-        conn,
-        status: "503 Service Unavailable",
-        contentType: "application/json",
-        body: "{\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"on-device MLX inference is not wired in this build\"}}"
-      )
+    guard let json = (try? JSONSerialization.jsonObject(with: bodyData)) as? [String: Any] else {
+      sendControlledError(conn, status: "400 Bad Request", code: "generation_failed", message: "请求体不是有效 JSON。")
       return
     }
 
-    guard MlxSlotManager.shared.isGpuExecutionAllowed else {
-      sendResponse(
-        conn,
-        status: "503 Service Unavailable",
-        contentType: "application/json",
-        body: "{\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"on-device GPU is paused in background\"}}"
-      )
+    guard let modelName = json["model"] as? String, modelName == BrainSlot.gemma4_e2b.rawValue else {
+      sendControlledError(conn, status: "400 Bad Request", code: "generation_failed", message: "模型与当前本地槽位不匹配。")
       return
     }
 
-    guard MlxSlotManager.shared.hasLoadedModel else {
-      sendResponse(
-        conn,
-        status: "503 Service Unavailable",
-        contentType: "application/json",
-        body: "{\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"no on-device MLX model is loaded\"}}"
-      )
-      return
-    }
-
-    let bodyStr = parts.count > 1 ? parts.dropFirst().joined(separator: "\r\n\r\n") : "{}"
-    let json = (try? JSONSerialization.jsonObject(with: Data(bodyStr.utf8))) as? [String: Any] ?? [:]
-
-    let modelName = (json["model"] as? String) ?? MlxSlotManager.shared.activeSlot.rawValue
     let streamRequested = (json["stream"] as? Bool) ?? false
     let temperature = (json["temperature"] as? Double) ?? 0.7
-    let defaultMaxTokens = isOpenAI ? 600 : 300
+    let defaultMaxTokens = isOpenAI ? 768 : 768
     let maxTokens = (json["max_tokens"] as? Int) ?? defaultMaxTokens
 
-    let systemPrompt = Self.extractSystemPrompt(from: json)
-    _ = recordPrefixCacheHit(systemPrompt: systemPrompt)
-    let normalizedMessages = Self.normalizeMessages(from: json, systemPrompt: systemPrompt, isAnthropic: isAnthropic)
-    let normalizedTools = Self.normalizeTools(from: json, isAnthropic: isAnthropic)
+    #if canImport(GemmaRuntime)
+    guard let parsed = Self.buildGemmaRequest(from: json, isAnthropic: isAnthropic) else {
+      sendControlledError(conn, status: "400 Bad Request", code: "generation_failed", message: "消息或工具格式无效。")
+      return
+    }
+
+    // Acquire unique execution lease BEFORE sending SSE headers!
+    let leaseResult = MlxSlotManager.shared.acquireGenerationLease(expectedModel: modelName)
+    let lease: UUID
+    switch leaseResult {
+    case .success(let id):
+      lease = id
+    case .failure(let err):
+      sendControlledError(conn, status: "503 Service Unavailable", code: err.controlledCode, message: err.localizedDescription)
+      return
+    }
+
+    // Session tag: only for text-only conversations ending with a user message.
+    let rawSession = Self.parseSessionHeader(headerLines)
+    let sessionID: String?
+    if let rawSession, !parsed.hasMedia, parsed.messages.last?.role == .user {
+      sessionID = (isAnthropic ? "assistant:" : "tavern:") + rawSession
+    } else {
+      sessionID = nil
+    }
 
     let messageId = "msg_\(UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(16))"
 
     let genTask = Task.detached(priority: .userInitiated) { [weak self] in
-      guard let self else { conn.cancel(); return }
+      guard let self else {
+        MlxSlotManager.shared.releaseGenerationLease(lease)
+        conn.cancel()
+        return
+      }
+      defer {
+        MlxSlotManager.shared.releaseGenerationLease(lease)
+      }
+
+      var hasSentFirstDelta = false
+      var keepaliveTask: Task<Void, Never>?
+
       if streamRequested {
         self.sendSseHeaders(on: conn)
         if isAnthropic {
@@ -264,16 +340,28 @@ final class MlxLoopbackServer {
             "content_block": ["type": "text", "text": ""],
           ])
         }
+        // Send SSE keepalive comments every 20s (max 30) during prefill.
+        keepaliveTask = Task.detached {
+          for _ in 0..<Self.maxKeepaliveComments {
+            try? await Task.sleep(nanoseconds: Self.keepaliveIntervalSeconds * 1_000_000_000)
+            if Task.isCancelled || hasSentFirstDelta { break }
+            self.sendRaw(on: conn, text: ": keepalive\n\n", closeAfter: false)
+          }
+        }
       }
 
       do {
         let result = try await MlxSlotManager.shared.generateChat(
-          messages: normalizedMessages,
-          tools: normalizedTools,
+          lease: lease,
+          messages: parsed.messages,
+          tools: parsed.tools,
           maxTokens: maxTokens,
-          temperature: temperature
+          temperature: temperature,
+          sessionID: sessionID
         ) { piece in
-          guard streamRequested else { return }
+          hasSentFirstDelta = true
+          keepaliveTask?.cancel()
+          guard streamRequested, !piece.isEmpty else { return }
           if isAnthropic {
             self.sendSseEvent(on: conn, event: "content_block_delta", payload: [
               "type": "content_block_delta",
@@ -281,9 +369,10 @@ final class MlxLoopbackServer {
               "delta": ["type": "text_delta", "text": piece],
             ])
           } else {
-            self.sendOpenAISseChunk(on: conn, id: messageId, model: modelName, delta: ["content": piece], finishReason: nil)
+            self.sendOpenAISseChunk(on: conn, id: messageId, model: modelName, delta: ["content": piece], finishReason: nil, usage: nil)
           }
         }
+        keepaliveTask?.cancel()
 
         if streamRequested {
           if isAnthropic {
@@ -313,16 +402,37 @@ final class MlxLoopbackServer {
                 "index": blockIndex,
               ])
             }
-            let stopReason = result.toolCalls.isEmpty ? "end_turn" : "tool_use"
+            let stopReason = result.toolCalls.isEmpty
+              ? (result.finishReason == "length" ? "max_tokens" : "end_turn")
+              : "tool_use"
             self.sendSseEvent(on: conn, event: "message_delta", payload: [
               "type": "message_delta",
               "delta": ["stop_reason": stopReason, "stop_sequence": NSNull()],
-              "usage": ["output_tokens": 0],
+              "usage": [
+                "input_tokens": result.inputTokens,
+                "cache_read_input_tokens": result.cachedTokens,
+                "output_tokens": result.outputTokens,
+              ],
             ])
             self.sendSseEvent(on: conn, event: "message_stop", payload: ["type": "message_stop"])
             conn.send(content: Data(), contentContext: .finalMessage, isComplete: true, completion: .contentProcessed { _ in conn.cancel() })
           } else {
-            self.sendOpenAISseChunk(on: conn, id: messageId, model: modelName, delta: [:], finishReason: result.finishReason)
+            let openAiReason = result.toolCalls.isEmpty
+              ? (result.finishReason == "length" ? "length" : "stop")
+              : "tool_calls"
+            self.sendOpenAISseChunk(
+              on: conn,
+              id: messageId,
+              model: modelName,
+              delta: [:],
+              finishReason: openAiReason,
+              usage: [
+                "prompt_tokens": result.inputTokens,
+                "completion_tokens": result.outputTokens,
+                "total_tokens": result.inputTokens + result.outputTokens,
+                "prompt_tokens_details": ["cached_tokens": result.cachedTokens],
+              ]
+            )
             self.sendRaw(on: conn, text: "data: [DONE]\n\n", closeAfter: true)
           }
         } else {
@@ -339,17 +449,27 @@ final class MlxLoopbackServer {
                 "input": tc["arguments"] ?? [:],
               ])
             }
+            let stopReason = result.toolCalls.isEmpty
+              ? (result.finishReason == "length" ? "max_tokens" : "end_turn")
+              : "tool_use"
             let payload: [String: Any] = [
               "id": messageId,
               "type": "message",
               "role": "assistant",
               "model": modelName,
               "content": contentBlocks,
-              "stop_reason": result.toolCalls.isEmpty ? "end_turn" : "tool_use",
-              "usage": ["input_tokens": 0, "output_tokens": 0],
+              "stop_reason": stopReason,
+              "usage": [
+                "input_tokens": result.inputTokens,
+                "cache_read_input_tokens": result.cachedTokens,
+                "output_tokens": result.outputTokens,
+              ],
             ]
             self.sendJsonResponse(conn, status: "200 OK", payload: payload)
           } else {
+            let openAiReason = result.toolCalls.isEmpty
+              ? (result.finishReason == "length" ? "length" : "stop")
+              : "tool_calls"
             let payload: [String: Any] = [
               "id": messageId,
               "object": "chat.completion",
@@ -357,26 +477,38 @@ final class MlxLoopbackServer {
               "choices": [[
                 "index": 0,
                 "message": ["role": "assistant", "content": result.text],
-                "finish_reason": result.finishReason,
+                "finish_reason": openAiReason,
               ]],
+              "usage": [
+                "prompt_tokens": result.inputTokens,
+                "completion_tokens": result.outputTokens,
+                "total_tokens": result.inputTokens + result.outputTokens,
+              ],
             ]
             self.sendJsonResponse(conn, status: "200 OK", payload: payload)
           }
         }
-      } catch {
+      } catch let err as MlxGenerationError {
+        keepaliveTask?.cancel()
         if streamRequested {
-          if isAnthropic {
-            self.sendSseEvent(on: conn, event: "error", payload: [
-              "type": "error",
-              "error": ["type": "api_error", "message": error.localizedDescription],
-            ])
-          }
-          conn.cancel()
-        } else {
-          self.sendJsonResponse(conn, status: "503 Service Unavailable", payload: [
+          self.sendSseEvent(on: conn, event: "error", payload: [
             "type": "error",
-            "error": ["type": "overloaded_error", "message": error.localizedDescription],
+            "error": ["type": "overloaded_error", "code": err.controlledCode, "message": err.localizedDescription],
           ])
+          conn.send(content: Data(), contentContext: .finalMessage, isComplete: true, completion: .contentProcessed { _ in conn.cancel() })
+        } else {
+          self.sendControlledError(conn, status: "503 Service Unavailable", code: err.controlledCode, message: err.localizedDescription)
+        }
+      } catch {
+        keepaliveTask?.cancel()
+        if streamRequested {
+          self.sendSseEvent(on: conn, event: "error", payload: [
+            "type": "error",
+            "error": ["type": "api_error", "code": "generation_failed", "message": "本机生成失败。"],
+          ])
+          conn.send(content: Data(), contentContext: .finalMessage, isComplete: true, completion: .contentProcessed { _ in conn.cancel() })
+        } else {
+          self.sendControlledError(conn, status: "503 Service Unavailable", code: "generation_failed", message: "本机生成失败。")
         }
       }
     }
@@ -385,113 +517,164 @@ final class MlxLoopbackServer {
     conn.stateUpdateHandler = { state in
       switch state {
       case .cancelled, .failed:
-        genTask.cancel()
+        MlxSlotManager.shared.cancelInFlight()
       default:
         break
       }
     }
+    #else
+    sendControlledError(conn, status: "503 Service Unavailable", code: "generation_failed", message: "本构建未接入 GemmaRuntime。")
+    #endif
   }
 
-  private static func extractSystemPrompt(from json: [String: Any]) -> String {
-    if let s = json["system"] as? String { return s }
-    if let arr = json["system"] as? [[String: Any]] {
-      return arr.compactMap { $0["text"] as? String }.joined(separator: "\n")
-    }
-    return ""
-  }
-
-  private static func normalizeMessages(
+  #if canImport(GemmaRuntime)
+  private static func buildGemmaRequest(
     from json: [String: Any],
-    systemPrompt: String,
     isAnthropic: Bool
-  ) -> [[String: any Sendable]] {
-    var out: [[String: any Sendable]] = []
-    if !systemPrompt.isEmpty {
-      out.append(["role": "system", "content": systemPrompt])
-    }
-    let rawMessages = (json["messages"] as? [[String: Any]]) ?? []
-    for msg in rawMessages {
-      let role = (msg["role"] as? String) ?? "user"
-      if let text = msg["content"] as? String {
-        out.append(["role": role, "content": text])
-      } else if let blocks = msg["content"] as? [[String: Any]] {
-        var textParts: [String] = []
-        for b in blocks {
-          let bType = (b["type"] as? String) ?? ""
-          if bType == "text", let t = b["text"] as? String {
-            textParts.append(t)
-          } else if bType == "tool_result" {
-            let contentStr: String
-            if let s = b["content"] as? String {
-              contentStr = s
-            } else if let sub = b["content"] as? [[String: Any]] {
-              contentStr = sub.compactMap { $0["text"] as? String }.joined(separator: "\n")
-            } else {
-              contentStr = ""
-            }
-            out.append(["role": "tool", "content": contentStr])
-          } else if bType == "tool_use", let name = b["name"] as? String {
-            let inputData = (try? JSONSerialization.data(withJSONObject: b["input"] ?? [:])) ?? Data("{}".utf8)
-            let inputStr = String(data: inputData, encoding: .utf8) ?? "{}"
-            textParts.append("[tool_call:\(name) \(inputStr)]")
-          }
-        }
-        if !textParts.isEmpty {
-          out.append(["role": role, "content": textParts.joined(separator: "\n")])
-        }
+  ) -> (messages: [GemmaMessage], tools: [GemmaTool], hasMedia: Bool)? {
+    var systemParts: [String] = []
+    if let s = json["system"] as? String, !s.isEmpty {
+      systemParts.append(s)
+    } else if let arr = json["system"] as? [[String: Any]] {
+      for item in arr {
+        if let t = item["text"] as? String, !t.isEmpty { systemParts.append(t) }
       }
     }
-    if out.isEmpty {
-      out.append(["role": "user", "content": ""])
-    }
-    _ = isAnthropic
-    return out
-  }
 
-  private static func normalizeTools(
-    from json: [String: Any],
-    isAnthropic: Bool
-  ) -> [[String: any Sendable]]? {
-    guard let rawTools = json["tools"] as? [[String: Any]], !rawTools.isEmpty else {
+    guard let rawMessages = json["messages"] as? [[String: Any]], !rawMessages.isEmpty else {
       return nil
     }
-    var specs: [[String: any Sendable]] = []
-    for t in rawTools {
-      if isAnthropic {
-        guard let name = t["name"] as? String, !name.isEmpty else { continue }
-        let desc = (t["description"] as? String) ?? ""
-        let params = toSendableMap((t["input_schema"] as? [String: Any]) ?? ["type": "object", "properties": [:]])
-        specs.append([
-          "type": "function",
-          "function": [
-            "name": name,
-            "description": desc,
-            "parameters": params,
-          ] as [String: any Sendable],
-        ])
-      } else {
-        specs.append(toSendableMap(t))
+
+    var bodyMessages: [GemmaMessage] = []
+    var hasMedia = false
+    var toolNameByCallId: [String: String] = [:]
+
+    for msg in rawMessages {
+      guard let rawRole = msg["role"] as? String else { return nil }
+      if rawRole == "system" || rawRole == "developer" {
+        if let t = msg["content"] as? String, !t.isEmpty { systemParts.append(t) }
+        continue
+      }
+
+      if rawRole == "tool" {
+        let callId = (msg["tool_call_id"] as? String) ?? ""
+        let name = (msg["name"] as? String) ?? toolNameByCallId[callId] ?? ""
+        let contentStr = (msg["content"] as? String) ?? "{}"
+        bodyMessages.append(GemmaMessage(toolResponseID: callId, name: name, responseJSON: contentStr))
+        continue
+      }
+
+      let role: GemmaRole
+      switch rawRole {
+      case "user": role = .user
+      case "assistant": role = .assistant
+      default: return nil
+      }
+
+      var parts: [GemmaPart] = []
+      var toolCalls: [GemmaToolCall] = []
+
+      if let text = msg["content"] as? String {
+        parts.append(.text(text))
+      } else if let blocks = msg["content"] as? [[String: Any]] {
+        var toolResultsInUser: [GemmaMessage] = []
+        for b in blocks {
+          guard let bType = b["type"] as? String else { return nil }
+          switch bType {
+          case "text":
+            if let t = b["text"] as? String { parts.append(.text(t)) }
+          case "image":
+            guard let src = b["source"] as? [String: Any],
+                  (src["type"] as? String) == "base64",
+                  let mime = src["media_type"] as? String,
+                  let b64 = src["data"] as? String,
+                  let decoded = Data(base64Encoded: b64) else { return nil }
+            hasMedia = true
+            parts.append(.image(decoded, mimeType: mime))
+          case "audio":
+            guard let src = b["source"] as? [String: Any],
+                  (src["type"] as? String) == "base64",
+                  let mime = src["media_type"] as? String,
+                  let b64 = src["data"] as? String,
+                  let decoded = Data(base64Encoded: b64) else { return nil }
+            hasMedia = true
+            parts.append(.audio(decoded, mimeType: mime))
+          case "tool_use":
+            guard let cid = b["id"] as? String, let name = b["name"] as? String else { return nil }
+            let inputObj = b["input"] ?? [:]
+            let argsData = (try? JSONSerialization.data(withJSONObject: inputObj)) ?? Data("{}".utf8)
+            let argsStr = String(data: argsData, encoding: .utf8) ?? "{}"
+            toolNameByCallId[cid] = name
+            toolCalls.append(GemmaToolCall(id: cid, name: name, argumentsJSON: argsStr))
+          case "tool_result":
+            guard let cid = b["tool_use_id"] as? String else { return nil }
+            let name = toolNameByCallId[cid] ?? ""
+            let contentStr = (b["content"] as? String) ?? "{}"
+            toolResultsInUser.append(GemmaMessage(toolResponseID: cid, name: name, responseJSON: contentStr))
+          default:
+            return nil
+          }
+        }
+        if !toolResultsInUser.isEmpty {
+          bodyMessages.append(contentsOf: toolResultsInUser)
+          if parts.isEmpty && toolCalls.isEmpty { continue }
+        }
+      }
+
+      if let openAiCalls = msg["tool_calls"] as? [[String: Any]] {
+        for c in openAiCalls {
+          guard let cid = c["id"] as? String,
+                let fn = c["function"] as? [String: Any],
+                let name = fn["name"] as? String else { return nil }
+          let argsStr = (fn["arguments"] as? String) ?? "{}"
+          toolNameByCallId[cid] = name
+          toolCalls.append(GemmaToolCall(id: cid, name: name, argumentsJSON: argsStr))
+        }
+      }
+
+      bodyMessages.append(GemmaMessage(role: role, parts: parts, toolCalls: toolCalls))
+    }
+
+    var finalMessages: [GemmaMessage] = []
+    if !systemParts.isEmpty {
+      finalMessages.append(GemmaMessage(role: .system, text: systemParts.joined(separator: "\n")))
+    }
+    finalMessages.append(contentsOf: bodyMessages)
+    guard !finalMessages.isEmpty else { return nil }
+
+    var tools: [GemmaTool] = []
+    if let rawTools = json["tools"] as? [[String: Any]] {
+      for t in rawTools {
+        if isAnthropic {
+          guard let name = t["name"] as? String, !name.isEmpty else { return nil }
+          let desc = (t["description"] as? String) ?? ""
+          let schema = t["input_schema"] ?? ["type": "object", "properties": [:]]
+          let schemaData = (try? JSONSerialization.data(withJSONObject: schema)) ?? Data("{}".utf8)
+          tools.append(GemmaTool(name: name, description: desc, parametersJSON: String(data: schemaData, encoding: .utf8) ?? "{}"))
+        } else if let fn = t["function"] as? [String: Any], let name = fn["name"] as? String, !name.isEmpty {
+          let desc = (fn["description"] as? String) ?? ""
+          let schema = fn["parameters"] ?? ["type": "object", "properties": [:]]
+          let schemaData = (try? JSONSerialization.data(withJSONObject: schema)) ?? Data("{}".utf8)
+          tools.append(GemmaTool(name: name, description: desc, parametersJSON: String(data: schemaData, encoding: .utf8) ?? "{}"))
+        } else {
+          return nil
+        }
       }
     }
-    return specs.isEmpty ? nil : specs
+    return (finalMessages, tools, hasMedia)
   }
+  #endif
 
-  private static func toSendableValue(_ value: Any) -> any Sendable {
-    if let s = value as? String { return s }
-    if let b = value as? Bool { return b }
-    if let i = value as? Int { return i }
-    if let d = value as? Double { return d }
-    if let arr = value as? [Any] { return arr.map { toSendableValue($0) } }
-    if let dict = value as? [String: Any] { return toSendableMap(dict) }
-    return String(describing: value)
-  }
-
-  private static func toSendableMap(_ dict: [String: Any]) -> [String: any Sendable] {
-    var out: [String: any Sendable] = [:]
-    for (k, v) in dict {
-      out[k] = toSendableValue(v)
-    }
-    return out
+  private func sendControlledError(_ conn: NWConnection, status: String, code: String, message: String) {
+    let payload: [String: Any] = [
+      "type": "error",
+      "error": [
+        "type": "overloaded_error",
+        "code": code,
+        "message": message,
+      ],
+    ]
+    sendJsonResponse(conn, status: status, payload: payload)
   }
 
   private func sendSseHeaders(on conn: NWConnection) {
@@ -511,10 +694,11 @@ final class MlxLoopbackServer {
     id: String,
     model: String,
     delta: [String: Any],
-    finishReason: String?
+    finishReason: String?,
+    usage: [String: Any]?
   ) {
     let wireReason: Any = finishReason.map { $0 as Any } ?? NSNull()
-    let payload: [String: Any] = [
+    var payload: [String: Any] = [
       "id": id,
       "object": "chat.completion.chunk",
       "model": model,
@@ -524,6 +708,9 @@ final class MlxLoopbackServer {
         "finish_reason": wireReason,
       ]],
     ]
+    if let usage {
+      payload["usage"] = usage
+    }
     guard let data = try? JSONSerialization.data(withJSONObject: payload),
           let str = String(data: data, encoding: .utf8) else { return }
     conn.send(content: Data("data: \(str)\n\n".utf8), completion: .idempotent)

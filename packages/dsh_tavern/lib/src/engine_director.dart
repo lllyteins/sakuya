@@ -1,14 +1,51 @@
 part of 'engine.dart';
 
-TavernModelConfig _auxiliaryModelConfig(TavernModelConfig config) =>
-    config.auxiliary ??
-    TavernModelConfig(
-      apiKey: config.apiKey,
-      baseUrl: config.baseUrl,
-      model: config.deepseek ? 'deepseek-flash' : config.model,
-      deepseek: config.deepseek,
-      headers: config.headers,
+bool _isAuxiliaryAllowed(TavernModelConfig config) {
+  if (config.isLocalGemma) return false;
+  if (!config.allowCloudAuxiliary) return false;
+  if (config.deferAuxiliary && config.auxiliary == null) return false;
+  return true;
+}
+
+TavernModelConfig _auxiliaryModelConfig(TavernModelConfig config) {
+  final base = config.auxiliary;
+  if (base != null) {
+    final allowCloud = config.allowCloudAuxiliary && base.allowCloudAuxiliary;
+    final defer = config.deferAuxiliary || base.deferAuxiliary;
+    final directorEp = base.directorEndpoint ?? config.directorEndpoint;
+    if (base.auxiliaryRequest &&
+        base.allowCloudAuxiliary == allowCloud &&
+        base.deferAuxiliary == defer &&
+        base.directorEndpoint == directorEp) {
+      return base;
+    }
+    return TavernModelConfig(
+      apiKey: base.apiKey,
+      baseUrl: base.baseUrl,
+      model: base.model,
+      deepseek: base.deepseek,
+      thinking: base.thinking,
+      headers: base.headers,
+      isLocalGemma: base.isLocalGemma,
+      auxiliaryRequest: true,
+      allowCloudAuxiliary: allowCloud,
+      deferAuxiliary: defer,
+      directorEndpoint: directorEp,
     );
+  }
+  return TavernModelConfig(
+    apiKey: config.apiKey,
+    baseUrl: config.directorEndpoint ?? config.baseUrl,
+    model: config.deepseek ? 'deepseek-flash' : config.model,
+    deepseek: config.deepseek,
+    headers: config.headers,
+    isLocalGemma: config.isLocalGemma,
+    auxiliaryRequest: true,
+    allowCloudAuxiliary: config.allowCloudAuxiliary,
+    deferAuxiliary: config.deferAuxiliary,
+    directorEndpoint: config.directorEndpoint,
+  );
+}
 
 Map<String, Object?> _directorIssue(String code, {String? id}) => {'kind': 'director', 'code': code, 'id': ?id};
 
@@ -439,8 +476,8 @@ class _DirectorCoordinator {
   bool _isAuxiliaryAuthorized(_DirectorJob job) {
     if (job.auxRevoked) return false;
     if (job.auxAuthEpoch != engine._auxiliaryAuthEpoch) return false;
-    if (job.originalConfig.deferAuxiliary && job.originalConfig.auxiliary == null) return false;
-    if (engine._config.deferAuxiliary && engine._config.auxiliary == null) return false;
+    if (!_isAuxiliaryAllowed(job.originalConfig)) return false;
+    if (!_isAuxiliaryAllowed(engine._config)) return false;
     return true;
   }
 
@@ -614,11 +651,25 @@ class _DirectorCoordinator {
     }
     job.running = true;
     changed(job.chatId);
+    if (!_isAuxiliaryAuthorized(job)) {
+      if (job.secret) {
+        _publishSecretDirector(this, job, failure: 'auxiliary_deferred');
+      } else {
+        final result = _publish(job, failure: 'auxiliary_deferred');
+        if (!job.result.isCompleted) {
+          job.result.complete(result);
+        }
+      }
+      _release(job);
+      return;
+    }
     if (job.secret) {
       try {
         await _runSecretDirector(this, job);
       } catch (error) {
-        final failure = job.cancellation.isCancelled
+        final failure = job.auxRevoked
+            ? 'auxiliary_deferred'
+            : job.cancellation.isCancelled
             ? 'cancelled:cancelled'
             : error is FormatException
             ? 'invalid_secret_output'
@@ -855,7 +906,9 @@ class _DirectorCoordinator {
         'stream_ended_before_finish',
         'invalid_completion_response',
       };
-      final failure = error is TavernModelException
+      final failure = job.auxRevoked
+          ? 'auxiliary_deferred'
+          : error is TavernModelException
           ? '${error.kind.name}:${safeDetails.contains(error.detail) ? error.detail : 'director_model_failed'}'
           : error is FormatException
           ? 'invalid_director_output'

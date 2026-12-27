@@ -214,6 +214,11 @@ extension _ScriptGenerationOperations on _ScriptCoordinator {
         thinking: config.thinking,
         headers: config.headers,
         auxiliary: config.auxiliary,
+        deferAuxiliary: config.deferAuxiliary,
+        isLocalGemma: config.isLocalGemma,
+        auxiliaryRequest: config.auxiliaryRequest,
+        allowCloudAuxiliary: config.allowCloudAuxiliary,
+        directorEndpoint: config.directorEndpoint,
       ),
       engine._clock(),
     );
@@ -492,6 +497,11 @@ extension _ScriptGenerationOperations on _ScriptCoordinator {
       thinking: config.thinking,
       headers: config.headers,
       auxiliary: config.auxiliary,
+      deferAuxiliary: config.deferAuxiliary,
+      isLocalGemma: config.isLocalGemma,
+      auxiliaryRequest: config.auxiliaryRequest,
+      allowCloudAuxiliary: config.allowCloudAuxiliary,
+      directorEndpoint: config.directorEndpoint,
     );
     try {
       record.cancellation.check();

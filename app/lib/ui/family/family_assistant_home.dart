@@ -1,10 +1,13 @@
-// Standalone-First FamilyPocket text home (Issue #11 Track A & B):
-// Works out of the box with zero DSH host, zero Live2D companion ZIP, zero NAS,
-// and zero DeepSeek API key. Provides deterministic offline "记一笔" / "查记录",
-// scope switching, honest local model readiness status, one-tap Tavern switch
-// (hidden in family simple mode), and local-first Qwen3.5-4B / optional DeepSeek chat.
+// Standalone-First FamilyPocket text home (Issue #11 R5 §1, §5, §6, §7):
+// Works out of the box with zero DSH host, zero NAS, and zero DeepSeek API key.
+// Deterministic offline "记一笔" / "查记录", scope switching, single Gemma 4 E2B
+// readiness & manual reload, one-shot revocable cloud delegation, real-time
+// weather lookup, single temporary photo/audio attachment, and crash-recoverable
+// local chat journal.
 
 import 'dart:async';
+import 'dart:convert';
+import 'dart:math';
 
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -12,10 +15,14 @@ import 'package:http/http.dart' as http;
 
 import '../../companion/companion_family_tools.dart';
 import '../../companion/companion_light.dart';
+import '../../companion/family_context_harness.dart';
+import '../../companion/family_media.dart';
 import '../../family_kb/deepseek_delegate.dart';
 import '../../family_kb/family_cloud_permissions.dart';
+import '../../family_kb/family_kb_store.dart';
 import '../../family_kb/family_model_download.dart';
 import '../../family_kb/family_providers.dart';
+import '../../family_kb/family_weather.dart';
 import '../../l10n/l10n.dart';
 import '../../mlx/mlx_channel.dart';
 import '../../mlx/mlx_models.dart';
@@ -28,6 +35,33 @@ import '../modes/mode_switch.dart' show appModePage;
 import '../settings/family_pocket_page.dart';
 import '../settings/settings_screen.dart';
 import '../theme/app_icons.dart';
+import 'family_media_sheet.dart';
+
+/// Stable system prompt per `(identity, writeScope)` so local Gemma KV prefix stays cacheable.
+String familyChatSystemPrompt({
+  required String writeScope,
+  required List<String> allowedScopes,
+}) =>
+    '你是 FamilyPocket 家庭日常助手，回答简洁直接、自然中文。\n'
+    '当前默认记事分区：$writeScope；允许访问分区：${allowedScopes.join(", ")}。\n'
+    '当用户让你记住某件事时，调用 family_kb_record；查询家庭记录时调用 family_kb_search。';
+
+class _PendingDelegation {
+  _PendingDelegation({
+    required this.identity,
+    required this.draftRevision,
+    required this.query,
+    required this.permEpoch,
+    required this.apiKey,
+  });
+
+  final FamilyIdentity identity;
+  final int draftRevision;
+  final String query;
+  final int permEpoch;
+  final String apiKey;
+  bool dispatched = false;
+}
 
 class _FeedEntry {
   const _FeedEntry({
@@ -37,7 +71,8 @@ class _FeedEntry {
     this.badge,
     this.cardId,
     this.cardScope,
-    this.delegateQuery,
+    this.delegation,
+    this.liveText,
   });
 
   final String id;
@@ -46,11 +81,23 @@ class _FeedEntry {
   final String? badge;
   final String? cardId;
   final String? cardScope;
-  final String? delegateQuery;
+  final _PendingDelegation? delegation;
+  final ValueNotifier<String>? liveText;
+}
+
+String _randomSessionUuidNoHyphens() {
+  final rng = Random.secure();
+  final bytes = List<int>.generate(16, (_) => rng.nextInt(256));
+  bytes[6] = (bytes[6] & 0x0f) | 0x40;
+  bytes[8] = (bytes[8] & 0x3f) | 0x80;
+  return bytes.map((b) => b.toRadixString(16).padLeft(2, '0')).join();
 }
 
 class FamilyAssistantHome extends ConsumerStatefulWidget {
-  const FamilyAssistantHome({super.key});
+  const FamilyAssistantHome({super.key, this.httpClientFactory});
+
+  /// Injectable HTTP client factory for deterministic tests.
+  final http.Client Function()? httpClientFactory;
 
   @override
   ConsumerState<FamilyAssistantHome> createState() => _FamilyAssistantHomeState();
@@ -61,31 +108,71 @@ class _FamilyAssistantHomeState extends ConsumerState<FamilyAssistantHome> {
   final _scroll = ScrollController();
   final _feed = <_FeedEntry>[];
   final _history = <Map<String, Object?>>[];
+  final _weather = FamilyWeatherRecognizer();
+  final _liveNotifiers = <ValueNotifier<String>>[];
+
+  FamilyIdentity? _ownerIdentity;
+  String _sessionTag = _randomSessionUuidNoHyphens();
   String? _selectedScope;
-  String? _ownerDeviceId;
+  FamilyMediaAttachment? _attachment;
+  String? _lastEmptyFailedTurnId;
+
+  String _lastDraftText = '';
+  int _draftRevision = 0;
+  int _permEpoch = 0;
+  bool? _lastAllowDelegate;
+  String? _lastApiKey;
+
   bool _busy = false;
+  bool _reloadingModel = false;
   int _turnCounter = 0;
-  int _identityEpoch = 0;
   int _recordSeq = 0;
 
   @override
+  void initState() {
+    super.initState();
+    _input.addListener(_onInputChanged);
+  }
+
+  @override
   void dispose() {
+    _input.removeListener(_onInputChanged);
     _input.dispose();
     _scroll.dispose();
+    for (final n in _liveNotifiers) {
+      n.dispose();
+    }
     super.dispose();
   }
 
   static String _t(String zh, String en) => AppLocale.isChinese ? zh : en;
 
-  void _resetForIdentitySwitch(String nextDeviceId) {
-    _ownerDeviceId = nextDeviceId;
-    _identityEpoch += 1;
+  void _onInputChanged() {
+    // Cursor/selection movement does NOT increment draftRevision; only text edits do.
+    if (_input.text != _lastDraftText) {
+      _lastDraftText = _input.text;
+      _draftRevision += 1;
+    }
+  }
+
+  void _invalidateDraftRevision() {
+    _draftRevision += 1;
+  }
+
+  void _resetForIdentitySwitch(FamilyIdentity nextIdentity) {
+    _ownerIdentity = nextIdentity;
+    _sessionTag = _randomSessionUuidNoHyphens();
     _turnCounter += 1;
     _busy = false;
     _selectedScope = null;
+    _attachment = null;
+    _lastEmptyFailedTurnId = null;
+    _weather.reset();
     _feed.clear();
     _history.clear();
     _input.clear();
+    _lastDraftText = '';
+    _draftRevision += 1;
   }
 
   String _scopeLabel(String scope) => switch (scope) {
@@ -96,6 +183,7 @@ class _FamilyAssistantHomeState extends ConsumerState<FamilyAssistantHome> {
       };
 
   String _activeScope(List<String> allowed) {
+    if (allowed.isEmpty) return '';
     if (_selectedScope != null && allowed.contains(_selectedScope)) return _selectedScope!;
     return allowed.contains('real:family') ? 'real:family' : allowed.first;
   }
@@ -112,28 +200,31 @@ class _FamilyAssistantHomeState extends ConsumerState<FamilyAssistantHome> {
     });
   }
 
+  http.Client _newHttpClient() => widget.httpClientFactory?.call() ?? http.Client();
+
   /// Deterministic offline "记一笔" — zero model, zero API key, zero NAS required.
   void _quickRecord() {
+    final identity = ref.read(familyIdentityProvider);
+    if (!identity.confirmed) return;
     final text = _input.text.trim();
     if (text.isEmpty) {
       showBriefNotice(context, _t('请先输入要记录的内容', 'Enter a note first'));
       return;
     }
-    final preset = ref.read(familyDevicePresetProvider);
-    final scope = _activeScope(preset.scopes);
+    final scope = _activeScope(identity.scopes);
+    if (scope.isEmpty) return;
     final store = ref.read(familyKbStoreProvider);
     final nowMs = DateTime.now().millisecondsSinceEpoch;
     final cleanText = text.replaceFirst(RegExp(r'^记一下[：:\s]*'), '').trim();
     final body = cleanText.isEmpty ? text : cleanText;
     final title = body.length > 24 ? body.substring(0, 24) : body;
-    // R5a: Every explicit user tap gets a unique operation ID so `A -> undo -> re-record A`
-    // in the same minute never collides on event_id and drops the re-record from NAS sync.
     _recordSeq += 1;
     final sourceId = 'op_${nowMs}_$_recordSeq';
     final cardId = store.saveLocalMemoryCard(
-      deviceId: preset.deviceId,
+      deviceId: identity.deviceId,
       sourceId: sourceId,
       scope: scope,
+      allowedScopes: identity.scopes,
       kind: 'fact',
       title: title,
       bodyText: body,
@@ -143,7 +234,9 @@ class _FamilyAssistantHomeState extends ConsumerState<FamilyAssistantHome> {
       nowMs: nowMs,
     );
     _input.clear();
+    _invalidateDraftRevision();
     setState(() {
+      _attachment = null;
       _feed.add(_FeedEntry(
         id: 'note_${nowMs}_$_recordSeq',
         role: 'note',
@@ -158,12 +251,13 @@ class _FamilyAssistantHomeState extends ConsumerState<FamilyAssistantHome> {
 
   /// Deterministic offline "查记录" — searches local SQLite across allowed scopes.
   void _quickSearch() {
+    final identity = ref.read(familyIdentityProvider);
+    if (!identity.confirmed) return;
     final query = _input.text.trim();
-    final preset = ref.read(familyDevicePresetProvider);
     final store = ref.read(familyKbStoreProvider);
     final hits = query.isEmpty
-        ? store.listMemoryCards(scopes: preset.scopes, limit: 8)
-        : store.searchCardsFts(query, scopes: preset.scopes, limit: 8);
+        ? store.listMemoryCards(deviceId: identity.deviceId, scopes: identity.scopes, limit: 8)
+        : store.searchCardsFts(query, deviceId: identity.deviceId, scopes: identity.scopes, limit: 8);
     final nowMs = DateTime.now().millisecondsSinceEpoch;
     setState(() {
       if (hits.isEmpty) {
@@ -194,15 +288,16 @@ class _FamilyAssistantHomeState extends ConsumerState<FamilyAssistantHome> {
   }
 
   void _archiveCard(String cardId, String scope) {
-    final preset = ref.read(familyDevicePresetProvider);
-    if (!preset.scopes.contains(scope)) {
+    final identity = ref.read(familyIdentityProvider);
+    if (!identity.confirmed || !identity.scopes.contains(scope)) {
       showBriefNotice(context, _t('当前成员身份无权操作该分区记录', 'Current member cannot archive this scope'));
       return;
     }
     final archived = ref.read(familyKbStoreProvider).archiveLocalMemoryCard(
-          deviceId: preset.deviceId,
+          deviceId: identity.deviceId,
           cardId: cardId,
           scope: scope,
+          allowedScopes: identity.scopes,
         );
     if (!archived) return;
     setState(() {
@@ -212,130 +307,173 @@ class _FamilyAssistantHomeState extends ConsumerState<FamilyAssistantHome> {
   }
 
   Future<void> _sendToAssistant() async {
+    final identity = ref.read(familyIdentityProvider);
+    if (!identity.confirmed || _busy) return;
     final text = _input.text.trim();
-    if (text.isEmpty || _busy) return;
+    final attachment = _attachment;
+    // Empty text draft is allowed ONLY for audio-only attachment.
+    if (text.isEmpty && (attachment == null || attachment.kind != FamilyMediaKind.audio)) {
+      return;
+    }
 
-    final preset = ref.read(familyDevicePresetProvider);
     final store = ref.read(familyKbStoreProvider);
     final settings = ref.read(settingsProvider);
     final cloudPerms = ref.read(familyCloudPermissionsProvider);
     final mlxStatus = ref.read(familyMlxStatusProvider).asData?.value;
     final localMind = ref.read(familyLocalMindProvider);
 
-    CompanionMind? activeMind;
-    if (localMind != null) {
-      activeMind = localMind.effectiveForThermal(
-        mlxStatus?.thermalLevel ?? 'nominal',
-        deepSeekApiKey: settings.apiKey,
-        allowCloudFallback: cloudPerms.allowThermalFallback,
-      );
-      if (activeMind.provider == 'mlx_local' && mlxStatus?.thermalLevel == 'critical') {
-        activeMind = null;
+    // 1. Real-time weather recognition runs BEFORE normal local generation.
+    if (attachment == null && text.isNotEmpty) {
+      final weatherIntent = _weather.match(text);
+      if (weatherIntent != null) {
+        await _handleWeatherTurn(
+          identity: identity,
+          text: text,
+          intent: weatherIntent,
+          cloudPerms: cloudPerms,
+          apiKey: settings.apiKey.trim(),
+        );
+        return;
       }
     }
 
+    // 2. Local Gemma 4 E2B is the ONLY normal chat route; thermal/memory/missing weights
+    // NEVER implicitly route everyday chat to cloud.
+    final activeMind = (localMind != null && localMind.isTrustedLocalGemma && mlxStatus?.thermalLevel != 'critical')
+        ? localMind
+        : null;
+
     if (activeMind == null) {
-      // R2.1: Normal send NEVER routes everyday chat or private KB recall to the cloud
-      // when localMind is unavailable (no weights, loading, or evicted after critical thermal).
-      // Keep draft intact and offer an explicit one-off minimal-input delegation button when authorized.
-      final canDelegateOnce = cloudPerms.allowDelegate && settings.apiKey.trim().isNotEmpty;
-      final hasKeyButDenied = !cloudPerms.allowDelegate && settings.apiKey.trim().isNotEmpty;
+      final apiKey = settings.apiKey.trim();
+      final canDelegateOnce = attachment == null && cloudPerms.allowDelegate && apiKey.isNotEmpty && text.isNotEmpty;
+      final hasKeyButDenied = !cloudPerms.allowDelegate && apiKey.isNotEmpty;
+      final pending = canDelegateOnce
+          ? _PendingDelegation(
+              identity: identity,
+              draftRevision: _draftRevision,
+              query: text,
+              permEpoch: _permEpoch,
+              apiKey: apiKey,
+            )
+          : null;
       setState(() {
         _feed.add(_FeedEntry(
           id: 'sys_${DateTime.now().millisecondsSinceEpoch}',
           role: 'system',
           text: mlxStatus?.thermalLevel == 'critical'
               ? _t(
-                  '机身过热已暂停端侧推理。你可以点「记一笔」或「查记录」，或在设置中开启温控云端回退。',
-                  'Device is too warm for on-device inference. You can still Save Note / Search, or allow thermal cloud fallback in settings.',
+                  '机身过热已暂停端侧推理。你可以继续「记一笔」或「查记录」，冷却后将恢复本机 Gemma 4 E2B。',
+                  'Device is too warm for on-device inference. Offline Save Note / Search still work.',
                 )
               : canDelegateOnce
                   ? _t(
-                      '端侧 Qwen3.5-4B 尚未就绪。普通发送不会自动上传本地记录；如需仅将当前这一句交给云端，请点击下方「仅本次委派 DeepSeek」。',
-                      'On-device Qwen3.5-4B is not ready. Normal send never uploads local records; tap Delegate Once below to send only this prompt.',
+                      '端侧 Gemma 4 E2B 尚未就绪。普通发送不会自动上传本地记录；如需仅将当前这一句交给云端，请点击下方「仅本次委派 DeepSeek」。',
+                      'On-device Gemma 4 E2B is not ready. Normal send never uploads local records; tap Delegate Once below to send only this prompt.',
                     )
                   : hasKeyButDenied
                       ? _t(
-                          '端侧 Qwen3.5-4B 尚未就绪，且云端 DeepSeek 委派已关闭（不自动上传）。你可以点「记一笔」/「查记录」，或在「模型与知识库」中下载本机模型或开启云端委派。',
-                          'On-device Qwen3.5-4B is not ready and cloud delegation is off. Use Save Note / Search, or enable cloud delegation in Models & KB.',
+                          '端侧 Gemma 4 E2B 尚未就绪，且云端 DeepSeek 委派已关闭（不自动上传）。你可以点「记一笔」/「查记录」，或在「模型与知识库」中下载本机模型或开启云端委派。',
+                          'On-device Gemma 4 E2B is not ready and cloud delegation is off.',
                         )
                       : _t(
-                          '尚未就绪端侧 Qwen3.5-4B，也未开启云端 DeepSeek 委派。你可以直接点「记一笔」或「查记录」，或点右上角下载本机模型。',
-                          'On-device Qwen3.5-4B is not ready and cloud delegation is off. Use Save Note / Search, or open Model Settings to download.',
+                          '尚未就绪端侧 Gemma 4 E2B，也未开启云端 DeepSeek 委派。你可以直接点「记一笔」或「查记录」，或点右上角下载本机模型。',
+                          'On-device Gemma 4 E2B is not ready and cloud delegation is off.',
                         ),
-          badge: _t('离线就绪 · 未加载 AI 模型', 'Offline ready · No AI model loaded'),
-          delegateQuery: canDelegateOnce ? text : null,
+          badge: _t('离线就绪 · 未加载本机模型', 'Offline ready · No local model loaded'),
+          delegation: pending,
         ));
       });
       _scrollToBottom();
       return;
     }
 
-    final turnId = ++_turnCounter;
-    final turnEpoch = _identityEpoch;
-    final turnDeviceId = preset.deviceId;
-    final isCloudPrimary = activeMind.provider != 'mlx_local';
-    final isThermalFallback = localMind != null && isCloudPrimary;
-    final userMsgId = 'u_${DateTime.now().millisecondsSinceEpoch}_$turnId';
-    final assistantMsgId = 'a_${DateTime.now().millisecondsSinceEpoch}_$turnId';
-    final scope = _activeScope(preset.scopes);
+    final turnNum = ++_turnCounter;
+    final scope = _activeScope(identity.scopes);
+    final nowMs = DateTime.now().millisecondsSinceEpoch;
+    final turnId = 'turn_${identity.deviceId}_${nowMs}_$turnNum';
+    final requestId = 'req_${nowMs}_${_randomSessionUuidNoHyphens().substring(0, 12)}';
+    final userDisplay = attachment == null
+        ? text
+        : (text.isEmpty ? attachment.persistencePlaceholder : '$text ${attachment.persistencePlaceholder}');
 
     bool isTurnCurrent() =>
         mounted &&
-        _turnCounter == turnId &&
-        _identityEpoch == turnEpoch &&
-        ref.read(familyDevicePresetProvider).deviceId == turnDeviceId;
+        _turnCounter == turnNum &&
+        identical(ref.read(familyIdentityProvider), identity);
 
-    // Bounded local KB recall for everyday Q&A (at most 4 cards, <= 800 chars).
-    final recalled = store.searchCardsFts(text, scopes: preset.scopes, limit: 4);
-    final recallBuffer = StringBuffer();
-    for (final c in recalled) {
-      final line = '- [${c['scope']}] ${c['title']}: ${c['body_text']}\n';
-      if (recallBuffer.length + line.length > 800) break;
-      recallBuffer.write(line);
-    }
+    // Persist pending turn BEFORE dispatching to local Gemma.
+    final journalRecord = store.createLocalChatTurn(
+      turnId: turnId,
+      requestId: requestId,
+      sessionId: _sessionTag,
+      deviceId: identity.deviceId,
+      scope: scope,
+      readScopes: identity.scopes,
+      question: userDisplay,
+      replaceEmptyFailedTurnId: _lastEmptyFailedTurnId,
+      nowMs: nowMs,
+    );
+    _lastEmptyFailedTurnId = null;
+    var journalSeq = journalRecord.seq;
 
-    final systemPrompt = StringBuffer()
-      ..writeln('你是 FamilyPocket 家庭日常助手，回答简洁直接、自然中文。')
-      ..writeln('当前默认记事分区：$scope；允许访问分区：${preset.scopes.join(", ")}。')
-      ..writeln('当用户让你记住某件事时，调用 family_kb_record；查询家庭记录时调用 family_kb_search。');
-    if (recallBuffer.isNotEmpty) {
-      systemPrompt
-        ..writeln('以下为本机家庭知识库召回的相关记录（仅供参考与核对）：')
-        ..write(recallBuffer);
-    }
+    // Bounded local KB recall attached to the current user message (system prompt stays stable!).
+    final recalled = text.isNotEmpty
+        ? store.searchCardsFts(text, deviceId: identity.deviceId, scopes: identity.scopes, limit: 4)
+        : const <Map<String, Object?>>[];
+    final recallPrefix = formatFamilyRecallPrefix(recalled);
+    final userTextForModel = '$recallPrefix$text'.trim();
+    final systemPrompt = familyChatSystemPrompt(writeScope: scope, allowedScopes: identity.scopes);
+
+    final liveReply = ValueNotifier<String>('');
+    _liveNotifiers.add(liveReply);
+
+    final userMsgId = 'u_${nowMs}_$turnNum';
+    final assistantMsgId = 'a_${nowMs}_$turnNum';
 
     _input.clear();
+    _invalidateDraftRevision();
     setState(() {
       _busy = true;
-      _feed.add(_FeedEntry(id: userMsgId, role: 'user', text: text));
+      _attachment = null;
+      _feed.add(_FeedEntry(id: userMsgId, role: 'user', text: userDisplay));
       _feed.add(_FeedEntry(
         id: assistantMsgId,
         role: 'assistant',
         text: '',
-        badge: activeMind!.provider == 'mlx_local'
-            ? _t('端侧 Qwen3.5-4B', 'On-device Qwen3.5-4B')
-            : 'DeepSeek',
+        liveText: liveReply,
+        badge: _t('端侧 Gemma 4 E2B', 'On-device Gemma 4 E2B'),
       ));
     });
-    _history.add({'role': 'user', 'content': text});
+
+    final historySnapshotLen = _history.length;
+    final userRequestMessage = <String, Object?>{
+      'role': 'user',
+      'content': attachment != null ? attachment.toAnthropicBlocks(userTextForModel) : userTextForModel,
+    };
+    _history.add(userRequestMessage);
     _scrollToBottom();
+
+    var stepCounter = 0;
+    final seenCalls = <String>{};
+    var anyToolDispatched = false;
 
     final tools = companionFamilyKbTools(
       store: store,
-      preset: preset,
+      preset: identity.preset,
       defaultScope: scope,
+      operationSourceId: turnId,
+      operationStep: () => stepCounter,
       isCurrent: isTurnCurrent,
       queueMcp: ({required jobId, required toolName, required args}) =>
           ref.read(familyOutboxProvider.notifier).enqueue(jobId: jobId, toolName: toolName, args: args),
       onlineLookup: (query, {bool? deep}) async {
         final livePerms = ref.read(familyCloudPermissionsProvider);
         if (!livePerms.allowDelegate) {
-          throw StateError(_t('当前未授权云端委派，可在「模型与知识库」中开启。', 'Cloud delegation is disabled in settings.'));
+          throw StateError(_t('当前未授权云端委派。', 'Cloud delegation is disabled.'));
         }
         final delegate = ref.read(familyDeepSeekDelegateProvider);
         if (delegate == null) {
-          throw StateError(_t('未配置 DeepSeek API Key，无法执行云端委派。', 'DeepSeek API key not configured.'));
+          throw StateError(_t('未配置 DeepSeek API Key。', 'DeepSeek API key not configured.'));
         }
         return delegate.askOnline(
           query: query,
@@ -345,54 +483,108 @@ class _FamilyAssistantHomeState extends ConsumerState<FamilyAssistantHome> {
       },
     );
 
-    final client = http.Client();
+    final sessionMind = attachment == null
+        ? activeMind.copyWith(headers: {'x-fp-session': _sessionTag})
+        : activeMind;
+
+    final client = _newHttpClient();
+    var replyText = '';
+    var savedChars = 0;
+    var lastSaveMs = 0;
     try {
-      var replyText = '';
       var rounds = 0;
-      while (rounds < 3 && isTurnCurrent()) {
-        if (isCloudPrimary) {
-          final livePerms = ref.read(familyCloudPermissionsProvider);
-          final permitted = isThermalFallback ? livePerms.allowThermalFallback : livePerms.allowDelegate;
-          if (!permitted) {
-            throw StateError(_t('云端权限已关闭，已停止后续请求。', 'Cloud permission disabled.'));
-          }
-        }
+      while (rounds < 6 && isTurnCurrent()) {
         rounds++;
+        stepCounter = rounds;
+        final preparedMessages = FamilyContextHarness.prepare(_history);
         CompanionAgentMessage? finalMsg;
         final stream = streamCompanionAgentReply(
           client: client,
-          mind: activeMind,
-          system: systemPrompt.toString(),
-          messages: List<Map<String, Object?>>.from(_history),
+          mind: sessionMind,
+          system: systemPrompt,
+          messages: preparedMessages,
           tools: [for (final t in tools) t.definition],
-          maxTokens: activeMind.provider == 'mlx_local' ? 300 : 800,
+          maxTokens: 768,
           onMessage: (m) => finalMsg = m,
         );
         await for (final delta in stream) {
           if (!isTurnCurrent()) break;
           replyText += delta;
-          _updateFeedEntry(assistantMsgId, replyText);
+          liveReply.value = replyText;
+          final now = DateTime.now().millisecondsSinceEpoch;
+          if (savedChars == 0 || (replyText.length - savedChars) >= 96 || (now - lastSaveMs) >= 750) {
+            final nextSeq = store.saveLocalChatTurnProgress(
+              turnId: turnId,
+              requestId: requestId,
+              expectedSeq: journalSeq,
+              reply: replyText,
+              nowMs: now,
+            );
+            if (nextSeq != null) {
+              journalSeq = nextSeq;
+              savedChars = replyText.length;
+              lastSaveMs = now;
+            }
+          }
         }
         if (!isTurnCurrent()) break;
         final msg = finalMsg;
         if (msg == null || msg.calls.isEmpty) {
           if (replyText.isNotEmpty) {
+            // Strip media from persisted in-memory history so next turn stays text-only & KV-clean.
+            if (attachment != null && historySnapshotLen < _history.length) {
+              _history[historySnapshotLen] = {'role': 'user', 'content': userDisplay};
+            }
             _history.add({'role': 'assistant', 'content': replyText});
           }
+          store.completeLocalChatTurn(
+            turnId: turnId,
+            requestId: requestId,
+            expectedSeq: journalSeq,
+            reply: replyText,
+          );
           break;
         }
         _history.add(msg.toRequest());
         final toolResults = <Map<String, Object?>>[];
         for (final call in msg.calls) {
           if (!isTurnCurrent()) break;
+          final callSig = '${call.name}:${jsonEncode(call.input)}';
+          if (!seenCalls.add(callSig)) {
+            toolResults.add({
+              'type': 'tool_result',
+              'tool_use_id': call.id,
+              'content': '{"ok":false,"code":"duplicate_tool_call","message":"本轮已执行过相同工具调用，未重复执行。"}',
+              'is_error': true,
+            });
+            continue;
+          }
+          anyToolDispatched = true;
+          final pendingSeq = store.updateLocalChatTurnToolState(
+            turnId: turnId,
+            requestId: requestId,
+            expectedSeq: journalSeq,
+            toolState: 'pending',
+          );
+          if (pendingSeq != null) journalSeq = pendingSeq;
+
           final binding = tools.where((t) => t.definition.name == call.name).firstOrNull;
           final result = binding == null
-              ? CompanionAgentToolResult(content: '{"ok":false,"error":"unknown_tool"}', isError: true)
+              ? const CompanionAgentToolResult(content: '{"ok":false,"error":"unknown_tool"}', isError: true)
               : await binding.execute(call);
+
+          final returnedSeq = store.updateLocalChatTurnToolState(
+            turnId: turnId,
+            requestId: requestId,
+            expectedSeq: journalSeq,
+            toolState: 'returned',
+          );
+          if (returnedSeq != null) journalSeq = returnedSeq;
+
           toolResults.add({
             'type': 'tool_result',
             'tool_use_id': call.id,
-            'content': result.content,
+            'content': FamilyContextHarness.truncateToolResult(result.content),
             if (result.isError) 'is_error': true,
           });
         }
@@ -400,15 +592,24 @@ class _FamilyAssistantHomeState extends ConsumerState<FamilyAssistantHome> {
         _history.add({'role': 'user', 'content': toolResults});
       }
     } catch (error) {
-      // Restore draft on failure when nothing was generated yet (only if still same identity/turn).
+      // Roll back incomplete model history for this turn, keep partial display & journal failure.
+      if (_history.length > historySnapshotLen) {
+        _history.removeRange(historySnapshotLen, _history.length);
+      }
+      store.finalizeFailedLocalChatTurn(
+        turnId: turnId,
+        requestId: requestId,
+        expectedSeq: journalSeq,
+        status: 'failed',
+        reply: replyText,
+      );
       if (isTurnCurrent()) {
-        if (_feed.isNotEmpty && _feed.last.text.isEmpty) {
+        if (replyText.isEmpty && !anyToolDispatched) {
           _input.text = text;
+          _lastEmptyFailedTurnId = turnId;
         }
-        _updateFeedEntry(
-          assistantMsgId,
-          _t('回复失败：$error（原问题已保留，可重试或改用「记一笔」）', 'Reply failed: $error'),
-        );
+        final controlled = _formatControlledLocalError(error, toolMayHaveRun: anyToolDispatched);
+        liveReply.value = replyText.isEmpty ? controlled : '$replyText\n\n$controlled';
       }
     } finally {
       client.close();
@@ -417,55 +618,153 @@ class _FamilyAssistantHomeState extends ConsumerState<FamilyAssistantHome> {
     }
   }
 
-  /// R2.1: Explicit one-off cloud delegation triggered only by user tap.
-  /// Sends ONLY [query] — never includes `_history`, local KB recall, or local side-effect tools.
-  Future<void> _delegateOnceToCloud(String query) async {
-    final trimmed = query.trim();
-    if (trimmed.isEmpty || _busy) return;
-    final livePerms = ref.read(familyCloudPermissionsProvider);
-    final apiKey = ref.read(settingsProvider).apiKey.trim();
-    if (!livePerms.allowDelegate || apiKey.isEmpty) {
-      showBriefNotice(context, _t('云端委派未开启或未配置 API Key', 'Cloud delegation disabled or API key missing'));
-      return;
-    }
-    final preset = ref.read(familyDevicePresetProvider);
-    final turnId = ++_turnCounter;
-    final turnEpoch = _identityEpoch;
-    final turnDeviceId = preset.deviceId;
+  Future<void> _handleWeatherTurn({
+    required FamilyIdentity identity,
+    required String text,
+    required WeatherQueryIntent intent,
+    required FamilyCloudPermissions cloudPerms,
+    required String apiKey,
+  }) async {
+    final turnNum = ++_turnCounter;
     bool isTurnCurrent() =>
         mounted &&
-        _turnCounter == turnId &&
-        _identityEpoch == turnEpoch &&
-        ref.read(familyDevicePresetProvider).deviceId == turnDeviceId;
+        _turnCounter == turnNum &&
+        identical(ref.read(familyIdentityProvider), identity);
 
-    final assistantMsgId = 'del_${DateTime.now().millisecondsSinceEpoch}_$turnId';
+    final nowMs = DateTime.now().millisecondsSinceEpoch;
+    final userMsgId = 'u_${nowMs}_$turnNum';
+    final assistantMsgId = 'a_${nowMs}_$turnNum';
+    final liveReply = ValueNotifier<String>('');
+    _liveNotifiers.add(liveReply);
+
+    _input.clear();
+    _invalidateDraftRevision();
+    setState(() {
+      _busy = true;
+      _feed.add(_FeedEntry(id: userMsgId, role: 'user', text: text));
+      _feed.add(_FeedEntry(
+        id: assistantMsgId,
+        role: 'assistant',
+        text: '',
+        liveText: liveReply,
+        badge: _t('实时天气查证', 'Live weather lookup'),
+      ));
+    });
+    _scrollToBottom();
+
+    final client = _newHttpClient();
+    try {
+      final answer = await FamilyWeatherService.lookup(
+        intent: intent,
+        isOnline: true,
+        hasApiKey: apiKey.isNotEmpty,
+        allowDelegate: cloudPerms.allowDelegate,
+        allowWebLookup: cloudPerms.allowWebLookup,
+        search: (query) async {
+          final livePerms = ref.read(familyCloudPermissionsProvider);
+          if (!isTurnCurrent() || !livePerms.allowDelegate || !livePerms.allowWebLookup) {
+            throw StateError('permission_revoked');
+          }
+          final delegate = DeepSeekDelegate(apiKey: apiKey, httpClient: client);
+          return delegate.searchWeb(query: query, count: 5);
+        },
+      );
+      if (!isTurnCurrent()) return;
+      final livePerms = ref.read(familyCloudPermissionsProvider);
+      if (!intent.needsCityClarification &&
+          apiKey.isNotEmpty &&
+          cloudPerms.allowDelegate &&
+          cloudPerms.allowWebLookup &&
+          (!livePerms.allowDelegate || !livePerms.allowWebLookup)) {
+        // Permission was revoked while in-flight: drop late result.
+        liveReply.value = _t('联网查证权限已撤回，已丢弃本次结果。', 'Web lookup permission revoked.');
+        return;
+      }
+      liveReply.value = answer;
+    } finally {
+      client.close();
+      if (isTurnCurrent()) setState(() => _busy = false);
+      if (isTurnCurrent()) _scrollToBottom();
+    }
+  }
+
+  /// Section 1: One-shot cloud delegation captured with `(identity, draftRevision, query)`.
+  /// Double-checks authorization on tap AND right before HTTP; single dispatch per confirmation;
+  /// never sends local history, tool results, KB recall, or media attachments.
+  Future<void> _delegateOnceToCloud(_PendingDelegation pending) async {
+    if (_busy || pending.dispatched) return;
+    final currentIdentity = ref.read(familyIdentityProvider);
+    final livePerms = ref.read(familyCloudPermissionsProvider);
+    final liveKey = ref.read(settingsProvider).apiKey.trim();
+
+    bool confirmationStillValid() {
+      if (!mounted) return false;
+      if (!identical(ref.read(familyIdentityProvider), pending.identity)) return false;
+      if (_draftRevision != pending.draftRevision) return false;
+      if (_input.text.trim() != pending.query) return false;
+      if (_attachment != null) return false;
+      if (_permEpoch != pending.permEpoch) return false;
+      final p = ref.read(familyCloudPermissionsProvider);
+      final k = ref.read(settingsProvider).apiKey.trim();
+      return p.allowDelegate && k.isNotEmpty && k == pending.apiKey;
+    }
+
+    if (!confirmationStillValid() || !identical(currentIdentity, pending.identity) || !livePerms.allowDelegate || liveKey.isEmpty) {
+      showBriefNotice(context, _t('草稿、身份或云端权限已变更，请重新发送后再确认委派。', 'Draft, identity, or permission changed. Please re-confirm.'));
+      return;
+    }
+
+    pending.dispatched = true;
+    final turnNum = ++_turnCounter;
+    bool isTurnCurrent() =>
+        mounted &&
+        _turnCounter == turnNum &&
+        identical(ref.read(familyIdentityProvider), pending.identity);
+
+    final liveReply = ValueNotifier<String>('');
+    _liveNotifiers.add(liveReply);
+    final assistantMsgId = 'del_${DateTime.now().millisecondsSinceEpoch}_$turnNum';
     setState(() {
       _busy = true;
       _feed.add(_FeedEntry(
         id: assistantMsgId,
         role: 'assistant',
         text: '',
+        liveText: liveReply,
         badge: _t('DeepSeek 单次委派（不含本机记忆）', 'DeepSeek one-off delegate (no local KB)'),
       ));
     });
     _scrollToBottom();
 
-    final client = http.Client();
+    final client = _newHttpClient();
     try {
-      final delegate = DeepSeekDelegate(apiKey: apiKey, httpClient: client);
-      final answer = await delegate.askOnline(
-        query: trimmed,
-        needDeepThink: false,
-        allowWebSearch: livePerms.allowWebLookup,
-      );
-      if (!isTurnCurrent()) return;
-      _updateFeedEntry(assistantMsgId, answer.isEmpty ? _t('（空回复）', '(empty reply)') : answer);
-      if (_input.text.trim() == trimmed) {
-        _input.clear();
+      // Second check right before issuing HTTP.
+      final preHttpPerms = ref.read(familyCloudPermissionsProvider);
+      final preHttpKey = ref.read(settingsProvider).apiKey.trim();
+      if (!isTurnCurrent() || !preHttpPerms.allowDelegate || preHttpKey != pending.apiKey || _permEpoch != pending.permEpoch) {
+        liveReply.value = _t('云端权限或密钥已变化，已取消发送（原草稿已保留）。', 'Permission or key changed; cancelled.');
+        return;
       }
-    } catch (error) {
+      final delegate = DeepSeekDelegate(apiKey: preHttpKey, httpClient: client);
+      final answer = await delegate
+          .askOnline(
+            query: pending.query,
+            needDeepThink: false,
+            allowWebSearch: preHttpPerms.allowWebLookup,
+          )
+          .timeout(const Duration(seconds: 30));
+      // Drop late reply if identity/permission changed while waiting.
+      if (!isTurnCurrent() || !ref.read(familyCloudPermissionsProvider).allowDelegate || _permEpoch != pending.permEpoch) {
+        return;
+      }
+      liveReply.value = answer.isEmpty ? _t('（空回复）', '(empty reply)') : answer;
+      if (_input.text.trim() == pending.query) {
+        _input.clear();
+        _invalidateDraftRevision();
+      }
+    } catch (_) {
       if (isTurnCurrent()) {
-        _updateFeedEntry(assistantMsgId, _t('云端委派失败：$error', 'Cloud delegation failed: $error'));
+        liveReply.value = _t('云端委派未完成，原草稿已保留，如需重发请重新确认。', 'Cloud delegation failed; draft preserved.');
       }
     } finally {
       client.close();
@@ -474,87 +773,55 @@ class _FamilyAssistantHomeState extends ConsumerState<FamilyAssistantHome> {
     }
   }
 
-  void _updateFeedEntry(String id, String text) {
-    final idx = _feed.indexWhere((e) => e.id == id);
-    if (idx < 0) return;
-    setState(() {
-      final prev = _feed[idx];
-      _feed[idx] = _FeedEntry(
-        id: prev.id,
-        role: prev.role,
-        text: text,
-        badge: prev.badge,
-        cardId: prev.cardId,
-        cardScope: prev.cardScope,
-      );
-    });
+  String _formatControlledLocalError(Object error, {required bool toolMayHaveRun}) {
+    final prefix = toolMayHaveRun
+        ? _t('注意：本轮可能已执行过本地工具，请先核对记录结果再决定是否重试。', 'Note: a local tool may have run; check records before retrying.')
+        : '';
+    String reason;
+    if (error is FamilyContextBudgetExceededException) {
+      reason = _t('输入内容超出本机 32,000 上下文窗口，请缩短问题或开启新对话。', 'Context exceeds local 32,000 window.');
+    } else if (error is CompanionLightError) {
+      reason = switch (error.errorCode) {
+        'model_busy' => _t('本机模型正忙，请等待当前任务结束后重试。', 'Local model is busy; wait for current task to finish.'),
+        'memory_budget' || 'budget' => _t('设备可用内存不足，已保护性中止生成，请关闭后台应用后重试。', 'Insufficient available memory.'),
+        'context_too_long' => _t('输入内容超出本机上下文上限，请缩短输入后重试。', 'Input exceeds local context limit.'),
+        'cancelled' => _t('已取消本次生成。', 'Generation cancelled.'),
+        'interrupted' => _t('生成在切后台或系统事件中被中断。', 'Generation interrupted.'),
+        'tool_rejected' => _t('模型工具调用格式无效，已拦截未执行。', 'Tool call rejected.'),
+        _ => _t('本机回复未完整结束，可重试或改用「记一笔」。', 'Local reply did not complete cleanly.'),
+      };
+    } else {
+      reason = _t('本机回复未完成，可重试或改用「记一笔」。', 'Local reply failed.');
+    }
+    return prefix.isEmpty ? reason : '$prefix\n$reason';
   }
 
-  ({String label, Color tone, VoidCallback? action, String? actionLabel}) _resolveModelBanner({
-    required MlxStatus? mlxStatus,
-    required bool qwenReady,
-    required FamilyModelDownload? qwenDownload,
-    required String apiKey,
-    required BuildContext context,
-  }) {
-    final cs = Theme.of(context).colorScheme;
-    if (qwenDownload?.status == FamilyModelDownloadStatus.downloading) {
-      final pct = qwenDownload!.fraction != null ? '${(qwenDownload.fraction! * 100).floor()}%' : '…';
-      return (
-        label: _t('正在下载 Qwen3.5-4B ($pct) · 仍可记一笔/查记录', 'Downloading Qwen3.5-4B ($pct)'),
-        tone: cs.primary,
-        action: null,
-        actionLabel: null,
-      );
+  Future<void> _triggerManualReload() async {
+    if (_reloadingModel) return;
+    setState(() => _reloadingModel = true);
+    try {
+      final res = await ref.read(mlxSlotArbiterProvider.notifier).reloadNow();
+      if (!mounted) return;
+      if (res['ok'] == true) {
+        showBriefNotice(context, _t('Gemma 4 E2B 已加载就绪', 'Gemma 4 E2B loaded'));
+      } else {
+        showBriefNotice(context, _t('本机模型暂未就绪，请检查可用内存或权重状态', 'Local model could not be loaded'));
+      }
+    } finally {
+      if (mounted) setState(() => _reloadingModel = false);
     }
-    if (mlxStatus == null || !mlxStatus.inferenceWired) {
-      return (
-        label: apiKey.trim().isNotEmpty
-            ? _t('本构建未启用端侧推理 · 已配置 DeepSeek Key', 'On-device MLX not linked · DeepSeek key set')
-            : _t('本机独立运行 · 本构建未启用端侧推理（可离线记事/查记录）', 'Standalone mode · Offline notes & search ready'),
-        tone: cs.secondary,
-        action: () => Navigator.of(context).push(MaterialPageRoute<void>(builder: (_) => const FamilyPocketPage())),
-        actionLabel: _t('模型与设置', 'Models'),
-      );
-    }
-    if (mlxStatus.safeModeTripped == 'qwen35_4b') {
-      return (
-        label: _t('Qwen3.5-4B 触发安全模式熔断 · 请前往校验或重下', 'Qwen3.5-4B tripped Safe Mode · Check weights'),
-        tone: cs.error,
-        action: () => Navigator.of(context).push(MaterialPageRoute<void>(builder: (_) => const FamilyPocketPage())),
-        actionLabel: _t('去处理', 'Manage'),
-      );
-    }
-    if (mlxStatus.thermalLevel == 'critical') {
-      return (
-        label: _t('机身过热已暂停端侧推理 · 仍可记一笔/查记录', 'Thermal pause · Offline notes & search still work'),
-        tone: cs.error,
-        action: null,
-        actionLabel: null,
-      );
-    }
-    if (!qwenReady) {
-      return (
-        label: _t('Qwen3.5-4B 未下载 · 可先离线记一笔/查记录', 'Qwen3.5-4B not downloaded · Notes & search ready'),
-        tone: cs.secondary,
-        action: () => Navigator.of(context).push(MaterialPageRoute<void>(builder: (_) => const FamilyPocketPage())),
-        actionLabel: _t('下载模型', 'Download'),
-      );
-    }
-    if (mlxStatus.activeBrainSlot != 'qwen35_4b') {
-      return (
-        label: _t('Qwen3.5-4B 已安装待加载', 'Qwen3.5-4B installed · Loading'),
-        tone: cs.primary,
-        action: () => unawaited(ref.read(mlxSlotArbiterProvider.notifier).reconcile()),
-        actionLabel: _t('立即加载', 'Load'),
-      );
-    }
-    return (
-      label: _t('端侧 Qwen3.5-4B 已就绪（离线可用）', 'On-device Qwen3.5-4B ready (offline)'),
-      tone: Colors.green.shade700,
-      action: null,
-      actionLabel: null,
+  }
+
+  Future<void> _openMediaSheet() async {
+    final picked = await FamilyMediaSheet.show(
+      context,
+      onPickImage: () async => null,
+      onRecordAudio: () async => null,
     );
+    if (picked != null && mounted) {
+      setState(() => _attachment = picked);
+      _invalidateDraftRevision();
+    }
   }
 
   @override
@@ -563,61 +830,69 @@ class _FamilyAssistantHomeState extends ConsumerState<FamilyAssistantHome> {
     ref.watch(mlxSlotArbiterProvider);
     ref.watch(familySyncControllerProvider);
 
-    final preset = ref.watch(familyDevicePresetProvider);
-    final presetStatus = ref.watch(familyDevicePresetStatusProvider);
-    final identityReady = presetStatus == FamilyPresetLoadStatus.ready;
-    if (identityReady) {
-      if (_ownerDeviceId == null) {
-        _ownerDeviceId = preset.deviceId;
-      } else if (_ownerDeviceId != preset.deviceId) {
-        _resetForIdentitySwitch(preset.deviceId);
-      }
-    } else if (_ownerDeviceId != null) {
-      _resetForIdentitySwitch('');
-      _ownerDeviceId = null;
+    final identity = ref.watch(familyIdentityProvider);
+    final identityReady = identity.confirmed;
+    if (_ownerIdentity == null) {
+      _ownerIdentity = identity;
+    } else if (!identical(_ownerIdentity, identity)) {
+      _resetForIdentitySwitch(identity);
     }
+
+    // Track permission / API key changes to invalidate any pending one-shot delegation & weather state.
+    final cloudPerms = ref.watch(familyCloudPermissionsProvider);
+    final apiKey = ref.watch(settingsProvider.select((s) => s.apiKey)).trim();
+    if (_lastAllowDelegate != null && _lastAllowDelegate != cloudPerms.allowDelegate) {
+      _permEpoch += 1;
+      if (!cloudPerms.allowDelegate || !cloudPerms.allowWebLookup) _weather.reset();
+    }
+    if (_lastApiKey != null && _lastApiKey != apiKey) {
+      _permEpoch += 1;
+    }
+    _lastAllowDelegate = cloudPerms.allowDelegate;
+    _lastApiKey = apiKey;
+
     final slim = ref.watch(slimModeProvider);
-    final mlxStatus = ref.watch(familyMlxStatusProvider).asData?.value;
-    final qwenReady = ref.watch(familyQwen35ModelReadyProvider);
-    final downloads = ref.watch(familyModelDownloadProvider);
-    final settings = ref.watch(settingsProvider);
     final store = ref.watch(familyKbStoreProvider);
 
-    final scope = _activeScope(preset.scopes);
-    final showTavern = identityReady && !preset.familySimpleMode && slim.showsMode(AppMode.tavern);
-    final banner = _resolveModelBanner(
-      mlxStatus: mlxStatus,
-      qwenReady: qwenReady,
-      qwenDownload: downloads[mlxQwen35ModelId],
-      apiKey: settings.apiKey,
-      context: context,
-    );
-    // R3.1: Never query or render any member's memory cards before persisted identity finishes loading.
+    final scope = _activeScope(identity.scopes);
+    final showTavern = identityReady && !identity.preset.familySimpleMode && slim.showsMode(AppMode.tavern);
+
     final recentCards = (identityReady && _feed.isEmpty)
-        ? store.listMemoryCards(scopes: preset.scopes, limit: 6)
+        ? store.listMemoryCards(deviceId: identity.deviceId, scopes: identity.scopes, limit: 6)
         : const <Map<String, Object?>>[];
+    final recoverableTurns = identityReady && scope.isNotEmpty
+        ? store.recoverableLocalChatTurns(
+            deviceId: identity.deviceId,
+            scope: scope,
+            readScopes: identity.scopes,
+            allowDelegate: cloudPerms.allowDelegate,
+            allowWeb: cloudPerms.allowWebLookup,
+          )
+        : const <LocalChatTurnRecord>[];
 
     return Scaffold(
       appBar: AppBar(
         title: Row(
           mainAxisSize: MainAxisSize.min,
           children: [
-            const Text('FamilyPocket'),
+            const Flexible(child: Text('FamilyPocket', overflow: TextOverflow.ellipsis)),
             const SizedBox(width: 8),
             ActionChip(
               key: const ValueKey('family-home-scope-chip'),
               label: Text(
                 identityReady
                     ? _scopeLabel(scope)
-                    : (presetStatus == FamilyPresetLoadStatus.failed ? _t('身份待确认', 'Identity error') : _t('加载中', 'Loading')),
+                    : (identity.status == FamilyPresetLoadStatus.failed
+                        ? _t('身份待确认', 'Identity error')
+                        : _t('加载中', 'Loading')),
                 style: const TextStyle(fontSize: 12),
               ),
               visualDensity: VisualDensity.compact,
-              onPressed: (!identityReady || preset.scopes.length <= 1)
+              onPressed: (!identityReady || identity.scopes.length <= 1)
                   ? null
                   : () {
-                      final idx = preset.scopes.indexOf(scope);
-                      setState(() => _selectedScope = preset.scopes[(idx + 1) % preset.scopes.length]);
+                      final idx = identity.scopes.indexOf(scope);
+                      setState(() => _selectedScope = identity.scopes[(idx + 1) % identity.scopes.length]);
                     },
             ),
           ],
@@ -658,29 +933,51 @@ class _FamilyAssistantHomeState extends ConsumerState<FamilyAssistantHome> {
       body: SafeArea(
         child: Column(
           children: [
-            // Honest standalone + model readiness status bar
-            Container(
-              key: const ValueKey('family-home-status-bar'),
-              width: double.infinity,
-              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
-              color: banner.tone.withValues(alpha: 0.1),
-              child: Row(
-                children: [
-                  Expanded(
-                    child: Text(
-                      banner.label,
-                      style: TextStyle(fontSize: 12.5, color: banner.tone, fontWeight: FontWeight.w500),
-                    ),
-                  ),
-                  if (banner.action != null && banner.actionLabel != null)
-                    TextButton(
-                      onPressed: banner.action,
-                      style: TextButton.styleFrom(visualDensity: VisualDensity.compact),
-                      child: Text(banner.actionLabel!),
-                    ),
-                ],
-              ),
+            // Isolated Consumer so model download progress updates NEVER rebuild the composer TextField!
+            _GemmaModelStatusBar(
+              reloading: _reloadingModel,
+              onReload: _triggerManualReload,
             ),
+
+            // Recoverable interrupted/pending local turns (view / restore draft / discard only)
+            if (recoverableTurns.isNotEmpty)
+              Container(
+                key: const ValueKey('family-home-recovery-banner'),
+                width: double.infinity,
+                padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                color: Theme.of(context).colorScheme.surfaceContainerHighest,
+                child: Row(
+                  children: [
+                    Expanded(
+                      child: Text(
+                        _t(
+                          '发现 ${recoverableTurns.length} 条上次未完成的本机对话（不会自动重放工具或联网）',
+                          '${recoverableTurns.length} interrupted local turn(s) found',
+                        ),
+                        style: Theme.of(context).textTheme.bodySmall,
+                      ),
+                    ),
+                    TextButton(
+                      key: const ValueKey('family-home-recovery-restore'),
+                      onPressed: () {
+                        final rec = recoverableTurns.first;
+                        _input.text = rec.question;
+                        store.discardLocalChatTurn(rec.turnId, deviceId: identity.deviceId);
+                        setState(() {});
+                      },
+                      child: Text(_t('恢复草稿', 'Restore draft')),
+                    ),
+                    TextButton(
+                      key: const ValueKey('family-home-recovery-discard'),
+                      onPressed: () {
+                        store.discardLocalChatTurn(recoverableTurns.first.turnId, deviceId: identity.deviceId);
+                        setState(() {});
+                      },
+                      child: Text(_t('丢弃', 'Discard')),
+                    ),
+                  ],
+                ),
+              ),
 
             // Feed or Recent Local Cards
             Expanded(
@@ -690,7 +987,7 @@ class _FamilyAssistantHomeState extends ConsumerState<FamilyAssistantHome> {
                       child: Padding(
                         padding: const EdgeInsets.all(24),
                         child: Text(
-                          presetStatus == FamilyPresetLoadStatus.failed
+                          identity.status == FamilyPresetLoadStatus.failed
                               ? _t('成员身份读取失败，请先在右上角「模型与家庭知识库」中重新选择成员。', 'Failed to load member identity. Please select a member in settings.')
                               : _t('正在确认当前成员身份…', 'Confirming member identity…'),
                           textAlign: TextAlign.center,
@@ -723,14 +1020,14 @@ class _FamilyAssistantHomeState extends ConsumerState<FamilyAssistantHome> {
                           for (final c in recentCards)
                             Card(
                               child: ListTile(
-                                title: Text((c['body_text'] as String?) ?? (c['title'] as String?) ?? ''),
-                                subtitle: Text(_scopeLabel((c['scope'] as String?) ?? '')),
+                                title: Text(c['body_text']?.toString() ?? c['title']?.toString() ?? ''),
+                                subtitle: Text(_scopeLabel(c['scope']?.toString() ?? '')),
                                 trailing: IconButton(
                                   icon: const Icon(AppIcons.delete, size: 18),
                                   tooltip: _t('归档', 'Archive'),
                                   onPressed: () => _archiveCard(
-                                    (c['card_id'] as String?) ?? '',
-                                    (c['scope'] as String?) ?? scope,
+                                    c['card_id']?.toString() ?? '',
+                                    c['scope']?.toString() ?? scope,
                                   ),
                                 ),
                               ),
@@ -763,7 +1060,13 @@ class _FamilyAssistantHomeState extends ConsumerState<FamilyAssistantHome> {
                                         style: Theme.of(context).textTheme.labelSmall,
                                       ),
                                     ),
-                                  SelectableText(entry.text.isEmpty ? '…' : entry.text),
+                                  if (entry.liveText != null)
+                                    ValueListenableBuilder<String>(
+                                      valueListenable: entry.liveText!,
+                                      builder: (_, val, _) => SelectableText(val.isEmpty ? '…' : val),
+                                    )
+                                  else
+                                    SelectableText(entry.text.isEmpty ? '…' : entry.text),
                                   if (entry.cardId != null && entry.cardScope != null)
                                     Align(
                                       alignment: Alignment.centerRight,
@@ -772,13 +1075,15 @@ class _FamilyAssistantHomeState extends ConsumerState<FamilyAssistantHome> {
                                         child: Text(_t('撤销', 'Undo')),
                                       ),
                                     ),
-                                  if (entry.delegateQuery != null)
+                                  if (entry.delegation != null)
                                     Align(
                                       alignment: Alignment.centerRight,
                                       child: TextButton.icon(
                                         key: const ValueKey('family-home-delegate-once'),
                                         icon: const Icon(AppIcons.askAi, size: 16),
-                                        onPressed: _busy ? null : () => unawaited(_delegateOnceToCloud(entry.delegateQuery!)),
+                                        onPressed: (_busy || entry.delegation!.dispatched)
+                                            ? null
+                                            : () => unawaited(_delegateOnceToCloud(entry.delegation!)),
                                         label: Text(_t('仅本次委派 DeepSeek', 'Delegate Once to DeepSeek')),
                                       ),
                                     ),
@@ -791,13 +1096,30 @@ class _FamilyAssistantHomeState extends ConsumerState<FamilyAssistantHome> {
                     ),
             ),
 
-            // Composer bar: explicit 记一笔 / 查记录 / 发送
+            // Composer bar: explicit 记一笔 / 查记录 / 附件 / 发送
             Padding(
               padding: const EdgeInsets.fromLTRB(12, 6, 12, 10),
               child: Column(
                 mainAxisSize: MainAxisSize.min,
                 children: [
-                  Row(
+                  if (_attachment != null)
+                    Padding(
+                      padding: const EdgeInsets.only(bottom: 6),
+                      child: Row(
+                        children: [
+                          InputChip(
+                            label: Text(_attachment!.persistencePlaceholder),
+                            onDeleted: () {
+                              setState(() => _attachment = null);
+                              _invalidateDraftRevision();
+                            },
+                          ),
+                        ],
+                      ),
+                    ),
+                  Wrap(
+                    spacing: 8,
+                    runSpacing: 4,
                     children: [
                       OutlinedButton.icon(
                         key: const ValueKey('family-home-quick-note'),
@@ -805,12 +1127,17 @@ class _FamilyAssistantHomeState extends ConsumerState<FamilyAssistantHome> {
                         label: Text(_t('记一笔', 'Save Note')),
                         onPressed: identityReady ? _quickRecord : null,
                       ),
-                      const SizedBox(width: 8),
                       OutlinedButton.icon(
                         key: const ValueKey('family-home-quick-search'),
                         icon: const Icon(AppIcons.bookmark, size: 16),
                         label: Text(_t('查记录', 'Search')),
                         onPressed: identityReady ? _quickSearch : null,
+                      ),
+                      OutlinedButton.icon(
+                        key: const ValueKey('family-home-media-attach'),
+                        icon: const Icon(Icons.photo_outlined, size: 16),
+                        label: Text(_t('图文/语音', 'Media')),
+                        onPressed: identityReady ? () => unawaited(_openMediaSheet()) : null,
                       ),
                     ],
                   ),
@@ -848,6 +1175,96 @@ class _FamilyAssistantHomeState extends ConsumerState<FamilyAssistantHome> {
             ),
           ],
         ),
+      ),
+    );
+  }
+}
+
+class _GemmaModelStatusBar extends ConsumerWidget {
+  const _GemmaModelStatusBar({
+    required this.reloading,
+    required this.onReload,
+  });
+
+  final bool reloading;
+  final Future<void> Function() onReload;
+
+  static String _t(String zh, String en) => AppLocale.isChinese ? zh : en;
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final mlxStatus = ref.watch(familyMlxStatusProvider).asData?.value;
+    final gemmaReady = ref.watch(familyGemma4ModelReadyProvider);
+    final gemmaDownload = ref.watch(familyModelDownloadProvider.select((m) => m[mlxGemma4E2bModelId]));
+    final apiKey = ref.watch(settingsProvider.select((s) => s.apiKey));
+    final cs = Theme.of(context).colorScheme;
+
+    late final String label;
+    late final Color tone;
+    VoidCallback? action;
+    String? actionLabel;
+
+    if (gemmaDownload?.status == FamilyModelDownloadStatus.downloading) {
+      final pct = gemmaDownload!.fraction != null ? '${(gemmaDownload.fraction! * 100).floor()}%' : '…';
+      label = _t('正在下载 Gemma 4 E2B ($pct) · 仍可记一笔/查记录', 'Downloading Gemma 4 E2B ($pct)');
+      tone = cs.primary;
+    } else if (gemmaDownload?.status == FamilyModelDownloadStatus.paused) {
+      final pct = gemmaDownload!.fraction != null ? '${(gemmaDownload.fraction! * 100).floor()}%' : '…';
+      label = _t('Gemma 4 E2B 下载已暂停 ($pct)', 'Gemma 4 E2B download paused ($pct)');
+      tone = cs.secondary;
+      action = () => unawaited(ref.read(familyModelDownloadProvider.notifier).download(mlxGemma4E2bModelId));
+      actionLabel = _t('继续下载', 'Resume');
+    } else if (mlxStatus == null || !mlxStatus.inferenceWired) {
+      label = apiKey.trim().isNotEmpty
+          ? _t('本构建未启用端侧推理 · 已配置 DeepSeek Key', 'On-device runtime not linked · DeepSeek key set')
+          : _t('本机独立运行 · 本构建未启用端侧推理（可离线记事/查记录）', 'Standalone mode · Offline notes & search ready');
+      tone = cs.secondary;
+      action = () => Navigator.of(context).push(MaterialPageRoute<void>(builder: (_) => const FamilyPocketPage()));
+      actionLabel = _t('模型与设置', 'Models');
+    } else if (mlxStatus.safeModeTripped == mlxGemma4E2bSlot) {
+      label = _t('Gemma 4 E2B 上次加载异常已保护暂停 · 可手动重试', 'Gemma 4 E2B safe-mode paused · Manual retry available');
+      tone = cs.error;
+      action = reloading ? null : () => unawaited(onReload());
+      actionLabel = reloading ? _t('加载中…', 'Loading…') : _t('重试加载', 'Retry');
+    } else if (mlxStatus.thermalLevel == 'critical') {
+      label = _t('机身过热已暂停端侧推理 · 仍可记一笔/查记录', 'Thermal pause · Offline notes & search still work');
+      tone = cs.error;
+    } else if (!gemmaReady) {
+      label = _t('Gemma 4 E2B 未下载 · 可先离线记一笔/查记录', 'Gemma 4 E2B not downloaded · Notes & search ready');
+      tone = cs.secondary;
+      action = () => Navigator.of(context).push(MaterialPageRoute<void>(builder: (_) => const FamilyPocketPage()));
+      actionLabel = _t('下载模型', 'Download');
+    } else if (mlxStatus.activeBrainSlot != mlxGemma4E2bSlot) {
+      label = _t('Gemma 4 E2B 已安装待加载', 'Gemma 4 E2B installed · Ready to load');
+      tone = cs.primary;
+      action = reloading ? null : () => unawaited(onReload());
+      actionLabel = reloading ? _t('加载中…', 'Loading…') : _t('立即加载', 'Load');
+    } else {
+      label = _t('端侧 Gemma 4 E2B 已就绪（32K 离线可用）', 'On-device Gemma 4 E2B ready (32K offline)');
+      tone = Colors.green.shade700;
+    }
+
+    return Container(
+      key: const ValueKey('family-home-status-bar'),
+      width: double.infinity,
+      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
+      color: tone.withValues(alpha: 0.1),
+      child: Row(
+        children: [
+          Expanded(
+            child: Text(
+              label,
+              style: TextStyle(fontSize: 12.5, color: tone, fontWeight: FontWeight.w500),
+            ),
+          ),
+          if (action != null && actionLabel != null)
+            TextButton(
+              key: const ValueKey('family-home-status-action'),
+              onPressed: action,
+              style: TextButton.styleFrom(visualDensity: VisualDensity.compact),
+              child: Text(actionLabel),
+            ),
+        ],
       ),
     );
   }

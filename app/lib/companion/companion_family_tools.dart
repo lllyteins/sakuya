@@ -1,9 +1,24 @@
 import 'dart:convert';
 
+import 'package:crypto/crypto.dart';
+
 import '../family_kb/family_kb_store.dart';
 import '../state/family_presets.dart';
 import 'companion_agent_loop.dart' show CompanionAgentToolBinding;
 import 'companion_light.dart';
+
+int _fallbackBindingCounter = 0;
+
+/// Deterministic operation idempotency key for `family_kb_record` (Issue #11 R5 §2.1).
+String familyKbRecordOperationKey({
+  required String turnId,
+  required int step,
+  required String callId,
+}) {
+  final payload = jsonEncode([turnId, step, 'family_kb_record', callId]);
+  final hex = sha256.convert(utf8.encode(payload)).toString();
+  return 'tool_$hex';
+}
 
 /// FamilyPocket's local tools for the daily companion: search/record the
 /// device's FamilyKbStore, queue NAS MCP jobs offline, and delegate public web
@@ -19,12 +34,24 @@ List<CompanionAgentToolBinding> companionFamilyKbTools({
   }) queueMcp,
   required Future<String> Function(String query, {bool? deep}) onlineLookup,
   String? defaultScope,
+  String? operationSourceId,
+  int Function()? operationStep,
   DateTime Function() now = DateTime.now,
 }) {
   var counter = 0;
-  final fallbackScope = (defaultScope != null && preset.scopes.contains(defaultScope))
+  final effectiveTurnId = (operationSourceId != null && operationSourceId.trim().isNotEmpty)
+      ? operationSourceId.trim()
+      : 'binding_${++_fallbackBindingCounter}_${now().microsecondsSinceEpoch}';
+  final effectiveStep = operationStep ?? () => 0;
+  final authorizedScopes = FamilyKbStore.authorizedScopesForDevice(
+    preset.deviceId,
+    allowedScopes: preset.scopes,
+  ).toList();
+  final fallbackScope = (defaultScope != null && authorizedScopes.contains(defaultScope))
       ? defaultScope
-      : (preset.scopes.contains('real:family') ? 'real:family' : preset.scopes.first);
+      : (authorizedScopes.contains('real:family')
+          ? 'real:family'
+          : (authorizedScopes.isNotEmpty ? authorizedScopes.first : ''));
   CompanionAgentToolResult failure(String code, String message) => CompanionAgentToolResult(
     content: jsonEncode({'ok': false, 'code': code, 'message': message}),
     isError: true,
@@ -56,7 +83,12 @@ List<CompanionAgentToolBinding> companionFamilyKbTools({
         final rawLimit = call.input['limit'];
         final limit = rawLimit is int ? rawLimit.clamp(1, 10).toInt() : 5;
         try {
-          final cards = store.searchCardsFts(query.trim(), scopes: preset.scopes, limit: limit);
+          final cards = store.searchCardsFts(
+            query.trim(),
+            deviceId: preset.deviceId,
+            scopes: authorizedScopes,
+            limit: limit,
+          );
           return CompanionAgentToolResult(
             content: jsonEncode({
               'ok': true,
@@ -108,8 +140,6 @@ List<CompanionAgentToolBinding> companionFamilyKbTools({
         if (text.length > 2000) return failure('invalid_arguments', 'text is too long');
         final rawScope = call.input['scope'];
         final declaredScope = rawScope is String ? rawScope.trim() : '';
-        // R3.2: When the UI froze a target write scope for this turn, the model may NOT
-        // redirect the write to another scope (e.g. leaking private notes into real:family).
         if (defaultScope != null && declaredScope.isNotEmpty && declaredScope != fallbackScope) {
           return failure(
             'scope_mismatch',
@@ -117,8 +147,12 @@ List<CompanionAgentToolBinding> companionFamilyKbTools({
           );
         }
         final scope = declaredScope.isNotEmpty ? declaredScope : fallbackScope;
-        if (!preset.scopes.contains(scope)) {
+        if (scope.isEmpty || !authorizedScopes.contains(scope)) {
           return failure('scope_not_allowed', 'scope $scope is not allowed for this device');
+        }
+        final callId = call.id.trim();
+        if (callId.isEmpty) {
+          return failure('invalid_call_id', 'call.id must not be empty');
         }
         final rawKind = call.input['kind'];
         var kind = 'fact';
@@ -127,19 +161,18 @@ List<CompanionAgentToolBinding> companionFamilyKbTools({
         }
         try {
           final ts = now();
-          counter += 1;
-          // R5.2/R5.3: Operation identity is controlled by the app (device + stable call.id),
-          // NEVER trusting model-supplied `source_id` as a DB primary key.
-          final callId = call.id.trim();
-          final opKey = callId.isNotEmpty
-              ? 'tool_${preset.deviceId}_$callId'
-              : 'tool_${preset.deviceId}_${ts.microsecondsSinceEpoch}_$counter';
+          final step = effectiveStep();
+          final opKey = familyKbRecordOperationKey(
+            turnId: effectiveTurnId,
+            step: step,
+            callId: callId,
+          );
           if (kind == 'fact' || kind == 'episode') {
             final result = store.saveLocalMemoryCardChecked(
               deviceId: preset.deviceId,
               sourceId: opKey,
               scope: scope,
-              allowedScopes: preset.scopes,
+              allowedScopes: authorizedScopes,
               kind: kind,
               title: text.length > 24 ? text.substring(0, 24) : text,
               bodyText: text,
@@ -173,23 +206,39 @@ List<CompanionAgentToolBinding> companionFamilyKbTools({
                 );
             }
           }
-          final eventId = 'family_${opKey}_voice';
-          final seq = store.appendRawEvent(
+          final voiceResult = store.saveLocalVoiceNoteChecked(
             deviceId: preset.deviceId,
-            eventId: eventId,
+            sourceId: opKey,
             scope: scope,
-            kind: kind,
-            payload: {'text': text, 'source': 'companion'},
-            createdAtMs: ts.millisecondsSinceEpoch,
+            allowedScopes: authorizedScopes,
+            text: text,
+            source: 'companion',
+            nowMs: ts.millisecondsSinceEpoch,
           );
-          return CompanionAgentToolResult(
-            content: jsonEncode({
-              'ok': true,
-              'seq': seq,
-              'scope': scope,
-              'queued_for_nas_sync': true,
-            }),
-          );
+          switch (voiceResult.outcome) {
+            case SaveLocalCardOutcome.created:
+            case SaveLocalCardOutcome.replayed:
+              return CompanionAgentToolResult(
+                content: jsonEncode({
+                  'ok': true,
+                  'outcome': voiceResult.outcome.name,
+                  'event_id': voiceResult.cardId,
+                  'scope': scope,
+                  'local_distilled': false,
+                  'queued_for_nas_sync': voiceResult.outcome == SaveLocalCardOutcome.created,
+                }),
+              );
+            case SaveLocalCardOutcome.conflict:
+              return failure(
+                'operation_conflict',
+                '操作标识冲突（相同调用 ID 携带不同内容或类型），未写入数据库。',
+              );
+            case SaveLocalCardOutcome.rejected:
+              return failure(
+                voiceResult.reason ?? 'record_rejected',
+                '写入本地语音笔记被拒绝：${voiceResult.reason ?? 'rejected'}',
+              );
+          }
         } catch (error) {
           return failure('record_failed', '写入本地家庭知识库失败：$error');
         }

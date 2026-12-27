@@ -141,6 +141,7 @@ class ModelRequestContext extends ModelCancellation {
     this.preparedBody = false,
     this.allowEmptyKey = false,
     this.endpointOverride,
+    this.localSession,
     this.onResponseStarted,
     this.onResponseBytes,
     this.onResponseSecret,
@@ -155,6 +156,11 @@ class ModelRequestContext extends ModelCancellation {
   /// An explicit per-request endpoint; omitted by native callers. Helper proxy
   /// URLs preserve their selected path without the native DeepSeek beta suffix.
   final Uri? endpointOverride;
+
+  /// Random 32-hex session tag for local Gemma KV cache reuse on primary chat
+  /// turns. Stripped from user headers and injected only on trusted loopback
+  /// `/v1/chat/completions` primary requests.
+  final String? localSession;
 
   /// Optional raw transport evidence for opt-in SPreset logs. Observers are
   /// synchronous, detached from response ownership and cannot alter retries.
@@ -247,11 +253,17 @@ class TavernModelClient {
     http.Client Function()? clientFactory,
     this.idleTimeout = const Duration(minutes: 5),
     this.onUsageSettled,
+    this.activeRoute,
   }) : _clientFactory = clientFactory ?? http.Client.new;
 
   /// Once per actual HTTP attempt, including retries. A clean terminal response
   /// determines whether the latest report can be treated as final.
   final void Function(ModelUsageReport? report, {required bool partial})? onUsageSettled;
+
+  /// Optional route supplier injected by mobile hosts. Before every actual send
+  /// and retry, URI, model, payload.model, deepseek flag, and auxiliary
+  /// permission are verified against the active route; any mismatch cancels.
+  final TavernModelConfig Function()? activeRoute;
 
   final http.Client Function() _clientFactory;
   final Duration idleTimeout;
@@ -294,6 +306,7 @@ class TavernModelClient {
       final uri = cancellation is ModelRequestContext && cancellation.endpointOverride != null
           ? cancellation.endpointOverride!
           : endpoint(config);
+      _verifyActiveRoute(config, uri, payload);
       for (var attempt = 0; ; attempt++) {
         try {
           await for (final delta in _generateAttempt(
@@ -301,6 +314,7 @@ class TavernModelClient {
             uri,
             key,
             headers,
+            payload,
             encodedBody,
             payload['stream'] != false,
             cancellation,
@@ -330,7 +344,7 @@ class TavernModelClient {
       throw const TavernModelException(TavernFailure.network, 'http_transport_failed');
     } on FormatException {
       cancellation.check();
-      throw const TavernModelException(TavernFailure.server, 'invalid_response_format');
+      throw TavernModelException(TavernFailure.server, config.isLocalGemma ? 'incomplete' : 'invalid_response_format');
     } catch (_) {
       cancellation.check();
       // Do not expose callback/transport exception text: it may contain a key
@@ -339,11 +353,51 @@ class TavernModelClient {
     }
   }
 
+  void _verifyActiveRoute(TavernModelConfig config, Uri uri, Map<String, Object?> payload) {
+    final routeSupplier = activeRoute;
+    if (routeSupplier == null) return;
+    final current = routeSupplier();
+    if (config.auxiliaryRequest) {
+      if (current.isLocalGemma || !current.allowCloudAuxiliary || (current.deferAuxiliary && current.auxiliary == null)) {
+        throw const TavernModelException(TavernFailure.cancelled, 'route_changed');
+      }
+      final expected =
+          current.auxiliary ??
+          TavernModelConfig(
+            apiKey: current.apiKey,
+            baseUrl: current.directorEndpoint ?? current.baseUrl,
+            model: current.deepseek ? 'deepseek-flash' : current.model,
+            deepseek: current.deepseek,
+            headers: current.headers,
+            isLocalGemma: current.isLocalGemma,
+            auxiliaryRequest: true,
+            allowCloudAuxiliary: current.allowCloudAuxiliary,
+            deferAuxiliary: current.deferAuxiliary,
+            directorEndpoint: current.directorEndpoint,
+          );
+      if (endpoint(expected) != uri ||
+          expected.model != config.model ||
+          payload['model'] != config.model ||
+          expected.deepseek != config.deepseek) {
+        throw const TavernModelException(TavernFailure.cancelled, 'route_changed');
+      }
+      return;
+    }
+    if (endpoint(current) != uri ||
+        current.model != config.model ||
+        payload['model'] != config.model ||
+        current.deepseek != config.deepseek ||
+        current.isLocalGemma != config.isLocalGemma) {
+      throw const TavernModelException(TavernFailure.cancelled, 'route_changed');
+    }
+  }
+
   Stream<ModelDelta> _generateAttempt(
     TavernModelConfig config,
     Uri uri,
     String? key,
     Map<String, String> headers,
+    Map<String, Object?> payload,
     String encodedBody,
     bool streaming,
     ModelCancellation cancellation, {
@@ -356,12 +410,24 @@ class TavernModelClient {
     var finished = false;
     try {
       cancellation.check();
+      _verifyActiveRoute(config, uri, payload);
+      final rawSession = cancellation is ModelRequestContext ? cancellation.localSession : null;
+      final injectSession =
+          config.isLocalGemma &&
+          !config.auxiliaryRequest &&
+          _isTrustedLocalLoopback(uri) &&
+          rawSession != null &&
+          _localSessionPattern.hasMatch(rawSession);
       final request = http.AbortableRequest('POST', uri, abortTrigger: cancellation.whenCancelled)
+        ..followRedirects = false
         ..headers.addAll({
           'Content-Type': 'application/json',
           for (final entry in headers.entries)
-            if (key == null || key.isEmpty || entry.key.toLowerCase() != 'authorization') entry.key: entry.value,
+            if (entry.key.toLowerCase() != 'x-fp-session' &&
+                (key == null || key.isEmpty || entry.key.toLowerCase() != 'authorization'))
+              entry.key: entry.value,
           if (key != null && key.isNotEmpty) 'Authorization': 'Bearer $key',
+          if (injectSession) 'x-fp-session': rawSession,
         })
         ..body = encodedBody;
       client = _clientFactory();
@@ -387,6 +453,9 @@ class TavernModelClient {
         rethrow;
       } on http.ClientException {
         cancellation.check();
+        if (config.isLocalGemma) {
+          throw const TavernModelException(TavernFailure.network, 'interrupted');
+        }
         throw const _RetryableModelException(TavernModelException(TavernFailure.network, 'http_transport_failed'));
       }
       cancellation.check();
@@ -407,6 +476,12 @@ class TavernModelClient {
           // interrupted. Do not substitute raw transport exception messages.
           error = 'error_response_body_unavailable';
         }
+        if (config.isLocalGemma) {
+          throw _localApiError(response.statusCode, error);
+        }
+        if (response.statusCode == 503 && _extractFixedLocalErrorCode(error) == 'model_busy') {
+          throw const TavernModelException(TavernFailure.busy, 'model_busy');
+        }
         final failure = _apiError(response.statusCode, error, key, headers.values);
         if (response.statusCode >= 500 && response.statusCode < 600) {
           throw _RetryableModelException(failure);
@@ -417,7 +492,11 @@ class TavernModelClient {
       if (!streaming) {
         final text = await cancellation.wait(utf8.decodeStream(responseBytes).timeout(idleTimeout));
         cancellation.check();
-        final result = _object(jsonDecode(text));
+        final decoded = jsonDecode(text);
+        if (config.isLocalGemma && decoded is! Map<String, dynamic>) {
+          throw const TavernModelException(TavernFailure.server, 'incomplete');
+        }
+        final result = _object(decoded);
         if (result.containsKey('usage')) {
           usageReport = _providerUsageReport(
             result['usage'],
@@ -427,9 +506,14 @@ class TavernModelClient {
           );
           _observeUsage(cancellation, usageReport);
         }
-        if (result['error'] != null) throw _apiError(200, text, key, headers.values);
+        if (result['error'] != null) {
+          throw config.isLocalGemma ? _localApiError(200, text) : _apiError(200, text, key, headers.values);
+        }
         final choice = _firstChoice(result);
         final message = _object(choice['message']);
+        if (config.isLocalGemma && (choice.isEmpty || message.isEmpty)) {
+          throw const TavernModelException(TavernFailure.server, 'incomplete');
+        }
         // The complete nonstream body and actual message are already present.
         // Do not fabricate absence for a malformed completion envelope.
         if (usageReport == null && choice.isNotEmpty && message.isNotEmpty) {
@@ -459,6 +543,9 @@ class TavernModelClient {
           throw const TavernModelException(TavernFailure.server, 'invalid_completion_response');
         }
         final reason = choice['finish_reason'] as String?;
+        if (config.isLocalGemma && !_validLocalFinishReasons.contains(reason)) {
+          throw const TavernModelException(TavernFailure.server, 'incomplete');
+        }
         _checkFinish(reason);
         cancellation.check();
         if (cancellation is ModelRequestContext && cancellation.onResponseFrame != null) {
@@ -499,7 +586,11 @@ class TavernModelClient {
           }
           break;
         }
-        final data = _object(jsonDecode(event));
+        final decoded = jsonDecode(event);
+        if (config.isLocalGemma && decoded is! Map<String, dynamic>) {
+          throw const TavernModelException(TavernFailure.server, 'incomplete');
+        }
+        final data = _object(decoded);
         // Top-level presence is independent of choice/delta shape. Deliver it
         // before this payload can yield text or fail on another response field.
         if (data.containsKey('usage')) {
@@ -511,8 +602,16 @@ class TavernModelClient {
           );
           _observeUsage(cancellation, usageReport);
         }
-        if (data['error'] != null) throw _apiError(200, event, key, headers.values);
+        if (data['error'] != null) {
+          throw config.isLocalGemma ? _localApiError(200, event) : _apiError(200, event, key, headers.values);
+        }
         final choice = _firstChoice(data);
+        if (config.isLocalGemma &&
+            choice.containsKey('delta') &&
+            choice['delta'] != null &&
+            choice['delta'] is! Map<String, dynamic>) {
+          throw const TavernModelException(TavernFailure.server, 'incomplete');
+        }
         final delta = _object(choice['delta']);
         final projection = _projectResponseText(cancellation, true, data);
         assistant.add(delta, streaming: true);
@@ -563,7 +662,11 @@ class TavernModelClient {
         _observeUsage(cancellation, usageReport);
       }
       cancellation.check();
-      if (!sawDone && !sawFinish) {
+      if (config.isLocalGemma) {
+        if (!sawDone || !sawFinish || !_validLocalFinishReasons.contains(finishReason)) {
+          throw const TavernModelException(TavernFailure.server, 'incomplete');
+        }
+      } else if (!sawDone && !sawFinish) {
         throw const TavernModelException(TavernFailure.network, 'stream_ended_before_finish');
       }
       _checkFinish(finishReason);
@@ -827,6 +930,69 @@ bool _isContextLengthError(String body) {
   } on FormatException {
     return false;
   }
+}
+
+final _localSessionPattern = RegExp(r'^[0-9a-f]{32}$');
+
+bool _isTrustedLocalLoopback(Uri uri) =>
+    uri.scheme == 'http' &&
+    uri.host == '127.0.0.1' &&
+    uri.hasPort &&
+    uri.port > 0 &&
+    uri.userInfo.isEmpty &&
+    uri.path == '/v1/chat/completions';
+
+const _fixedLocalErrorCodes = {
+  'model_busy',
+  'memory_budget',
+  'context_too_long',
+  'budget',
+  'cancelled',
+  'interrupted',
+  'incomplete',
+  'tool_rejected',
+  'generation_failed',
+};
+
+const _validLocalFinishReasons = {'stop', 'length', 'tool_calls', 'content_filter'};
+
+String? _extractFixedLocalErrorCode(String body) {
+  try {
+    final decoded = jsonDecode(body);
+    if (decoded is! Map<String, dynamic>) return null;
+    final error = _object(decoded['error']);
+    final code = error['code'] ?? decoded['code'];
+    if (code is String && _fixedLocalErrorCodes.contains(code)) return code;
+  } on FormatException {
+    // Non-JSON error body; fall through to status mapping.
+  }
+  return null;
+}
+
+TavernModelException _localFailureForCode(String code) => switch (code) {
+  'model_busy' => const TavernModelException(TavernFailure.busy, 'model_busy'),
+  'context_too_long' => const TavernModelException(TavernFailure.contextTooLong, 'context_too_long'),
+  'cancelled' => const TavernModelException(TavernFailure.cancelled, 'cancelled'),
+  'memory_budget' => const TavernModelException(TavernFailure.server, 'memory_budget'),
+  'budget' => const TavernModelException(TavernFailure.server, 'budget'),
+  'interrupted' => const TavernModelException(TavernFailure.network, 'interrupted'),
+  'incomplete' => const TavernModelException(TavernFailure.server, 'incomplete'),
+  'tool_rejected' => const TavernModelException(TavernFailure.toolFailure, 'tool_rejected'),
+  _ => const TavernModelException(TavernFailure.server, 'generation_failed'),
+};
+
+TavernModelException _localApiError(int status, String body) {
+  final code = _extractFixedLocalErrorCode(body);
+  if (code != null) return _localFailureForCode(code);
+  if (_isContextLengthError(body)) {
+    return const TavernModelException(TavernFailure.contextTooLong, 'context_too_long');
+  }
+  return switch (status) {
+    401 || 403 => const TavernModelException(TavernFailure.badKey, 'unauthorized'),
+    429 || 503 => const TavernModelException(TavernFailure.busy, 'model_busy'),
+    400 || 422 => const TavernModelException(TavernFailure.invalidParameters, 'invalid_parameters'),
+    _ => const TavernModelException(TavernFailure.server, 'generation_failed'),
+  };
 }
 
 TavernModelException _apiError(int status, String body, String? key, Iterable<String> headerValues) {

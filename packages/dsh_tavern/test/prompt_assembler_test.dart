@@ -749,6 +749,121 @@ void main() {
     expect(_contents(known).take(2), ['REPLACED', 'REPLACED']);
     expect(_contents(known), isNot(contains('NOTE')));
   });
+
+  group('local Gemma preset and history budget', () {
+    test('untouched factory template upgrades runtime copy only and preserves raw export', () {
+      final rawFactory = ChatPreset.stDefault().raw;
+      final local = ChatPreset(rawFactory, localGemma: true);
+      final cloud = ChatPreset(rawFactory, localGemma: false);
+
+      expect(local.executionSettings['openai_max_context'], 32000 - 512);
+      expect(local.executionSettings['openai_max_tokens'], 768);
+      final localPrompts = (local.executionSettings['prompts'] as List<Object?>).whereType<Map<String, Object?>>();
+      final mainContent = localPrompts.firstWhere((p) => p['identifier'] == 'main')['content'] as String;
+      final auxContent = localPrompts.firstWhere((p) => p['identifier'] == 'nsfw')['content'] as String;
+      final postContent = localPrompts.firstWhere((p) => p['identifier'] == 'jailbreak')['content'] as String;
+      expect(mainContent, contains('400–800'));
+      expect(mainContent, contains('3–6'));
+      expect(auxContent, isNotEmpty);
+      expect(postContent, isNotEmpty);
+
+      // Raw export stays lossless and cloud preset is untouched.
+      expect(local.raw, rawFactory);
+      expect(jsonDecode(local.encode()), rawFactory);
+      expect(cloud.executionSettings['openai_max_tokens'], 300);
+      expect(cloud.executionSettings['openai_max_context'], 4095);
+    });
+
+    test('user-modified and imported presets keep custom prompts, max_tokens, and unknown fields', () {
+      final importedRaw = <String, Object?>{
+        ...ChatPreset.stDefault().raw,
+        'openai_max_context': 128000,
+        'openai_max_tokens': 2048,
+        'temperature': 0.77,
+        'custom_extension_field': {'keep': true},
+      };
+      final local = ChatPreset(importedRaw, localGemma: true);
+      expect(local.executionSettings['openai_max_context'], 32000 - 512);
+      expect(local.executionSettings['openai_max_tokens'], 2048);
+      expect(local.executionSettings['temperature'], 0.77);
+      expect(local.raw['custom_extension_field'], {'keep': true});
+      expect(jsonDecode(local.encode()), importedRaw);
+
+      final assembled = const PromptAssembler().assemble(
+        PromptInput(
+          preset: local,
+          card: const {'name': 'Whale'},
+          history: const [PromptHistoryMessage(id: 'u1', role: 'user', content: 'Hello')],
+          model: 'gemma4_e2b',
+          deepseek: false,
+        ),
+      );
+      expect(assembled.budget, 32000 - 512 - 2048);
+      expect(assembled.budget, 29440);
+    });
+
+    test('local Gemma disables chunked trimming and preserves exact consecutive prefix', () {
+      final preset = ChatPreset({...ChatPreset.stDefault().raw, 'openai_max_tokens': 768}, localGemma: true);
+      final turn1 = const PromptAssembler().assemble(
+        PromptInput(
+          preset: preset,
+          card: const {'name': 'Whale'},
+          history: const [PromptHistoryMessage(id: 'u1', role: 'user', content: 'First hello')],
+          model: 'gemma4_e2b',
+          deepseek: false,
+        ),
+      );
+      expect(turn1.historyWindow, isNull);
+      final turn1Messages = turn1.body['messages'] as List<Object?>;
+
+      final turn2 = const PromptAssembler().assemble(
+        PromptInput(
+          preset: preset,
+          card: const {'name': 'Whale'},
+          history: const [
+            PromptHistoryMessage(id: 'u1', role: 'user', content: 'First hello'),
+            PromptHistoryMessage(id: 'a1', role: 'assistant', content: 'Exact assistant reply.'),
+            PromptHistoryMessage(id: 'u2', role: 'user', content: 'Second question'),
+          ],
+          model: 'gemma4_e2b',
+          deepseek: false,
+        ),
+      );
+      expect(turn2.historyWindow, isNull);
+      final turn2Messages = turn2.body['messages'] as List<Object?>;
+      expect(turn2Messages.length, turn1Messages.length + 2);
+      // Every message from turn 1 matches turn 2's prefix verbatim.
+      for (var i = 0; i < turn1Messages.length; i++) {
+        expect(turn2Messages[i], turn1Messages[i]);
+      }
+      expect((turn2Messages[turn1Messages.length] as Map<String, Object?>)['content'], 'Exact assistant reply.');
+      expect((turn2Messages[turn1Messages.length + 1] as Map<String, Object?>)['content'], 'Second question');
+    });
+
+    test('local Gemma never silently drops an oversized latest user message', () {
+      final smallLocal = ChatPreset(
+        {...ChatPreset.stDefault().raw, 'openai_max_context': 120, 'openai_max_tokens': 20},
+        localGemma: true,
+      );
+      final hugeUser = 'x' * 2000;
+      expect(
+        () => const PromptAssembler().assemble(
+          PromptInput(
+            preset: smallLocal,
+            card: const {'name': 'Whale'},
+            history: [
+              const PromptHistoryMessage(id: 'u1', role: 'user', content: 'earlier'),
+              const PromptHistoryMessage(id: 'a1', role: 'assistant', content: 'ok'),
+              PromptHistoryMessage(id: 'u2', role: 'user', content: hugeUser),
+            ],
+            model: 'gemma4_e2b',
+            deepseek: false,
+          ),
+        ),
+        throwsA(isA<PromptBudgetExceeded>()),
+      );
+    });
+  });
 }
 
 final class _MessageCounter implements PromptTokenCounter {

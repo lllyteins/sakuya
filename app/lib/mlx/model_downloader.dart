@@ -1,11 +1,27 @@
 import 'dart:convert';
 import 'dart:io';
+import 'dart:isolate';
 
 import 'package:crypto/crypto.dart';
 
+/// Thrown when a transfer stops early (normal EOF or network drop) with a valid
+/// partial `.tmp` file preserved on disk for byte-offset resume.
+class ResumableDownloadException implements Exception {
+  const ResumableDownloadException(this.receivedBytes, this.expectedBytes);
+  final int receivedBytes;
+  final int expectedBytes;
+
+  @override
+  String toString() => 'ResumableDownloadException($receivedBytes/$expectedBytes)';
+}
+
 /// Resumable HTTP Range downloader for public cloud (HF / hf-mirror) & NAS static models.
-/// Downloads into `<target>.tmp`, verifies SHA-256 (for LFS/NAS blobs) or exact size + JSON
-/// validity (for non-LFS metadata files), handles HTTP 416 cleanly, and atomically renames.
+/// - Streams SHA-256 verification inside a background [Isolate.run] so large files
+///   (e.g. 2.48 GB `.litertlm`) never block the Flutter UI isolate.
+/// - Verifies `Content-Range` start offset on HTTP 206, never appends on HTTP 200,
+///   retries HTTP 416 at most once from byte 0.
+/// - Preserves partial `.tmp` on short EOF for accurate offset resume; deletes invalid
+///   complete payloads before they can be published.
 class ModelDownloader {
   ModelDownloader({HttpClient? client}) : _client = client ?? HttpClient();
 
@@ -18,16 +34,23 @@ class ModelDownloader {
     int? expectedBytes,
     String? bearerToken,
     void Function(int receivedBytes, int totalBytes)? onProgress,
+    bool Function()? shouldContinue,
     bool allowRetryOn416 = true,
   }) async {
     final normalizedSha = expectedSha256?.trim().toLowerCase();
     final hasSha = normalizedSha != null && normalizedSha.length == 64;
 
     if (await targetFile.exists()) {
+      final targetLen = await targetFile.length();
       if (hasSha) {
-        if (await _sha256File(targetFile) == normalizedSha) return targetFile;
+        if ((expectedBytes == null || expectedBytes <= 0 || targetLen == expectedBytes) &&
+            await sha256FileInIsolate(targetFile.path) == normalizedSha) {
+          onProgress?.call(targetLen, expectedBytes ?? targetLen);
+          return targetFile;
+        }
       } else if (expectedBytes != null && expectedBytes > 0) {
-        if (await targetFile.length() == expectedBytes && await _validIfJson(targetFile)) {
+        if (targetLen == expectedBytes && await _validIfJson(targetFile)) {
+          onProgress?.call(targetLen, expectedBytes);
           return targetFile;
         }
       }
@@ -35,15 +58,29 @@ class ModelDownloader {
 
     await targetFile.parent.create(recursive: true);
     final tmpFile = File('${targetFile.path}.tmp');
-    // Non-SHA files are small (<10 MB); always download clean from byte 0 to avoid corrupt partial merges.
     if (!hasSha && await tmpFile.exists()) {
       await tmpFile.delete();
     }
-    final existingLen = (hasSha && await tmpFile.exists()) ? await tmpFile.length() : 0;
-    if (hasSha && expectedBytes != null && expectedBytes > 0 && existingLen > expectedBytes) {
-      await tmpFile.delete();
+    var resumeFrom = 0;
+    if (hasSha && await tmpFile.exists()) {
+      final tmpLen = await tmpFile.length();
+      if (expectedBytes != null && expectedBytes > 0) {
+        if (tmpLen > expectedBytes) {
+          await tmpFile.delete();
+        } else if (tmpLen == expectedBytes) {
+          final actual = await sha256FileInIsolate(tmpFile.path);
+          if (actual == normalizedSha) {
+            onProgress?.call(tmpLen, expectedBytes);
+            return tmpFile.rename(targetFile.path);
+          }
+          await tmpFile.delete();
+        } else {
+          resumeFrom = tmpLen;
+        }
+      } else {
+        resumeFrom = tmpLen;
+      }
     }
-    final resumeFrom = (hasSha && await tmpFile.exists()) ? await tmpFile.length() : 0;
 
     final req = await _client.getUrl(url).timeout(const Duration(seconds: 20));
     if (bearerToken != null && bearerToken.isNotEmpty) {
@@ -64,15 +101,27 @@ class ModelDownloader {
         expectedBytes: expectedBytes,
         bearerToken: bearerToken,
         onProgress: onProgress,
+        shouldContinue: shouldContinue,
         allowRetryOn416: false,
       );
     }
+
     final isPartial = resp.statusCode == HttpStatus.partialContent;
     if (resp.statusCode != HttpStatus.ok && !isPartial) {
       await resp.drain<void>();
-      throw HttpException('Download failed with HTTP ${resp.statusCode}', uri: url);
+      throw HttpException('HTTP ${resp.statusCode}', uri: url);
     }
 
+    if (isPartial) {
+      final contentRange = resp.headers.value(HttpHeaders.contentRangeHeader) ?? '';
+      final startOffset = _parseContentRangeStart(contentRange);
+      if (startOffset == null || startOffset != resumeFrom) {
+        await resp.drain<void>();
+        throw const FormatException('content_range_mismatch');
+      }
+    }
+
+    // HTTP 200 MUST overwrite from byte 0 — never append.
     final sink = tmpFile.openWrite(mode: isPartial ? FileMode.append : FileMode.write);
     var received = isPartial ? resumeFrom : 0;
     final total = resp.contentLength >= 0
@@ -81,6 +130,10 @@ class ModelDownloader {
 
     try {
       await for (final chunk in resp.timeout(const Duration(seconds: 60))) {
+        if (shouldContinue != null && !shouldContinue()) {
+          await sink.flush();
+          throw ResumableDownloadException(received, expectedBytes ?? total);
+        }
         sink.add(chunk);
         received += chunk.length;
         onProgress?.call(received, total);
@@ -90,21 +143,33 @@ class ModelDownloader {
       await sink.close();
     }
 
-    if (expectedBytes != null && expectedBytes > 0 && received != expectedBytes) {
-      await tmpFile.delete();
-      throw StateError('Size mismatch for ${targetFile.path}: expected $expectedBytes got $received');
+    if (expectedBytes != null && expectedBytes > 0) {
+      if (received < expectedBytes) {
+        // Normal short EOF: preserve partial `.tmp` for byte-offset resume!
+        throw ResumableDownloadException(received, expectedBytes);
+      }
+      if (received > expectedBytes) {
+        await tmpFile.delete();
+        throw StateError('storage_size_mismatch');
+      }
     }
     if (hasSha) {
-      final actual = await _sha256File(tmpFile);
+      final actual = await sha256FileInIsolate(tmpFile.path);
       if (actual != normalizedSha) {
         await tmpFile.delete();
-        throw StateError('SHA-256 mismatch for ${targetFile.path}: expected $normalizedSha got $actual');
+        throw StateError('source_sha256_mismatch');
       }
     } else if (!await _validIfJson(tmpFile, targetPath: targetFile.path)) {
       await tmpFile.delete();
-      throw StateError('Invalid JSON payload downloaded for ${targetFile.path}');
+      throw StateError('source_invalid_json');
     }
     return tmpFile.rename(targetFile.path);
+  }
+
+  static int? _parseContentRangeStart(String header) {
+    final m = RegExp(r'^bytes\s+(\d+)-(\d+)/(\d+|\*)$', caseSensitive: false).firstMatch(header.trim());
+    if (m == null) return null;
+    return int.tryParse(m.group(1)!);
   }
 
   static Future<bool> _validIfJson(File file, {String? targetPath}) async {
@@ -118,8 +183,11 @@ class ModelDownloader {
     }
   }
 
-  static Future<String> _sha256File(File file) async {
-    final digest = await sha256.bind(file.openRead()).first;
-    return digest.toString().toLowerCase();
+  /// Computes lowercase hex SHA-256 of [filePath] in a background isolate.
+  static Future<String> sha256FileInIsolate(String filePath) {
+    return Isolate.run(() async {
+      final digest = await sha256.bind(File(filePath).openRead()).first;
+      return digest.toString().toLowerCase();
+    });
   }
 }

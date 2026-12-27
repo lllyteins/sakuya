@@ -77,6 +77,7 @@ class TavernSettings {
     this.canvas = false,
     this.lowPower = false,
     this.preferLocalGemma = false,
+    this.deepSeekFlashOptIn = false,
     this.costAlert = 0,
     this.loaded = false,
   });
@@ -131,9 +132,13 @@ class TavernSettings {
   final bool lowPower;
 
   /// Explicit persisted preference for the on-device Gemma 4 E2B loopback
-  /// route in Tavern. [MlxSlotArbiter] decides when the exclusive brain slot
-  /// is actually loaded; this value alone never switches native slots.
+  /// route in Tavern.
   final bool preferLocalGemma;
+
+  /// Explicit opt-in on standalone iOS to use cloud DeepSeek V4.1 Flash (`deepseek-flash`)
+  /// for Tavern primary chat. When false (default), standalone iOS ALWAYS routes Tavern
+  /// primary chat to local Gemma 4 E2B and never infers cloud consent from legacy channels or keys.
+  final bool deepSeekFlashOptIn;
 
   /// 单回合费用提醒: a turn whose reply cost more than this (US dollars, at
   /// DeepSeek's list prices) is said to over the composer. One of
@@ -183,6 +188,7 @@ class TavernSettings {
     bool? canvas,
     bool? lowPower,
     bool? preferLocalGemma,
+    bool? deepSeekFlashOptIn,
     double? costAlert,
   }) => TavernSettings(
     model: model ?? this.model,
@@ -204,6 +210,7 @@ class TavernSettings {
     canvas: canvas ?? this.canvas,
     lowPower: lowPower ?? this.lowPower,
     preferLocalGemma: preferLocalGemma ?? this.preferLocalGemma,
+    deepSeekFlashOptIn: deepSeekFlashOptIn ?? this.deepSeekFlashOptIn,
     costAlert: costAlert ?? this.costAlert,
     loaded: true,
   );
@@ -231,6 +238,7 @@ class TavernSettingsController extends Notifier<TavernSettings> {
   static const canvasKey = 'tavern.canvas';
   static const lowPowerKey = 'tavern.lowPower';
   static const preferLocalGemmaKey = 'tavern.preferLocalGemma';
+  static const deepSeekFlashOptInKey = 'tavern.deepSeekFlashOptIn';
   static const costAlertKey = 'tavern.costAlert';
 
   @override
@@ -271,6 +279,7 @@ class TavernSettingsController extends Notifier<TavernSettings> {
         canvas: prefs.getBool(canvasKey) ?? false,
         lowPower: prefs.getBool(lowPowerKey) ?? false,
         preferLocalGemma: prefs.getBool(preferLocalGemmaKey) ?? false,
+        deepSeekFlashOptIn: prefs.getBool(deepSeekFlashOptInKey) ?? false,
         costAlert: _within(prefs.getDouble(costAlertKey), tavernCostAlertRange, 0),
         loaded: true,
       );
@@ -406,6 +415,12 @@ class TavernSettingsController extends Notifier<TavernSettings> {
   Future<void> setPreferLocalGemma(bool prefer) async {
     state = state.copyWith(preferLocalGemma: prefer);
     await _save((prefs) => prefs.setBool(preferLocalGemmaKey, prefer));
+  }
+
+  /// Explicitly opts in/out of cloud DeepSeek V4.1 Flash on standalone iOS.
+  Future<void> setDeepSeekFlashOptIn(bool optIn) async {
+    state = state.copyWith(deepSeekFlashOptIn: optIn);
+    await _save((prefs) => prefs.setBool(deepSeekFlashOptInKey, optIn));
   }
 
   /// [id]'s headers; none when the secure storage cannot be read (the

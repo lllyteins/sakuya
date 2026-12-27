@@ -88,25 +88,12 @@ final class MlxTtsEngine: NSObject, AVSpeechSynthesizerDelegate {
     audioSession.release()
   }
 
-  /// On-device 4-second custom voicepack encoding: evicts the 4B brain slot first so the
-  /// Qwen3-TTS audio encoder never overlaps with LLM weights in 8 GB unified memory.
+  /// On-device custom voicepack encoding is unavailable until MLXAudioTTS is wired.
+  /// Returns `false` honestly without evicting Gemma 4 E2B or writing fake manifests.
   func encodeCustomVoicepack(rawPcmPath: String, emotionTag: String, outputVoicepackPath: String) -> Bool {
+    guard Self.ttsWired else { return false }
     guard FileManager.default.fileExists(atPath: rawPcmPath) else { return false }
-    return MlxSlotManager.shared.withBrainEvicted {
-      let outDir = URL(fileURLWithPath: outputVoicepackPath)
-      try? FileManager.default.createDirectory(at: outDir, withIntermediateDirectories: true)
-      let manifest: [String: Any] = [
-        "speakerId": outDir.deletingPathExtension().lastPathComponent,
-        "displayName": outDir.deletingPathExtension().lastPathComponent,
-        "model": "Qwen3-TTS-12Hz-0.6B",
-        "sampleRate": 24000,
-        "emotions": [emotionTag],
-      ]
-      if let data = try? JSONSerialization.data(withJSONObject: manifest, options: [.prettyPrinted]) {
-        try? data.write(to: outDir.appendingPathComponent("manifest.json"))
-      }
-      return true
-    }
+    return false
   }
 
   private func speakWithSystemVoice(utteranceId: String, text: String) {

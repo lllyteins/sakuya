@@ -166,8 +166,8 @@ class _DshAppState extends ConsumerState<DshApp> with WidgetsBindingObserver {
     if (state == AppLifecycleState.resumed) {
       ref.read(_appForegroundHooksProvider)();
       ref.invalidate(familyMlxStatusProvider);
-      ref.invalidate(familyQwen35ModelReadyProvider);
       ref.invalidate(familyGemma4ModelReadyProvider);
+      unawaited(ref.read(mlxSlotArbiterProvider.notifier).onForegroundResume());
       unawaited(ref.read(familySyncControllerProvider.notifier).syncIfHome());
     }
   }

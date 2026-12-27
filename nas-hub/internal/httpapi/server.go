@@ -237,9 +237,23 @@ func (s *Server) handleHandshake(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusForbidden, map[string]string{"error": "device_id does not match token"})
 		return
 	}
+	allowed, _ := r.Context().Value(ctxAllowedScopesKey).([]string)
+	for _, chk := range req.ReceiptChecks {
+		if chk.Scope != "" && !scopeAllowed(chk.Scope, allowed) {
+			writeJSON(w, http.StatusForbidden, map[string]string{"error": "scope not allowed for device"})
+			return
+		}
+	}
 	resp, err := s.feed.Handshake(r.Context(), req)
 	if err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		status := http.StatusBadRequest
+		switch {
+		case errors.Is(err, syncfeed.ErrScopeDenied):
+			status = http.StatusForbidden
+		case errors.Is(err, syncfeed.ErrHubMismatch):
+			status = http.StatusConflict
+		}
+		writeJSON(w, status, map[string]string{"error": err.Error()})
 		return
 	}
 	writeJSON(w, http.StatusOK, resp)
@@ -269,8 +283,11 @@ func (s *Server) handlePush(w http.ResponseWriter, r *http.Request) {
 	resp, err := s.feed.Push(r.Context(), req)
 	if err != nil {
 		status := http.StatusBadRequest
-		if errors.Is(err, syncfeed.ErrScopeDenied) {
+		switch {
+		case errors.Is(err, syncfeed.ErrScopeDenied):
 			status = http.StatusForbidden
+		case errors.Is(err, syncfeed.ErrHubMismatch), errors.Is(err, syncfeed.ErrEventConflict):
+			status = http.StatusConflict
 		}
 		writeJSON(w, status, map[string]string{"error": err.Error()})
 		return
@@ -283,11 +300,15 @@ func (s *Server) handlePull(w http.ResponseWriter, r *http.Request) {
 	var sinceRev int64
 	if raw := q.Get("since_rev"); raw != "" {
 		v, err := strconv.ParseInt(raw, 10, 64)
-		if err != nil {
+		if err != nil || v < 0 {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid since_rev"})
 			return
 		}
 		sinceRev = v
+	}
+	expectedHubID := strings.TrimSpace(q.Get("expected_hub_id"))
+	if expectedHubID == "" {
+		expectedHubID = strings.TrimSpace(r.Header.Get("X-Expected-Hub-ID"))
 	}
 	allowed, _ := r.Context().Value(ctxAllowedScopesKey).([]string)
 	var scopes []string
@@ -306,9 +327,16 @@ func (s *Server) handlePull(w http.ResponseWriter, r *http.Request) {
 	if len(scopes) == 0 {
 		scopes = allowed
 	}
-	resp, err := s.feed.Pull(r.Context(), sinceRev, scopes)
+	resp, err := s.feed.PullWithExpectedHub(r.Context(), sinceRev, scopes, expectedHubID)
 	if err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		status := http.StatusInternalServerError
+		switch {
+		case errors.Is(err, syncfeed.ErrHubMismatch):
+			status = http.StatusConflict
+		case errors.Is(err, syncfeed.ErrInvalidRequest):
+			status = http.StatusBadRequest
+		}
+		writeJSON(w, status, map[string]string{"error": err.Error()})
 		return
 	}
 	writeJSON(w, http.StatusOK, resp)

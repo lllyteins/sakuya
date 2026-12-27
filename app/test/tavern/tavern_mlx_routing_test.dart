@@ -1,3 +1,4 @@
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:dsh_app/companion/companion_mind.dart';
@@ -6,6 +7,7 @@ import 'package:dsh_app/mlx/mlx_channel.dart';
 import 'package:dsh_app/mlx/mlx_models.dart';
 import 'package:dsh_app/mlx/mlx_providers.dart';
 import 'package:dsh_app/mlx/mlx_slot_arbiter.dart';
+import 'package:dsh_app/runtime/runtime_state.dart';
 import 'package:dsh_app/state/app_mode_state.dart';
 import 'package:dsh_app/state/settings_state.dart';
 import 'package:dsh_app/tavern/tavern_channels.dart';
@@ -34,211 +36,82 @@ class _EmptyChannelKeys implements TavernChannelKeys {
 }
 
 void main() {
-  test('tavernModelConfig binds main to local Gemma 4 E2B only with explicit opt-in, active slot and verified weights', () async {
+  test('standalone iOS Tavern defaults to local Gemma 4 E2B and only uses cloud Flash on explicit deepSeekFlashOptIn', () async {
     const status = MlxStatus(
       loopbackPort: 54321,
       loopbackToken: 'local-secret',
       activeBrainSlot: 'gemma4_e2b',
       asrLoaded: false,
-      ttsLoaded: true,
-      memoryFootprintMb: 3680,
+      ttsLoaded: false,
+      memoryFootprintMb: 2500,
       thermalLevel: 'nominal',
       inferenceWired: true,
     );
-    const localSettings = TavernSettings(preferLocalGemma: true);
-    final cfg = tavernModelConfig(
-      localSettings,
-      appKey: () => 'sk-ds-key',
-      keys: _EmptyChannelKeys(),
-      localMlx: status,
-      localGemmaReady: true,
-      online: true,
-    );
-    expect(cfg.baseUrl, 'http://127.0.0.1:54321/v1');
-    expect(cfg.model, 'gemma4_e2b');
-    expect(cfg.deepseek, isFalse);
-    expect(await cfg.apiKey(), 'local-secret');
 
-    expect(cfg.auxiliary, isNotNull);
-    expect(cfg.auxiliary!.model, 'deepseek-flash');
-    expect(cfg.auxiliary!.deepseek, isTrue);
-    expect(cfg.auxiliary!.thinking, isFalse);
-    expect(await cfg.auxiliary!.apiKey(), 'sk-ds-key');
-
-    // Offline defers auxiliary model summarization.
-    final offlineCfg = tavernModelConfig(
-      localSettings,
-      appKey: () => 'sk-ds-key',
-      keys: _EmptyChannelKeys(),
-      localMlx: status,
-      localGemmaReady: true,
-      online: false,
-    );
-    expect(offlineCfg.auxiliary, isNull);
-
-    // Default Tavern settings never hijack cloud chat to the loopback stub.
-    final defaultCfg = tavernModelConfig(
+    // Default (deepSeekFlashOptIn == false): local Gemma with zero cloud auxiliary.
+    final localCfg = tavernModelConfig(
       const TavernSettings(),
       appKey: () => 'sk-ds-key',
       keys: _EmptyChannelKeys(),
       localMlx: status,
       localGemmaReady: true,
+      online: true,
+      allowCloudAuxiliary: true,
+      standaloneIos: true,
     );
-    expect(defaultCfg.baseUrl, 'https://api.deepseek.com');
-    expect(defaultCfg.model, 'deepseek-flash');
+    expect(localCfg.isLocalGemma, isTrue);
+    expect(localCfg.baseUrl, 'http://127.0.0.1:54321/v1');
+    expect(localCfg.model, 'gemma4_e2b');
+    expect(localCfg.deepseek, isFalse);
+    expect(localCfg.auxiliary, isNull);
+    expect(localCfg.allowCloudAuxiliary, isFalse);
+    expect(localCfg.deferAuxiliary, isTrue);
+    expect(await localCfg.apiKey(), 'local-secret');
 
-    // Without verified weights or the active gemma4_e2b slot, stay on cloud.
-    final noWeights = tavernModelConfig(
-      localSettings,
+    // When local Gemma is not ready (e.g. unwired or missing weights), stays local pending with null key (never routes to cloud).
+    final pendingCfg = tavernModelConfig(
+      const TavernSettings(),
       appKey: () => 'sk-ds-key',
       keys: _EmptyChannelKeys(),
       localMlx: status,
       localGemmaReady: false,
+      standaloneIos: true,
     );
-    expect(noWeights.baseUrl, 'https://api.deepseek.com');
-    const inactive = MlxStatus(
-      loopbackPort: 54321,
-      loopbackToken: 'local-secret',
-      activeBrainSlot: 'none',
-      asrLoaded: false,
-      ttsLoaded: false,
-      memoryFootprintMb: 0,
-      thermalLevel: 'nominal',
-      inferenceWired: true,
-    );
-    final wrongSlot = tavernModelConfig(
-      localSettings,
-      appKey: () => 'sk-ds-key',
-      keys: _EmptyChannelKeys(),
-      localMlx: inactive,
-      localGemmaReady: true,
-    );
-    expect(wrongSlot.baseUrl, 'https://api.deepseek.com');
+    expect(pendingCfg.isLocalGemma, isTrue);
+    expect(await pendingCfg.apiKey(), isNull);
+    expect(pendingCfg.deferAuxiliary, isTrue);
 
-    // Unwired native inference (loopback still returns 503) keeps cloud fallback.
-    const unwired = MlxStatus(
-      loopbackPort: 54321,
-      loopbackToken: 'local-secret',
-      activeBrainSlot: 'gemma4_e2b',
-      asrLoaded: false,
-      ttsLoaded: false,
-      memoryFootprintMb: 3680,
-      thermalLevel: 'nominal',
-      inferenceWired: false,
-    );
-    final unwiredCfg = tavernModelConfig(
-      localSettings,
+    // Explicit deepSeekFlashOptIn == true selects DeepSeek V4.1 Flash (`deepseek-flash` on /beta).
+    final cloudCfg = tavernModelConfig(
+      const TavernSettings(deepSeekFlashOptIn: true),
       appKey: () => 'sk-ds-key',
       keys: _EmptyChannelKeys(),
-      localMlx: unwired,
+      localMlx: status,
       localGemmaReady: true,
+      online: true,
+      allowCloudAuxiliary: true,
+      standaloneIos: true,
     );
-    expect(unwiredCfg.baseUrl, 'https://api.deepseek.com');
+    expect(cloudCfg.isLocalGemma, isFalse);
+    expect(cloudCfg.baseUrl, tavernDeepSeekFlashBaseUrl);
+    expect(cloudCfg.model, 'deepseek-flash');
+    expect(cloudCfg.deepseek, isTrue);
+    expect(cloudCfg.allowCloudAuxiliary, isTrue);
+    expect(cloudCfg.deferAuxiliary, isFalse);
+    expect(await cloudCfg.apiKey(), 'sk-ds-key');
   });
 
-  test('CompanionMind.onDeviceQwen35 falls back to deepseek-flash on serious/critical thermal only when authorized', () {
-    final local = CompanionMind.onDeviceQwen35(loopbackPort: 51234, loopbackToken: 'tok');
+  test('CompanionMind.onDeviceGemma4 never implicitly switches to cloud on thermal throttling', () {
+    final local = CompanionMind.onDeviceGemma4(loopbackPort: 51234, loopbackToken: 'tok');
+    expect(local.isTrustedLocalGemma, isTrue);
     expect(local.effectiveForThermal('nominal', deepSeekApiKey: 'sk-1', allowCloudFallback: true).provider, 'mlx_local');
-    expect(local.effectiveForThermal('serious', deepSeekApiKey: 'sk-1').provider, 'mlx_local');
-    final cooled = local.effectiveForThermal('serious', deepSeekApiKey: 'sk-1', allowCloudFallback: true);
-    expect(cooled.provider, 'deepseek');
-    expect(cooled.model, 'deepseek-flash');
+    expect(local.effectiveForThermal('serious', deepSeekApiKey: 'sk-1', allowCloudFallback: true).provider, 'mlx_local');
+    expect(local.effectiveForThermal('critical', deepSeekApiKey: 'sk-1', allowCloudFallback: true).provider, 'mlx_local');
   });
 
-  test('local Gemma preference alone never switches slots; arbiter owns Tavern transitions', () async {
+  test('MlxSlotArbiter loads single Gemma 4 E2B once and does not reload when switching assistant <-> tavern', () async {
     TestWidgetsFlutterBinding.ensureInitialized();
     SharedPreferences.setMockInitialValues({});
-    const channel = MethodChannel('dsh/mlx');
-    final calls = <MethodCall>[];
-    var activeSlot = 'none';
-    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger.setMockMethodCallHandler(channel, (call) async {
-      calls.add(call);
-      if (call.method == 'getStatus') {
-        return {
-          'loopbackPort': 51234,
-          'loopbackToken': 'local-token',
-          'activeBrainSlot': activeSlot,
-          'asrLoaded': false,
-          'ttsLoaded': false,
-          'memoryFootprintMb': 100,
-          'thermalLevel': 'nominal',
-          'inferenceWired': true,
-        };
-      }
-      if (call.method == 'switchBrainSlot') {
-        activeSlot = (call.arguments as Map)['slot'] as String? ?? 'none';
-        return {'ok': true, 'loadMs': 1};
-      }
-      return null;
-    });
-    addTearDown(
-      () => TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger.setMockMethodCallHandler(channel, null),
-    );
-    final root = Directory.systemTemp.createTempSync('tavern-slot-');
-    addTearDown(() {
-      if (root.existsSync()) root.deleteSync(recursive: true);
-    });
-    for (final modelId in [mlxGemma4E2bModelId, mlxQwen35ModelId]) {
-      final dir = mlxModelDirectory(root, modelId)..createSync(recursive: true);
-      File('${dir.path}${Platform.pathSeparator}config.json').writeAsStringSync('{"model_type":"test"}');
-      File('${dir.path}${Platform.pathSeparator}model.safetensors').writeAsBytesSync(const [1, 2, 3]);
-    }
-
-    final container = ProviderContainer(
-      overrides: [
-        familyStorageRootProvider.overrideWithValue(root),
-        tavernChannelKeysProvider.overrideWithValue(_EmptyChannelKeys()),
-      ],
-    );
-    addTearDown(container.dispose);
-    container.read(appModeLaunchedProvider.notifier).mark();
-    final settings = container.read(tavernSettingsProvider.notifier);
-    final preferQwen = container.read(familyPreferOnDeviceProvider.notifier);
-    final arbiter = container.read(mlxSlotArbiterProvider.notifier);
-    await container.read(mlxStatusProvider.future);
-    await arbiter.reconcile();
-    expect(calls.where((c) => c.method == 'switchBrainSlot'), isEmpty);
-
-    // Persisting the Tavern preference does not switch native slots by itself.
-    await settings.setPreferLocalGemma(true);
-    expect(container.read(tavernSettingsProvider).preferLocalGemma, isTrue);
-    await Future<void>.delayed(Duration.zero);
-    expect(calls.where((c) => c.method == 'switchBrainSlot'), isEmpty);
-
-    // Entering Tavern loads the verified Gemma slot.
-    container.read(currentAppModeProvider.notifier).setCurrent(AppMode.tavern);
-    await arbiter.reconcile();
-    expect(
-      calls.where((c) => c.method == 'switchBrainSlot').map((c) => c.arguments),
-      [
-        {'slot': 'gemma4_e2b', 'modelPath': mlxModelDirectory(root, mlxGemma4E2bModelId).path},
-      ],
-    );
-
-    // Leaving Tavern restores Qwen when the on-device companion preference is on.
-    await preferQwen.set(true);
-    final beforeLeave = calls.where((c) => c.method == 'switchBrainSlot').length;
-    container.read(currentAppModeProvider.notifier).setCurrent(AppMode.work);
-    await arbiter.reconcile();
-    expect(
-      calls.where((c) => c.method == 'switchBrainSlot').skip(beforeLeave).map((c) => c.arguments),
-      [
-        {'slot': 'qwen35_4b', 'modelPath': mlxModelDirectory(root, mlxQwen35ModelId).path},
-      ],
-    );
-
-    // Turning the Qwen preference off releases the managed slot.
-    await preferQwen.set(false);
-    await arbiter.reconcile();
-    expect(calls.lastWhere((c) => c.method == 'switchBrainSlot').arguments, {'slot': 'none'});
-  });
-
-  test('startup with both local preferences enabled activates only Tavern Gemma', () async {
-    TestWidgetsFlutterBinding.ensureInitialized();
-    SharedPreferences.setMockInitialValues({
-      'family_prefer_on_device': true,
-      TavernSettingsController.preferLocalGemmaKey: true,
-    });
     const channel = MethodChannel('dsh/mlx');
     final switchCalls = <Object?>[];
     var activeSlot = 'none';
@@ -250,7 +123,7 @@ void main() {
           'activeBrainSlot': activeSlot,
           'asrLoaded': false,
           'ttsLoaded': false,
-          'memoryFootprintMb': 100,
+          'memoryFootprintMb': 2500,
           'thermalLevel': 'nominal',
           'inferenceWired': true,
         };
@@ -258,109 +131,53 @@ void main() {
       if (call.method == 'switchBrainSlot') {
         switchCalls.add(call.arguments);
         activeSlot = (call.arguments as Map)['slot'] as String? ?? 'none';
-        return {'ok': true, 'loadMs': 1};
+        return {'ok': true, 'loadMs': 1, 'code': 'ok'};
       }
       return null;
     });
     addTearDown(
       () => TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger.setMockMethodCallHandler(channel, null),
     );
-    final root = Directory.systemTemp.createTempSync('tavern-startup-slot-');
+    final root = Directory.systemTemp.createTempSync('gemma-single-slot-');
     addTearDown(() {
       if (root.existsSync()) root.deleteSync(recursive: true);
     });
-    for (final modelId in [mlxGemma4E2bModelId, mlxQwen35ModelId]) {
-      final dir = mlxModelDirectory(root, modelId)..createSync(recursive: true);
-      File('${dir.path}${Platform.pathSeparator}config.json').writeAsStringSync('{"model_type":"test"}');
-      File('${dir.path}${Platform.pathSeparator}model.safetensors').writeAsBytesSync(const [1, 2, 3]);
-    }
+
     final container = ProviderContainer(
       overrides: [
         familyStorageRootProvider.overrideWithValue(root),
+        familyGemma4ModelReadyProvider.overrideWithValue(true),
         tavernChannelKeysProvider.overrideWithValue(_EmptyChannelKeys()),
       ],
     );
     addTearDown(container.dispose);
-    container.read(currentAppModeProvider.notifier).setCurrent(AppMode.tavern);
     container.read(appModeLaunchedProvider.notifier).mark();
-    // Both controllers load concurrently on cold start without touching the native slot.
-    container.read(familyPreferOnDeviceProvider);
-    container.read(tavernSettingsProvider);
-    await pumpEventQueue();
-    expect(container.read(familyPreferOnDeviceProvider), isTrue);
-    expect(container.read(tavernSettingsProvider).preferLocalGemma, isTrue);
-    expect(switchCalls, isEmpty);
-
     final arbiter = container.read(mlxSlotArbiterProvider.notifier);
+    await container.read(mlxStatusProvider.future);
     await arbiter.reconcile();
-    await pumpEventQueue();
+    expect(switchCalls.length, 1);
+
+    // Switching from assistant to tavern and back must NOT reload Gemma 4 E2B!
+    container.read(currentAppModeProvider.notifier).setCurrent(AppMode.tavern);
     await arbiter.reconcile();
-    expect(switchCalls, [
-      {'slot': 'gemma4_e2b', 'modelPath': mlxModelDirectory(root, mlxGemma4E2bModelId).path},
-    ]);
+    container.read(currentAppModeProvider.notifier).setCurrent(AppMode.work);
+    await arbiter.reconcile();
+    expect(switchCalls.length, 1);
   });
 
-  test('keyless offline local Gemma route needs no DeepSeek key', () async {
+  test('standalone iOS Tavern needs no DeepSeek key when using local Gemma, requires key when deepSeekFlashOptIn is true', () async {
     TestWidgetsFlutterBinding.ensureInitialized();
-    SharedPreferences.setMockInitialValues({TavernSettingsController.preferLocalGemmaKey: true});
-    const channel = MethodChannel('dsh/mlx');
-    var wired = true;
-    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger.setMockMethodCallHandler(channel, (call) async {
-      if (call.method == 'getStatus') {
-        return {
-          'loopbackPort': 51234,
-          'loopbackToken': 'local-token',
-          'activeBrainSlot': wired ? 'gemma4_e2b' : 'none',
-          'asrLoaded': false,
-          'ttsLoaded': false,
-          'memoryFootprintMb': 3680,
-          'thermalLevel': 'nominal',
-          'inferenceWired': wired,
-        };
-      }
-      return null;
-    });
-    addTearDown(
-      () => TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger.setMockMethodCallHandler(channel, null),
-    );
-    final root = Directory.systemTemp.createTempSync('tavern-keyless-');
-    addTearDown(() {
-      if (root.existsSync()) root.deleteSync(recursive: true);
-    });
-    for (final modelId in [mlxGemma4E2bModelId]) {
-      final dir = mlxModelDirectory(root, modelId)..createSync(recursive: true);
-      File('${dir.path}${Platform.pathSeparator}config.json').writeAsStringSync('{"model_type":"gemma4"}');
-      File('${dir.path}${Platform.pathSeparator}model.safetensors').writeAsBytesSync(const [1, 2, 3]);
-    }
+    SharedPreferences.setMockInitialValues({});
     final container = ProviderContainer(
       overrides: [
-        familyStorageRootProvider.overrideWithValue(root),
+        standaloneIosProvider.overrideWithValue(true),
         tavernChannelKeysProvider.overrideWithValue(_EmptyChannelKeys()),
       ],
     );
     addTearDown(container.dispose);
-    container.read(settingsProvider);
-    container.read(tavernSettingsProvider);
-    await pumpEventQueue();
-    await container.read(mlxStatusProvider.future);
-    expect(container.read(tavernSettingsProvider).preferLocalGemma, isTrue);
     expect(container.read(tavernNeedsKeyProvider), isFalse);
-    final cfg = tavernModelConfig(
-      container.read(tavernSettingsProvider),
-      appKey: () => '',
-      keys: _EmptyChannelKeys(),
-      localMlx: container.read(mlxStatusProvider).asData?.value,
-      localGemmaReady: true,
-      online: false,
-    );
-    expect(cfg.baseUrl, 'http://127.0.0.1:51234/v1');
-    expect(cfg.auxiliary, isNull);
 
-    // An unwired loopback still requires the cloud key.
-    wired = false;
-    container.invalidate(mlxStatusProvider);
-    await container.read(mlxStatusProvider.future);
+    await container.read(tavernSettingsProvider.notifier).setDeepSeekFlashOptIn(true);
     expect(container.read(tavernNeedsKeyProvider), isTrue);
   });
-
 }

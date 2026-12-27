@@ -8,17 +8,23 @@ import 'default_preset.dart';
 /// A lossless JSON preset plus a normalized, independent execution view.
 /// Connection fields are preserved but never used to choose an endpoint or key.
 final class ChatPreset {
-  ChatPreset(Map<String, Object?> value) : _raw = _copy(value);
+  ChatPreset(Map<String, Object?> value, {this.localGemma = false}) : _raw = _copy(value);
 
-  factory ChatPreset.decode(String text) {
+  factory ChatPreset.decode(String text, {bool localGemma = false}) {
     final value = jsonDecode(text.startsWith('\uFEFF') ? text.substring(1) : text);
     if (value is! Map<String, Object?>) throw const FormatException('Preset must be a JSON object');
-    return ChatPreset(value);
+    return ChatPreset(value, localGemma: localGemma);
   }
 
-  factory ChatPreset.stDefault() => _defaultPreset;
+  factory ChatPreset.stDefault({bool localGemma = false}) => localGemma ? _localGemmaDefaultPreset : _defaultPreset;
 
   static final _defaultPreset = ChatPreset.decode(stDefaultPresetJson);
+  static final _localGemmaDefaultPreset = ChatPreset.decode(stDefaultPresetJson, localGemma: true);
+
+  /// True only for real on-device Gemma 4 E2B requests. Applies the
+  /// 32,000 - 512 context ceiling, upgrades untouched factory templates in the
+  /// runtime view only, and disables chunked history trimming in assembly.
+  final bool localGemma;
 
   final Map<String, Object?> _raw;
 
@@ -43,13 +49,87 @@ final class ChatPreset {
   /// payloads; [raw] and [settings] keep their independent mutable contracts.
   late final Map<String, Object?> executionSettings = _freeze(_normalize()) as Map<String, Object?>;
 
+  /// Distinguishes an untouched ST factory Default template from a
+  /// user-modified or imported preset. Only runtime copies of untouched
+  /// factory templates are upgraded under [localGemma]; [_raw] and [encode]
+  /// always remain lossless.
+  static bool isFactoryDefaultTemplate(Map<String, Object?> raw) {
+    if (raw.isEmpty) return true;
+    for (final legacyKey in const ['main_prompt', 'nsfw_prompt', 'jailbreak_prompt']) {
+      final legacy = raw[legacyKey];
+      if (legacy is String && legacy.isNotEmpty) return false;
+    }
+    if (raw.containsKey('openai_max_tokens')) {
+      final maxTokens = presetJsNumber(raw['openai_max_tokens']);
+      if (maxTokens != stLegacyDefaultMaxTokens && maxTokens != localGemmaDefaultMaxTokens) {
+        return false;
+      }
+    }
+    final prompts = raw['prompts'];
+    if (prompts != null) {
+      if (prompts is! List<Object?>) return false;
+      final byId = <String, Map<String, Object?>>{};
+      for (final item in prompts) {
+        if (item is! Map<String, Object?>) return false;
+        final id = item['identifier'];
+        if (id is String) byId[id] = item;
+      }
+      final main = byId['main'];
+      if (main != null) {
+        final content = main['content'];
+        if (content is String &&
+            content.isNotEmpty &&
+            content != stLegacyDefaultMainPrompt &&
+            content != stLegacyRuntimeMainPrompt &&
+            content != localGemmaDefaultMainPrompt) {
+          return false;
+        }
+      }
+      final nsfw = byId['nsfw'];
+      if (nsfw != null) {
+        final content = nsfw['content'];
+        if (content is String && content.isNotEmpty && content != localGemmaDefaultAuxiliaryPrompt) {
+          return false;
+        }
+      }
+      final jailbreak = byId['jailbreak'];
+      if (jailbreak != null) {
+        final content = jailbreak['content'];
+        if (content is String && content.isNotEmpty && content != localGemmaDefaultPostHistoryPrompt) {
+          return false;
+        }
+      }
+      const factoryIds = {
+        'main',
+        'nsfw',
+        'dialogueExamples',
+        'jailbreak',
+        'chatHistory',
+        'worldInfoAfter',
+        'worldInfoBefore',
+        'enhanceDefinitions',
+        'charDescription',
+        'charPersonality',
+        'scenario',
+        'personaDescription',
+      };
+      for (final item in prompts.whereType<Map<String, Object?>>()) {
+        final id = item['identifier'];
+        if (id is! String || !factoryIds.contains(id)) {
+          final content = item['content'];
+          if (content is String && content.isNotEmpty) return false;
+        }
+      }
+    }
+    return true;
+  }
+
   Map<String, Object?> _normalize() {
     final defaults = jsonDecode(stDefaultPresetJson) as Map<String, Object?>;
     // Runtime defaults differ slightly from the bundled named Default preset.
     defaults['stream_openai'] = false;
     final defaultPrompts = defaults['prompts'] as List<Object?>;
-    (defaultPrompts.first as Map<String, Object?>)['content'] =
-        "Write {{char}}'s next reply in a fictional chat between {{charIfNotGroup}} and {{user}}.";
+    (defaultPrompts.first as Map<String, Object?>)['content'] = stLegacyRuntimeMainPrompt;
     final result = <String, Object?>{
       ...defaults,
       'show_thoughts': true,
@@ -80,6 +160,29 @@ final class ChatPreset {
     for (var i = 0; i < prompts.length; i++) {
       prompts[i]['identifier'] ??= 'unnamed-$i';
     }
+    if (localGemma) {
+      final configuredContext = presetNumber(result['openai_max_context'], localGemmaEffectiveContext).toInt();
+      // Factory default 4095 or any value above the local Gemma ceiling maps to
+      // 32,000 - 512; explicitly smaller custom values are preserved.
+      if (!raw.containsKey('openai_max_context') ||
+          configuredContext == 4095 ||
+          configuredContext > localGemmaEffectiveContext) {
+        result['openai_max_context'] = localGemmaEffectiveContext;
+      }
+      if (isFactoryDefaultTemplate(_raw)) {
+        result['openai_max_tokens'] = localGemmaDefaultMaxTokens;
+        for (final prompt in prompts) {
+          switch (prompt['identifier']) {
+            case 'main':
+              prompt['content'] = localGemmaDefaultMainPrompt;
+            case 'nsfw':
+              prompt['content'] = localGemmaDefaultAuxiliaryPrompt;
+            case 'jailbreak':
+              prompt['content'] = localGemmaDefaultPostHistoryPrompt;
+          }
+        }
+      }
+    }
     result['prompts'] = prompts;
     final orders = result['prompt_order'];
     final groups = orders is List<Object?>
@@ -96,12 +199,23 @@ final class ChatPreset {
       // first match remains empty even after it appends a default group.
       group['character_id'] = presetString(group['character_id']);
       final order = group['order'];
-      group['order'] = order is List<Object?>
+      final normalizedOrder = order is List<Object?>
           ? [
               for (final entry in order.whereType<Map<String, Object?>>())
                 {...entry, 'enabled': presetTruthy(entry['enabled'])},
             ]
-          : <Object?>[];
+          : <Map<String, Object?>>[];
+      if (localGemma && isFactoryDefaultTemplate(_raw)) {
+        // Keep chatHistory at the tail so the latest user turn stays last and
+        // consecutive turns preserve an exact KV-cache prefix.
+        final jbIndex = normalizedOrder.indexWhere((entry) => entry['identifier'] == 'jailbreak');
+        final historyIndex = normalizedOrder.indexWhere((entry) => entry['identifier'] == 'chatHistory');
+        if (jbIndex > historyIndex && historyIndex >= 0) {
+          final jb = normalizedOrder.removeAt(jbIndex);
+          normalizedOrder.insert(historyIndex, jb);
+        }
+      }
+      group['order'] = normalizedOrder;
     }
     result['prompt_order'] = groups;
     return result;

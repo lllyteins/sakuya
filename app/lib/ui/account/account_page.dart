@@ -5,6 +5,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../feel/feel.dart';
 import '../../l10n/l10n.dart';
+import '../../runtime/runtime_state.dart';
 import '../../state/account_state.dart';
 import '../../state/settings_state.dart';
 import '../chat/balance_widgets.dart' show BalanceSettingsLine;
@@ -116,6 +117,16 @@ class _AccountPageState extends ConsumerState<AccountPage> {
   @override
   Widget build(BuildContext context) {
     final l10n = context.l10n;
+    if (ref.watch(standaloneIosProvider)) {
+      return AppPage.list(
+        title: l10n.engineAccountTitle,
+        children: [
+          _StandaloneIosAccountView(
+            onOpenPlatform: () => openAccountLink(context, ref, 'https://platform.deepseek.com'),
+          ),
+        ],
+      );
+    }
     final state = ref.watch(accountProvider);
     return AppPage.list(
       title: l10n.engineAccountTitle,
@@ -414,6 +425,69 @@ class _SignedOutView extends StatelessWidget {
 
 /// 「API Key」: the key saved in the app (replace / clear) and, when set, its
 /// balance. The other way to use DeepSeek models besides the account.
+class _StandaloneIosAccountView extends StatelessWidget {
+  const _StandaloneIosAccountView({required this.onOpenPlatform});
+
+  final VoidCallback onOpenPlatform;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Padding(
+          padding: const EdgeInsets.fromLTRB(16, 0, 16, 0),
+          child: GlassSurface(
+            tier: GlassTier.card,
+            borderRadius: AppShape.radiusLg,
+            padding: const EdgeInsets.all(16),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Row(
+                  children: [
+                    const OverviewGlyph(AppIcons.apiKey),
+                    const SizedBox(width: OverviewCard.gap),
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text('DeepSeek API Key', style: theme.textTheme.titleMedium),
+                          const SizedBox(height: 2),
+                          Text(
+                            'iOS 独立版不通过旧主机登录账号，仅在您明确授权的云端功能中使用下方保存的 API Key。',
+                            style: theme.textTheme.bodyMedium?.copyWith(color: scheme.onSurfaceVariant),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 12),
+                Text(
+                  '提示：在浏览器中登录 DeepSeek 开放平台网页不等于应用已登录；请复制生成的 API Key 并保存在下方。',
+                  style: theme.textTheme.bodySmall?.copyWith(color: scheme.onSurfaceVariant),
+                ),
+                const SizedBox(height: 12),
+                OutlinedButton.icon(
+                  key: const ValueKey('standalone-open-deepseek-platform'),
+                  onPressed: onOpenPlatform,
+                  icon: const Icon(AppIcons.openExternal, size: 18),
+                  label: const Text('前往 DeepSeek 开放平台获取 Key'),
+                ),
+              ],
+            ),
+          ),
+        ),
+        const SizedBox(height: 24),
+        const ApiKeySection(),
+      ],
+    );
+  }
+}
+
 class ApiKeySection extends ConsumerWidget {
   const ApiKeySection({super.key});
 

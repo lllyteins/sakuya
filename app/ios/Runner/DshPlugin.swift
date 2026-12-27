@@ -1333,10 +1333,15 @@ final class NotifyTaps: NSObject, UNUserNotificationCenterDelegate, FlutterStrea
 
 // MARK: - dsh/family
 
-/// Bonjour discovery for the NAS hub's `_familyai._tcp` service. Resolves the
-/// first service to a host/port pair for Dart's `EndpointResolver`; returns nil
-/// on timeout or when no service is advertising.
-private final class FamilyDiscoveryChannel {
+/// Bonjour discovery for the NAS hub's `_familyai._tcp` service plus constrained
+/// background URLSession download for large public `.safetensors` files (Issue #11 R5 §3).
+private final class FamilyDiscoveryChannel: NSObject, URLSessionDownloadDelegate {
+  private static let allowedDownloadHosts: Set<String> = [
+    "huggingface.co",
+    "hf-mirror.com",
+  ]
+  private static let minPublicDownloadBytes: Int64 = 8 * 1024 * 1024
+
   private let channel: FlutterMethodChannel
   private let queue = DispatchQueue(label: "app.familypocket.family.discovery")
   private var browser: NWBrowser?
@@ -1344,14 +1349,129 @@ private final class FamilyDiscoveryChannel {
   private var pendingResult: FlutterResult?
   private var generation = 0
 
+  private lazy var bgSession: URLSession = {
+    let bid = Bundle.main.bundleIdentifier ?? "app.familypocket"
+    let cfg = URLSessionConfiguration.background(withIdentifier: "\(bid).public-model-download")
+    cfg.allowsCellularAccess = false
+    cfg.httpShouldSetCookies = false
+    cfg.httpCookieAcceptPolicy = .never
+    cfg.urlCredentialStorage = nil
+    cfg.waitsForConnectivity = true
+    return URLSession(configuration: cfg, delegate: self, delegateQueue: nil)
+  }()
+  private var activeDownloads: [String: (destination: URL, result: FlutterResult)] = [:]
+
   init(messenger: any FlutterBinaryMessenger) {
     channel = FlutterMethodChannel(name: "dsh/family", binaryMessenger: messenger)
+    super.init()
     channel.setMethodCallHandler { [weak self] call, result in
-      guard call.method == "discoverNas" else {
+      switch call.method {
+      case "discoverNas":
+        self?.discover(timeout: 3.0, result: result)
+      case "downloadPublicModel":
+        self?.downloadPublicModel(arguments(call), result: result)
+      default:
         result(FlutterMethodNotImplemented)
-        return
       }
-      self?.discover(timeout: 3.0, result: result)
+    }
+  }
+
+  private static func isValidPublicSafetensorsUrl(_ raw: String) -> URL? {
+    guard let comps = URLComponents(string: raw),
+          comps.scheme?.lowercased() == "https",
+          let host = comps.host?.lowercased(),
+          allowedDownloadHosts.contains(host),
+          comps.port == nil,
+          comps.user == nil,
+          comps.password == nil,
+          comps.query == nil,
+          comps.fragment == nil,
+          comps.path.contains("/resolve/"),
+          comps.path.lowercased().hasSuffix(".safetensors"),
+          let url = comps.url else {
+      return nil
+    }
+    return url
+  }
+
+  private func downloadPublicModel(_ args: [String: Any], result: @escaping FlutterResult) {
+    guard let rawUrl = args["url"] as? String,
+          let digest = (args["digest"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+          digest.count == 64,
+          let destinationPath = args["destinationPath"] as? String,
+          !destinationPath.isEmpty,
+          let expectedBytes = (args["expectedBytes"] as? NSNumber)?.int64Value,
+          expectedBytes >= Self.minPublicDownloadBytes,
+          let url = Self.isValidPublicSafetensorsUrl(rawUrl) else {
+      result(FlutterError(code: "INVALID_PUBLIC_MODEL_REQUEST", message: "Unsupported public model download request", details: nil))
+      return
+    }
+    let destination = URL(fileURLWithPath: destinationPath)
+    queue.async { [weak self] in
+      guard let self else { return }
+      self.activeDownloads[digest] = (destination: destination, result: result)
+      self.bgSession.getAllTasks { tasks in
+        if tasks.contains(where: { $0.taskDescription == digest }) {
+          return
+        }
+        var request = URLRequest(url: url)
+        request.httpShouldHandleCookies = false
+        let task = self.bgSession.downloadTask(with: request)
+        task.taskDescription = digest
+        task.resume()
+      }
+    }
+  }
+
+  func urlSession(
+    _ session: URLSession,
+    downloadTask: URLSessionDownloadTask,
+    didWriteData bytesWritten: Int64,
+    totalBytesWritten: Int64,
+    totalBytesExpectedToWrite: Int64
+  ) {
+    guard let digest = downloadTask.taskDescription, !digest.isEmpty else { return }
+    onMain { [weak self] in
+      self?.channel.invokeMethod("modelProgress", arguments: [
+        "digest": digest,
+        "bytes": totalBytesWritten,
+      ])
+    }
+  }
+
+  func urlSession(
+    _ session: URLSession,
+    downloadTask: URLSessionDownloadTask,
+    didFinishDownloadingTo location: URL
+  ) {
+    guard let digest = downloadTask.taskDescription else { return }
+    queue.async { [weak self] in
+      guard let self, let entry = self.activeDownloads.removeValue(forKey: digest) else { return }
+      do {
+        try FileManager.default.createDirectory(
+          at: entry.destination.deletingLastPathComponent(),
+          withIntermediateDirectories: true
+        )
+        if FileManager.default.fileExists(atPath: entry.destination.path) {
+          try FileManager.default.removeItem(at: entry.destination)
+        }
+        try FileManager.default.moveItem(at: location, to: entry.destination)
+        onMain { entry.result(["ok": true, "path": entry.destination.path]) }
+      } catch {
+        onMain {
+          entry.result(FlutterError(code: "DOWNLOAD_MOVE_FAILED", message: "Failed to save downloaded model", details: nil))
+        }
+      }
+    }
+  }
+
+  func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+    guard let error, let digest = task.taskDescription else { return }
+    queue.async { [weak self] in
+      guard let self, let entry = self.activeDownloads.removeValue(forKey: digest) else { return }
+      onMain {
+        entry.result(FlutterError(code: "DOWNLOAD_FAILED", message: error.localizedDescription, details: nil))
+      }
     }
   }
 

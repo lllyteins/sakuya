@@ -833,6 +833,11 @@ extension _ScriptMacroEffects on _ScriptCoordinator {
       thinking: config.thinking,
       headers: config.headers,
       auxiliary: config.auxiliary,
+      deferAuxiliary: config.deferAuxiliary,
+      isLocalGemma: config.isLocalGemma,
+      auxiliaryRequest: config.auxiliaryRequest,
+      allowCloudAuxiliary: config.allowCloudAuxiliary,
+      directorEndpoint: config.directorEndpoint,
     );
     late final Map<String, Object?> settings, card, regexPreset;
     late final ChatPreset promptPreset;
@@ -847,10 +852,10 @@ extension _ScriptMacroEffects on _ScriptCoordinator {
       final selected = frozen.promptPreset;
       final raw = _map(settings['preset']);
       promptPreset = selected != null
-          ? ChatPreset(selected.raw)
+          ? ChatPreset(selected.raw, localGemma: capturedConfig.isLocalGemma)
           : raw.isEmpty
-          ? ChatPreset.stDefault()
-          : ChatPreset(raw);
+          ? ChatPreset.stDefault(localGemma: capturedConfig.isLocalGemma)
+          : ChatPreset(raw, localGemma: capturedConfig.isLocalGemma);
       regexPreset = _runtimeCopy(frozen.contextRegexPresetSettings);
       groupNames = frozen.groupView == null ? null : List.of(frozen.groupView!.names);
       groupNotMuted = frozen.groupView == null ? null : List.of(frozen.groupView!.enabledNames);
@@ -858,7 +863,9 @@ extension _ScriptMacroEffects on _ScriptCoordinator {
       final persona = engine._personas.resolve(personaId: chat?.personaId);
       settings = _runtimeCopy(_personaSettings(engine._effectiveSettings(chat, metadata), persona));
       final raw = _map(settings['preset']);
-      promptPreset = raw.isEmpty ? ChatPreset.stDefault() : ChatPreset(raw);
+      promptPreset = raw.isEmpty
+          ? ChatPreset.stDefault(localGemma: capturedConfig.isLocalGemma)
+          : ChatPreset(raw, localGemma: capturedConfig.isLocalGemma);
       regexPreset = _runtimeCopy(promptPreset.settings);
       actorId = context.value.characterId ?? (group == null ? chat?.characterId : null);
       gameplayCapture = _captureGameplayResources(

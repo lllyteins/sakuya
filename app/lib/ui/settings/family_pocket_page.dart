@@ -293,13 +293,12 @@ class _FamilyPocketPageState extends ConsumerState<FamilyPocketPage> {
     final l10n = context.l10n;
     final cfg = ref.watch(nasEndpointConfigProvider);
     final nasPaired = isNasPaired(cfg);
-    final preset = ref.watch(familyDevicePresetProvider);
+    final identity = ref.watch(familyIdentityProvider);
+    final preset = identity.preset;
     final outbox = ref.watch(familyOutboxProvider);
     final sync = ref.watch(familySyncControllerProvider);
-    final preferOnDevice = ref.watch(familyPreferOnDeviceProvider);
     final mlxStatus = ref.watch(familyMlxStatusProvider).asData?.value;
     final localMind = ref.watch(familyLocalMindProvider);
-    final tavernSettings = ref.watch(tavernSettingsProvider);
     final gemmaReady = ref.watch(familyGemma4ModelReadyProvider);
     final localWired = mlxStatus?.inferenceWired ?? false;
     final downloads = ref.watch(familyModelDownloadProvider);
@@ -309,8 +308,12 @@ class _FamilyPocketPageState extends ConsumerState<FamilyPocketPage> {
     final mediaCache = ref.watch(mediaLruCacheProvider);
     final cloudPerms = ref.watch(familyCloudPermissionsProvider);
     final kbStore = ref.watch(familyKbStoreProvider);
-    final cardCount = kbStore.listMemoryCards(scopes: preset.scopes, limit: 500).length;
-    final lexiconCount = kbStore.listLexiconEntries(scopes: preset.scopes).length;
+    final cardCount = identity.confirmed
+        ? kbStore.countMemoryCards(deviceId: identity.deviceId, scopes: identity.scopes)
+        : 0;
+    final lexiconCount = identity.confirmed
+        ? kbStore.listLexiconEntries(deviceId: identity.deviceId, scopes: identity.scopes).length
+        : 0;
 
     final statusText = !nasPaired
         ? _t('本机独立运行中 · 未来接入 NAS 后可无损合并同步', 'Running standalone · Pair a NAS anytime for lossless sync')
@@ -321,20 +324,17 @@ class _FamilyPocketPageState extends ConsumerState<FamilyPocketPage> {
                 : _t('已配对，尚未同步', 'Paired, not synced yet');
 
     final localStatus = mlxStatus == null
-        ? _t('本地 MLX 不可用，自动使用云端模型', 'Local MLX unavailable; using cloud model')
+        ? _t('端侧运行时不可用', 'On-device runtime unavailable')
         : !localWired
-            ? _t('端侧推理尚未接入，当前使用云端模型', 'On-device inference is not wired yet; using cloud model')
+            ? _t('端侧推理尚未接入', 'On-device inference not wired')
             : localMind != null
                 ? _t(
-                    '本地回环 127.0.0.1:${mlxStatus.loopbackPort} · 温控 ${mlxStatus.thermalLevel}',
-                    'Loopback 127.0.0.1:${mlxStatus.loopbackPort} · thermal ${mlxStatus.thermalLevel}',
+                    'Gemma 4 E2B 已就绪 · 127.0.0.1:${mlxStatus.loopbackPort} · 温控 ${mlxStatus.thermalLevel}',
+                    'Gemma 4 E2B ready · 127.0.0.1:${mlxStatus.loopbackPort} · thermal ${mlxStatus.thermalLevel}',
                   )
-                : mlxStatus.activeBrainSlot == 'gemma4_e2b' && tavernSettings.preferLocalGemma
-                    ? _t(
-                        '酒馆正在使用端侧 Gemma 4 E2B，离开酒馆后自动切回 Qwen3.5-4B',
-                        'Tavern is using on-device Gemma 4 E2B; Qwen3.5-4B resumes after leaving Tavern',
-                      )
-                    : _t('当前未占用本地槽位，自动使用云端模型', 'No local slot active; using cloud model');
+                : gemmaReady
+                    ? _t('Gemma 4 E2B 已校验，待加载', 'Gemma 4 E2B verified, ready to load')
+                    : _t('请先下载 Gemma 4 E2B（2.48 GB）', 'Download Gemma 4 E2B (2.48 GB) first');
 
     return AppPage.list(
       title: _t('本机模型与家庭知识库', 'On-Device Models & Family KB'),
@@ -362,37 +362,12 @@ class _FamilyPocketPageState extends ConsumerState<FamilyPocketPage> {
                 ),
                 onTap: () => unawaited(_selectPreset(option)),
               ),
-            SettingsSwitchTile(
-              key: const ValueKey('family-prefer-on-device'),
+            SettingsTile(
+              key: const ValueKey('family-gemma-status'),
               icon: AppIcons.companionRoom,
-              title: _t('优先使用端侧 Qwen3.5-4B', 'Prefer on-device Qwen3.5-4B'),
+              title: _t('端侧共享引擎：Gemma 4 E2B（32K）', 'On-device engine: Gemma 4 E2B (32K)'),
               subtitle: localStatus,
-              value: preferOnDevice,
-              onChanged: localWired
-                  ? (value) => unawaited(ref.read(familyPreferOnDeviceProvider.notifier).set(value))
-                  : null,
             ),
-            if (!preset.familySimpleMode)
-              SettingsSwitchTile(
-                key: const ValueKey('family-prefer-local-gemma'),
-                icon: AppIcons.tavern,
-                title: _t('酒馆优先使用端侧 Gemma 4 E2B', 'Prefer on-device Gemma 4 E2B for Tavern'),
-                subtitle: !localWired
-                    ? _t('端侧推理尚未接入，当前使用云端模型', 'On-device inference is not wired yet; using cloud model')
-                    : gemmaReady
-                        ? _t(
-                            '本地模型已就绪；进入酒馆时自动切换，关闭时使用云端模型',
-                            'Local weights verified; switches on entering Tavern, cloud when off',
-                          )
-                        : _t(
-                            '请先下载 mlx-community/gemma-4-e2b-it-4bit',
-                            'Download mlx-community/gemma-4-e2b-it-4bit first',
-                          ),
-                value: tavernSettings.preferLocalGemma,
-                onChanged: localWired
-                    ? (value) => unawaited(ref.read(tavernSettingsProvider.notifier).setPreferLocalGemma(value))
-                    : null,
-              ),
             InfoRow(
               label: _t('语音包目录', 'Voicepack dir'),
               value: voicepackPath ?? l10n.commonNotSet,
@@ -505,43 +480,27 @@ class _FamilyPocketPageState extends ConsumerState<FamilyPocketPage> {
             SettingsSwitchTile(
               key: const ValueKey('family-cloud-allow-delegate'),
               icon: AppIcons.askAi,
-              title: _t('允许难题委派 DeepSeek', 'Allow hard-question DeepSeek delegation'),
+              title: _t('允许难题单次委派 DeepSeek', 'Allow one-off DeepSeek delegation'),
               value: cloudPerms.allowDelegate,
               onChanged: (v) => unawaited(ref.read(familyCloudPermissionsProvider.notifier).update(allowDelegate: v)),
             ),
             SettingsSwitchTile(
               key: const ValueKey('family-cloud-allow-web'),
               icon: AppIcons.webSearch,
-              title: _t('允许委派时联网查证', 'Allow real-time web lookup on delegation'),
+              title: _t('允许实时天气与联网查证', 'Allow real-time weather & web lookup'),
               value: cloudPerms.allowWebLookup,
               onChanged: (v) => unawaited(ref.read(familyCloudPermissionsProvider.notifier).update(allowWebLookup: v)),
-            ),
-            SettingsSwitchTile(
-              key: const ValueKey('family-cloud-allow-thermal'),
-              icon: AppIcons.caution,
-              title: _t('机身过热时允许自动回退云端', 'Allow automatic cloud fallback when overheating'),
-              value: cloudPerms.allowThermalFallback,
-              onChanged: (v) =>
-                  unawaited(ref.read(familyCloudPermissionsProvider.notifier).update(allowThermalFallback: v)),
             ),
             if (!preset.familySimpleMode)
               SettingsSwitchTile(
                 key: const ValueKey('family-cloud-allow-tavern-aux'),
                 icon: AppIcons.tavern,
-                title: _t('允许酒馆导演/摘要使用云端辅助', 'Allow cloud auxiliary for Tavern director/summaries'),
-                subtitle: _t('关闭时离线或无授权直接跳过，绝不重复占用本机 Gemma', 'When off, skips auxiliary work instead of running Gemma twice'),
+                title: _t('允许酒馆云端主聊天时使用云端辅助', 'Allow cloud auxiliary when Tavern uses cloud Flash'),
+                subtitle: _t('本地 Gemma 聊天一律不发云端辅助；关闭时直接跳过，不重复占用本机模型', 'Never used for local Gemma; skips auxiliary when off'),
                 value: cloudPerms.allowTavernAuxiliary,
                 onChanged: (v) =>
                     unawaited(ref.read(familyCloudPermissionsProvider.notifier).update(allowTavernAuxiliary: v)),
               ),
-            SettingsSwitchTile(
-              key: const ValueKey('family-cloud-allow-distill'),
-              icon: AppIcons.cloud,
-              title: _t('本机模型不可用时允许云端整理记忆', 'Allow cloud distillation when local MLX is unavailable'),
-              value: cloudPerms.allowLocalDistill,
-              onChanged: (v) =>
-                  unawaited(ref.read(familyCloudPermissionsProvider.notifier).update(allowLocalDistill: v)),
-            ),
           ],
         ),
 

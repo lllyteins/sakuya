@@ -119,6 +119,9 @@ class SettingsScreen extends ConsumerWidget {
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final l10n = context.l10n;
+    if (ref.watch(standaloneIosProvider)) {
+      return _buildStandaloneIos(context, ref, l10n);
+    }
     final settings = ref.watch(settingsProvider);
     final desktop = isDesktop;
     final runtime = desktop ? null : ref.watch(localRuntimeProvider);
@@ -475,6 +478,70 @@ class SettingsScreen extends ConsumerWidget {
     );
     final spot = _sectionSpotId(initialSection);
     return spot == null ? stack : SpotFocus(target: spot, child: stack);
+  }
+
+  Widget _buildStandaloneIos(BuildContext context, WidgetRef ref, L10n l10n) {
+    final update = ref.watch(appUpdateProvider);
+    final apiKey = ref.watch(settingsProvider.select((s) => s.apiKey)).trim();
+    final colors = DshColors.of(context);
+    return AppPage.list(
+      title: l10n.commonSettings,
+      children: [
+        Padding(
+          padding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
+          child: SearchCapsuleButton(
+            key: const ValueKey('settings-search'),
+            hint: l10n.searchSettingsHint,
+            onTap: () => Navigator.of(context).push(SettingsSearchPage.route()),
+          ),
+        ),
+        SettingsSection(
+          title: '成员与记录',
+          children: [
+            SettingsTile(
+              key: const ValueKey('settings-standalone-members'),
+              icon: AppIcons.home,
+              tint: SettingsHues.ai,
+              spot: SettingsIndex.entry(SettingsPageId.familyPocket),
+              title: '成员、记录与模型',
+              subtitle: '成员身份、本地 Gemma 4 E2B、云端权限与 NAS 同步',
+              onTap: () => _push(context, const FamilyPocketPage()),
+            ),
+          ],
+        ),
+        SettingsSection(
+          title: 'DeepSeek API Key',
+          children: [
+            SettingsTile(
+              key: const ValueKey('settings-standalone-account'),
+              icon: AppIcons.apiKey,
+              tint: SettingsHues.abilities,
+              spot: SettingsIndex.entry(SettingsPageId.account),
+              title: 'DeepSeek API Key',
+              value: Text(apiKey.isEmpty ? '未设置' : maskApiKey(apiKey)),
+              onTap: () => _push(context, const AccountPage()),
+            ),
+          ],
+        ),
+        SettingsSection(
+          title: '版本及许可',
+          children: [
+            SettingsTile(
+              key: const ValueKey('settings-standalone-about'),
+              icon: AppIcons.info,
+              tint: SettingsHues.help,
+              spot: SettingsIndex.entry(SettingsPageId.about),
+              value: Text(update.current.name, style: AppType.tabular(Theme.of(context).textTheme.bodyMedium!)),
+              onTap: () => _push(context, const AboutPage()),
+            ),
+          ],
+        ),
+        Padding(
+          padding: const EdgeInsets.only(top: 8, bottom: 0),
+          child: Center(child: BrandMark(size: 18, color: colors.textDisabled)),
+        ),
+      ],
+    );
   }
 
   /// 权限's value: the default for new conversations, and whether it is one

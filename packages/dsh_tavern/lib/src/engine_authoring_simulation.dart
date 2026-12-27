@@ -120,6 +120,11 @@ final class _AuthoringSimulationTask implements TavernAuthoringSimulationTask {
         thinking: source.thinking,
         headers: Map.unmodifiable(source.headers),
         auxiliary: auxiliary,
+        deferAuxiliary: source.deferAuxiliary,
+        isLocalGemma: source.isLocalGemma,
+        auxiliaryRequest: role == 'helper' || source.auxiliaryRequest,
+        allowCloudAuxiliary: source.allowCloudAuxiliary,
+        directorEndpoint: source.directorEndpoint,
       );
 
   @override

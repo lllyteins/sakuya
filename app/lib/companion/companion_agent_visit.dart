@@ -1185,6 +1185,8 @@ class _CompanionAgentVisit {
         isCurrent: current,
         queueMcp: queueFamilyMcp,
         onlineLookup: lookupFamilyWeb,
+        operationSourceId: source['id'] as String?,
+        operationStep: () => agent._run?.lightToolCalls.length ?? 0,
       );
       if (noticeReply?.draftOnly != true) await phoneTools.prepare();
       if (!current()) return;

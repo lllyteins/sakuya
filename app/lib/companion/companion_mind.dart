@@ -43,32 +43,48 @@ class CompanionMind {
       headers = const {},
       keyRef = null;
 
-  /// On-device MLX Qwen3.5-4B over the in-process 127.0.0.1 loopback gateway.
-  factory CompanionMind.onDeviceQwen35({required int loopbackPort, required String loopbackToken}) => CompanionMind(
+  /// On-device Gemma 4 E2B over the in-process 127.0.0.1 loopback gateway.
+  factory CompanionMind.onDeviceGemma4({required int loopbackPort, required String loopbackToken}) => CompanionMind(
     provider: 'mlx_local',
-    service: 'On-Device MLX',
-    label: 'Qwen3.5-4B',
+    service: 'On-Device Gemma 4 E2B',
+    label: 'Gemma 4 E2B',
     api: ProviderApi.anthropicMessages,
     baseUrl: 'http://127.0.0.1:$loopbackPort/anthropic',
-    model: 'qwen35_4b',
+    model: 'gemma4_e2b',
     readsImages: true,
     apiKey: loopbackToken,
   );
 
-  /// Switches on-device Qwen3.5-4B to cloud `deepseek-flash` under thermal throttling
-  /// (`serious` or `critical`) ONLY when [allowCloudFallback] is explicitly authorized
-  /// and an API key is configured.
+  /// Legacy alias kept only for test/source compatibility; routes to Gemma 4 E2B.
+  factory CompanionMind.onDeviceQwen35({required int loopbackPort, required String loopbackToken}) =>
+      CompanionMind.onDeviceGemma4(loopbackPort: loopbackPort, loopbackToken: loopbackToken);
+
+  /// Strictly verifies that this mind is the trusted in-process local Gemma 4 E2B loopback
+  /// (`mlx_local` + `gemma4_e2b` + Anthropic + non-empty loopback token + exact `http://127.0.0.1:<port>/anthropic`).
+  bool get isTrustedLocalGemma {
+    if (provider != 'mlx_local') return false;
+    if (model != 'gemma4_e2b') return false;
+    if (api != ProviderApi.anthropicMessages) return false;
+    if (apiKey.trim().isEmpty) return false;
+    final uri = Uri.tryParse(baseUrl);
+    if (uri == null) return false;
+    return uri.scheme == 'http' &&
+        uri.host == '127.0.0.1' &&
+        uri.hasPort &&
+        uri.port > 0 &&
+        uri.port <= 65535 &&
+        uri.path == '/anthropic' &&
+        uri.userInfo.isEmpty &&
+        !uri.hasQuery &&
+        !uri.hasFragment;
+  }
+
+  /// Thermal state NEVER implicitly switches a local mind to cloud DeepSeek (Issue #11 R5 §0 & §7).
   CompanionMind effectiveForThermal(
     String thermalLevel, {
     required String deepSeekApiKey,
     bool allowCloudFallback = false,
-  }) {
-    final throttled = thermalLevel == 'serious' || thermalLevel == 'critical';
-    if (provider == 'mlx_local' && throttled && allowCloudFallback && deepSeekApiKey.trim().isNotEmpty) {
-      return CompanionMind.deepseek(apiKey: deepSeekApiKey.trim());
-    }
-    return this;
-  }
+  }) => this;
 
   /// How receipts name the service: `deepseek`, the engine provider's route, or the address's host.
   final String provider;

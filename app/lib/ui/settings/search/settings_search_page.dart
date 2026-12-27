@@ -12,6 +12,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 import '../../../desktop/platform.dart';
 import '../../../l10n/l10n.dart';
 import '../../../performance/performance_state.dart';
+import '../../../runtime/runtime_state.dart';
 import '../../../state/android_features.dart';
 import '../../../state/ask_ai.dart' show askAiAvailableProvider;
 import '../../../state/engine_settings_state.dart';
@@ -271,16 +272,23 @@ typedef _IndexKey = ({bool androidFeatures, bool desktop, String locale});
 /// Catalog or language changes rebuild the index; query edits do not.
 /// Older plugin titles use AppLocale.current even when passed a locale.
 final _searchIndexProvider = Provider.autoDispose.family<SettingsSearchIndex, _IndexKey>(
-  (ref, key) => SettingsSearchIndex(
-    spots: [...SettingsIndex.spots, ...ref.watch(_pluginSpotsProvider)],
-    features: ref.watch(featureSectionsProvider),
-    active: AppLocale.lookup(Locale(key.locale.split(RegExp(r'[-_]')).first)),
-    zh: lookupL10n(AppLocale.zhCN),
-    en: lookupL10n(AppLocale.en),
-    androidFeatures: key.androidFeatures,
-    ios: !key.desktop && ref.watch(operatingSystemProvider) == 'ios',
-    desktop: key.desktop,
-  ),
+  (ref, key) {
+    final standaloneIos = ref.watch(standaloneIosProvider);
+    final allSpots = standaloneIos
+        ? SettingsIndex.spots.where(isStandaloneIosAllowedSpot).toList()
+        : [...SettingsIndex.spots, ...ref.watch(_pluginSpotsProvider)];
+    final allFeatures = standaloneIos ? const <FeatureSection>[] : ref.watch(featureSectionsProvider);
+    return SettingsSearchIndex(
+      spots: allSpots,
+      features: allFeatures,
+      active: AppLocale.lookup(Locale(key.locale.split(RegExp(r'[-_]')).first)),
+      zh: lookupL10n(AppLocale.zhCN),
+      en: lookupL10n(AppLocale.en),
+      androidFeatures: key.androidFeatures,
+      ios: !key.desktop && ref.watch(operatingSystemProvider) == 'ios',
+      desktop: key.desktop,
+    );
+  },
 );
 
 /// A plugin's own settings form, found once the host has said it has one,

@@ -326,8 +326,10 @@ class _ScriptPromptRun {
             'stream_openai': request.stream,
             if (!selected.raw.containsKey('show_thoughts'))
               'show_thoughts': !capture.config.deepseek || capture.config.thinking,
-          });
-    final macroPreset = promptPreset ?? ChatPreset({'openai_max_context': 4095, 'openai_max_tokens': 300});
+          }, localGemma: capture.config.isLocalGemma);
+    final macroPreset =
+        promptPreset ??
+        ChatPreset({'openai_max_context': 4095, 'openai_max_tokens': 300}, localGemma: capture.config.isLocalGemma);
     initialHash = _finiteNumber(capture.metadata['chat_id_hash']);
     environment = _MacroEnvironment(
       card,

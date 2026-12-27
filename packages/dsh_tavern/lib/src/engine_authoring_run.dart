@@ -243,6 +243,11 @@ extension _AuthoringRuns on TavernEngine {
       deepseek: selected.deepseek,
       thinking: selected.thinking,
       headers: Map.unmodifiable(selected.headers),
+      isLocalGemma: selected.isLocalGemma,
+      auxiliaryRequest: request.modelRole == TavernAuthoringModelRole.auxiliary || selected.auxiliaryRequest,
+      allowCloudAuxiliary: selected.allowCloudAuxiliary,
+      deferAuxiliary: selected.deferAuxiliary,
+      directorEndpoint: selected.directorEndpoint,
     );
     if (!config.deepseek || config.thinking) {
       throw const TavernAuthoringException(

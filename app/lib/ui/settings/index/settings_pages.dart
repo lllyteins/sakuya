@@ -50,6 +50,32 @@ import 'spots.dart';
 
 export 'spots.dart';
 
+/// Pages reachable in standalone iOS mode (no legacy DSH host/runtime).
+const standaloneIosAllowedPages = <SettingsPageId>{
+  SettingsPageId.hub,
+  SettingsPageId.familyPocket,
+  SettingsPageId.account,
+  SettingsPageId.about,
+};
+
+bool isStandaloneIosAllowedPage(SettingsPageId id) => standaloneIosAllowedPages.contains(id);
+
+bool isStandaloneIosAllowedSpot(SettingSpot spot) {
+  final target = spot.isEntry ? spot.opens : spot.page;
+  return target != null && isStandaloneIosAllowedPage(target);
+}
+
+bool isStandaloneIosAllowedLink(String id) {
+  if (id == 'settings' || id == 'tavern') return true;
+  if (SettingsIndex.pageForLink(id) case final page?) {
+    return isStandaloneIosAllowedPage(page.id);
+  }
+  if (SettingsIndex.spotForLink(id) case final spot?) {
+    return isStandaloneIosAllowedSpot(spot);
+  }
+  return false;
+}
+
 /// The page for [id]; [sessionId] is the conversation open in the chat (权限
 /// shows its preset).
 Widget settingsPage(SettingsPageId id, {String? sessionId}) => switch (id) {

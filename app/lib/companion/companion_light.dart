@@ -113,14 +113,38 @@ CompanionHostFailure companionHostFailure(String? code, {int? httpStatus}) => sw
   _ => CompanionHostFailure.requestFailed,
 };
 
+const kLocalControlledErrorCodes = <String>{
+  'model_busy',
+  'memory_budget',
+  'context_too_long',
+  'budget',
+  'cancelled',
+  'interrupted',
+  'incomplete',
+  'tool_rejected',
+  'generation_failed',
+};
+
+String normalizeLocalErrorCode(Object? rawCode, {int? httpStatus, String? fallback}) {
+  if (rawCode is String) {
+    final c = rawCode.trim();
+    if (kLocalControlledErrorCodes.contains(c)) return c;
+  }
+  if (httpStatus == 503) return 'model_busy';
+  if (httpStatus == 413) return 'context_too_long';
+  return fallback ?? 'generation_failed';
+}
+
 class CompanionLightError implements Exception {
-  const CompanionLightError(this.failure, [this.detail]);
+  const CompanionLightError(this.failure, [this.detail, this.errorCode]);
 
   final CompanionLightFailure failure;
   final String? detail;
+  final String? errorCode;
 
   @override
-  String toString() => 'CompanionLightError(${failure.name}${detail == null ? '' : ': $detail'})';
+  String toString() =>
+      'CompanionLightError(${failure.name}${errorCode == null ? '' : '[$errorCode]'}${detail == null ? '' : ': $detail'})';
 }
 
 /// Fits the existing Agent error channel without widening Light's enum or
@@ -591,7 +615,19 @@ Stream<String> _streamCompanionMessage({
     mind: mind,
     maxTokens: maxTokens,
   );
+  final isLocalGemma = mind.isTrustedLocalGemma;
+  final sanitizedHeaders = <String, String>{
+    for (final entry in mind.headers.entries)
+      if (entry.key.toLowerCase() != 'x-fp-session') entry.key: entry.value,
+  };
+  final localSession = isLocalGemma
+      ? mind.headers.entries
+          .where((e) => e.key.toLowerCase() == 'x-fp-session')
+          .map((e) => e.value.trim())
+          .firstOrNull
+      : null;
   final request = http.AbortableRequest('POST', endpoint, abortTrigger: exchange.abort.future)
+    ..followRedirects = !isLocalGemma
     ..headers.addAll({
       'content-type': 'application/json',
       'accept': 'text/event-stream',
@@ -600,7 +636,8 @@ Stream<String> _streamCompanionMessage({
         'anthropic-version': '2023-06-01',
       } else if (key.isNotEmpty)
         'authorization': 'Bearer $key',
-      ...mind.headers,
+      ...sanitizedHeaders,
+      if (isLocalGemma && localSession != null && localSession.isNotEmpty) 'x-fp-session': localSession,
     })
     ..body = jsonEncode(openAi == null ? body : companionOpenAiBody(body, endpoint: endpoint));
   Map<String, Object?>? startUsage;
@@ -629,6 +666,18 @@ Stream<String> _streamCompanionMessage({
       // The body is only a note, read for a moment and a few hundred bytes at most.
       final note = await _note(response.stream, exchange);
       if (exchange.abort.isCompleted) return;
+      if (isLocalGemma) {
+        String? rawCode;
+        try {
+          final parsed = jsonDecode(note);
+          if (parsed is Map && parsed['error'] is Map) {
+            rawCode = (parsed['error'] as Map)['code'] as String?;
+          }
+        } catch (_) {}
+        final controlled = normalizeLocalErrorCode(rawCode, httpStatus: response.statusCode);
+        final failure = controlled == 'model_busy' ? CompanionLightFailure.busy : CompanionLightFailure.server;
+        throw CompanionLightError(failure, controlled, controlled);
+      }
       throw CompanionLightError(_refusal(response.statusCode, note), '${response.statusCode} $note');
     }
     final events = _boundedMessageBytes(response.stream)
@@ -672,6 +721,11 @@ Stream<String> _streamCompanionMessage({
         terminal = 'provider_error';
         final error = event['error'];
         final (kind, code) = error is Map ? (error['type'], error['code']) : (null, null);
+        if (isLocalGemma) {
+          final controlled = normalizeLocalErrorCode(code);
+          final failure = controlled == 'model_busy' ? CompanionLightFailure.busy : CompanionLightFailure.server;
+          throw CompanionLightError(failure, controlled, controlled);
+        }
         final busy = kind == 'overloaded_error' || kind == 'rate_limit_error';
         if (busy && onlyHeartbeats) initialProviderRejection = kind as String;
         throw CompanionLightError(
@@ -725,6 +779,10 @@ Stream<String> _streamCompanionMessage({
               stopReason = messageDelta['stop_reason'] as String;
             }
           case 'message_stop':
+            if (isLocalGemma && (stopReason == null || stopReason.isEmpty)) {
+              terminal = 'incomplete';
+              throw const CompanionLightError(CompanionLightFailure.server, 'incomplete', 'incomplete');
+            }
             complete = true;
             terminal = switch (stopReason) {
               'max_tokens' => 'max_tokens',
@@ -736,7 +794,11 @@ Stream<String> _streamCompanionMessage({
                 onMessage!(collector.finish(stopReason));
               } on FormatException catch (error) {
                 terminal = 'provider_error';
-                throw CompanionLightError(CompanionLightFailure.server, error.message);
+                throw CompanionLightError(
+                  CompanionLightFailure.server,
+                  isLocalGemma ? 'incomplete' : error.message,
+                  isLocalGemma ? 'incomplete' : null,
+                );
               }
             }
             return;
@@ -746,7 +808,11 @@ Stream<String> _streamCompanionMessage({
     if (exchange.abort.isCompleted) return;
     // The connection ended before message_stop: the reply is incomplete, not done.
     terminal = 'incomplete';
-    throw const CompanionLightError(CompanionLightFailure.network, 'ended before message_stop');
+    throw CompanionLightError(
+      CompanionLightFailure.network,
+      isLocalGemma ? 'incomplete' : 'ended before message_stop',
+      isLocalGemma ? 'incomplete' : null,
+    );
   } on CompanionLightError catch (error) {
     if (identical(error, _messageEventTooLarge)) terminal = 'provider_error';
     rethrow;

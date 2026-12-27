@@ -9,6 +9,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../l10n/l10n.dart';
+import '../../runtime/runtime_state.dart';
 import '../../tavern/tavern_settings.dart';
 import '../settings/settings_widgets.dart';
 import '../theme/app_icons.dart';
@@ -29,6 +30,22 @@ List<Widget> tavernModelRows(
   final l10n = context.l10n;
   final settings = ref.watch(tavernSettingsProvider);
   final controller = ref.read(tavernSettingsProvider.notifier);
+  if (ref.watch(standaloneIosProvider)) {
+    return [
+      SettingsSegmentTile<bool>(
+        key: ValueKey('$keyPrefix-standalone-route'),
+        icon: AppIcons.model,
+        tinted: tinted,
+        title: l10n.tavernSettingsModel,
+        segments: const [
+          PillSegment(false, '本机 Gemma 4 E2B'),
+          PillSegment(true, 'DeepSeek V4.1 Flash'),
+        ],
+        selected: settings.deepSeekFlashOptIn,
+        onChanged: (optIn) => unawaited(controller.setDeepSeekFlashOptIn(optIn)),
+      ),
+    ];
+  }
   final channel = settings.activeChannel;
   final push = open ?? (route) => unawaited(Navigator.of(context).push(route));
   final typed = !tavernModels.contains(settings.model);

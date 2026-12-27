@@ -5,6 +5,8 @@ import 'dart:math';
 import 'package:crypto/crypto.dart';
 import 'package:sqlite3/sqlite3.dart';
 
+part 'family_chat_journal.dart';
+
 enum SaveLocalCardOutcome { created, replayed, conflict, rejected }
 
 class SaveLocalCardResult {
@@ -48,6 +50,36 @@ class FamilyKbStore {
     }
     if (!colNames.contains('acked_at_ms')) {
       db.execute('ALTER TABLE raw_events ADD COLUMN acked_at_ms INTEGER NOT NULL DEFAULT 0;');
+    }
+    if (!colNames.contains('attempt_peer')) {
+      db.execute("ALTER TABLE raw_events ADD COLUMN attempt_peer TEXT NOT NULL DEFAULT '';");
+    }
+    // Idempotent migration for pre-existing `local_chat_turns` tables on upgraded devices.
+    final chatCols = db.select('PRAGMA table_info(local_chat_turns)');
+    final chatColNames = chatCols.map((r) => r['name'] as String).toSet();
+    if (!chatColNames.contains('updated_at_ms')) {
+      db.execute('ALTER TABLE local_chat_turns ADD COLUMN updated_at_ms INTEGER NOT NULL DEFAULT 0;');
+    }
+    if (!chatColNames.contains('cloud_use')) {
+      db.execute("ALTER TABLE local_chat_turns ADD COLUMN cloud_use TEXT NOT NULL DEFAULT 'none';");
+    }
+    if (!chatColNames.contains('tool_state')) {
+      db.execute("ALTER TABLE local_chat_turns ADD COLUMN tool_state TEXT NOT NULL DEFAULT 'none';");
+    }
+    if (!chatColNames.contains('seq')) {
+      db.execute('ALTER TABLE local_chat_turns ADD COLUMN seq INTEGER NOT NULL DEFAULT 0;');
+    }
+    if (!chatColNames.contains('read_scopes')) {
+      db.execute("ALTER TABLE local_chat_turns ADD COLUMN read_scopes TEXT NOT NULL DEFAULT '[]';");
+    }
+    if (!chatColNames.contains('session_id')) {
+      db.execute("ALTER TABLE local_chat_turns ADD COLUMN session_id TEXT NOT NULL DEFAULT '';");
+    }
+    if (!chatColNames.contains('reply')) {
+      db.execute("ALTER TABLE local_chat_turns ADD COLUMN reply TEXT NOT NULL DEFAULT '';");
+    }
+    if (!chatColNames.contains('status')) {
+      db.execute("ALTER TABLE local_chat_turns ADD COLUMN status TEXT NOT NULL DEFAULT 'pending';");
     }
     // Idempotent R5b migration: seed persistent per-device seq watermarks from existing raw_events.
     db.execute('''
@@ -158,14 +190,111 @@ class FamilyKbStore {
   /// Marks specific seqs as having been sent over the wire to NAS (`pushed_attempt = 1`).
   /// Used by [reconcileHandshakeSeq] to distinguish truly undelivered local events (which must be
   /// rebased on seq collision after a legacy upgrade) from in-flight events whose HTTP ack was lost.
-  void markPushAttempted(String deviceId, Iterable<int> seqs) {
+  void markPushAttempted(String deviceId, Iterable<int> seqs, {String attemptPeer = ''}) {
     final list = seqs.toList();
     if (list.isEmpty) return;
     final placeholders = List.filled(list.length, '?').join(', ');
     _db.execute(
-      'UPDATE raw_events SET pushed_attempt = 1 WHERE device_id = ? AND seq IN ($placeholders)',
-      [deviceId, ...list],
+      'UPDATE raw_events SET pushed_attempt = 1, attempt_peer = ? WHERE device_id = ? AND seq IN ($placeholders)',
+      [attemptPeer, deviceId, ...list],
     );
+  }
+
+  List<Map<String, Object?>> uncertainPushedEvents(String deviceId) {
+    final rows = _db.select(
+      '''SELECT device_id, seq, event_id, scope, kind, payload_json, created_at_ms, attempt_peer
+         FROM raw_events
+         WHERE device_id = ? AND nas_acked = 0 AND pushed_attempt = 1
+         ORDER BY seq ASC''',
+      [deviceId],
+    );
+    return [for (final r in rows) Map<String, Object?>.from(r)];
+  }
+
+  /// Reconciles per-event receipts from NAS handshake.
+  /// Returns `(recovered: count of positive receipts acked, unverified: event IDs with 0 on legacy peer)`.
+  ({int recovered, List<String> unverified}) reconcileEventReceipts(
+    String deviceId, {
+    required String verifiedPeer,
+    required Map<String, int> receipts,
+    required int ackedAtMs,
+  }) {
+    if (receipts.isEmpty) return (recovered: 0, unverified: const []);
+    final isStableHub = verifiedPeer.startsWith('id:');
+    var recovered = 0;
+    final unverified = <String>[];
+    _db.execute('BEGIN IMMEDIATE');
+    try {
+      for (final entry in receipts.entries) {
+        final eventId = entry.key;
+        final receiptSeq = entry.value;
+        if (receiptSeq > 0) {
+          _db.execute(
+            '''UPDATE raw_events
+               SET nas_acked = 1,
+                   acked_at_ms = CASE WHEN acked_at_ms > 0 THEN acked_at_ms ELSE ? END
+               WHERE device_id = ? AND event_id = ? AND nas_acked = 0''',
+            [ackedAtMs, deviceId, eventId],
+          );
+          if (_db.updatedRows > 0) recovered += 1;
+          _db.execute(
+            '''INSERT INTO device_seq_watermarks(device_id, last_seq)
+               VALUES (?, ?)
+               ON CONFLICT(device_id) DO UPDATE SET last_seq = MAX(device_seq_watermarks.last_seq, excluded.last_seq)''',
+            [deviceId, receiptSeq],
+          );
+        } else if (isStableHub) {
+          // Confirmed same hub returned 0: safe to clear pushed_attempt so it can be rebased & resent.
+          _db.execute(
+            '''UPDATE raw_events
+               SET pushed_attempt = 0, attempt_peer = ''
+               WHERE device_id = ? AND event_id = ? AND nas_acked = 0''',
+            [deviceId, eventId],
+          );
+        } else {
+          // Legacy origin peer returned 0: cannot prove DB identity, keep uncertain.
+          unverified.add(eventId);
+        }
+      }
+      _db.execute('COMMIT');
+    } catch (_) {
+      _db.execute('ROLLBACK');
+      rethrow;
+    }
+    return (recovered: recovered, unverified: unverified);
+  }
+
+  void markEventIdsAcked(
+    String deviceId,
+    Iterable<String> eventIds, {
+    required int ackedAtMs,
+    int? ackedSeq,
+  }) {
+    final ids = eventIds.toList();
+    if (ids.isEmpty) return;
+    final placeholders = List.filled(ids.length, '?').join(', ');
+    _db.execute('BEGIN IMMEDIATE');
+    try {
+      _db.execute(
+        '''UPDATE raw_events
+           SET nas_acked = 1,
+               acked_at_ms = CASE WHEN acked_at_ms > 0 THEN acked_at_ms ELSE ? END
+           WHERE device_id = ? AND event_id IN ($placeholders)''',
+        [ackedAtMs, deviceId, ...ids],
+      );
+      if (ackedSeq != null && ackedSeq > 0) {
+        _db.execute(
+          '''INSERT INTO device_seq_watermarks(device_id, last_seq)
+             VALUES (?, ?)
+             ON CONFLICT(device_id) DO UPDATE SET last_seq = MAX(device_seq_watermarks.last_seq, excluded.last_seq)''',
+          [deviceId, ackedSeq],
+        );
+      }
+      _db.execute('COMMIT');
+    } catch (_) {
+      _db.execute('ROLLBACK');
+      rethrow;
+    }
   }
 
   /// R5.1: Atomically reconciles local unacked events with [nasKnownSeq] returned by handshake.
@@ -472,10 +601,31 @@ class FamilyKbStore {
           );
         }
       }
-      final dup = _db.select('SELECT seq FROM raw_events WHERE event_id = ?', [eventId]);
+      final dup = _db.select('SELECT scope, kind, payload_json FROM raw_events WHERE event_id = ?', [eventId]);
       if (dup.isNotEmpty) {
+        final storedPayloadJson = dup.first['payload_json'] as String? ?? '';
+        var samePayload = false;
+        try {
+          final decoded = jsonDecode(storedPayloadJson);
+          if (decoded is Map) {
+            final storedHash = _payloadHash(
+              scope: (decoded['scope'] as String?) ?? (dup.first['scope'] as String? ?? ''),
+              kind: (decoded['kind'] as String?) ?? '',
+              title: (decoded['title'] as String?) ?? '',
+              bodyText: (decoded['body_text'] as String?) ?? '',
+            );
+            samePayload = storedHash == hash;
+          }
+        } catch (_) {}
         _db.execute('COMMIT');
-        return SaveLocalCardResult(outcome: SaveLocalCardOutcome.replayed, cardId: id);
+        if (samePayload) {
+          return SaveLocalCardResult(outcome: SaveLocalCardOutcome.replayed, cardId: id);
+        }
+        return SaveLocalCardResult(
+          outcome: SaveLocalCardOutcome.conflict,
+          cardId: id,
+          reason: 'operation_payload_conflict',
+        );
       }
       final applied = upsertMemoryCard(cardMap);
       if (!applied) {
@@ -543,14 +693,315 @@ class FamilyKbStore {
     return res.cardId!;
   }
 
+  /// Standalone write-through for `voice_note` with unified operation_ledger dedup/conflict
+  /// checking. Persists pending `raw_events` (`local_distilled = 0`) and `operation_ledger`
+  /// in one transaction without pretending the note is already distilled.
+  SaveLocalCardResult saveLocalVoiceNoteChecked({
+    required String deviceId,
+    required String sourceId,
+    required String scope,
+    Iterable<String>? allowedScopes,
+    required String text,
+    String source = 'companion',
+    int? nowMs,
+  }) {
+    final authorized = authorizedScopesForDevice(deviceId, allowedScopes: allowedScopes);
+    if (!authorized.contains(scope)) {
+      return const SaveLocalCardResult(outcome: SaveLocalCardOutcome.rejected, reason: 'scope_not_authorized');
+    }
+    final cleanSource = sourceId.trim();
+    if (cleanSource.isEmpty) {
+      return const SaveLocalCardResult(outcome: SaveLocalCardOutcome.rejected, reason: 'empty_source_id');
+    }
+    final ts = nowMs ?? DateTime.now().millisecondsSinceEpoch;
+    final opKey = 'op_${deviceId}_$cleanSource';
+    final eventId = 'voice_${deviceId}_$cleanSource';
+    final hash = _payloadHash(scope: scope, kind: 'voice_note', title: '', bodyText: text);
+    _db.execute('BEGIN IMMEDIATE');
+    try {
+      final ledger = _db.select(
+        'SELECT card_id, payload_hash FROM operation_ledger WHERE op_key = ?',
+        [opKey],
+      );
+      if (ledger.isNotEmpty) {
+        final existingId = ledger.first['card_id'] as String;
+        final existingHash = ledger.first['payload_hash'] as String;
+        _db.execute('COMMIT');
+        if (existingHash == hash) {
+          return SaveLocalCardResult(outcome: SaveLocalCardOutcome.replayed, cardId: existingId);
+        }
+        return SaveLocalCardResult(
+          outcome: SaveLocalCardOutcome.conflict,
+          cardId: existingId,
+          reason: 'operation_payload_conflict',
+        );
+      }
+      final dup = _db.select('SELECT scope, kind, payload_json FROM raw_events WHERE event_id = ?', [eventId]);
+      if (dup.isNotEmpty) {
+        final storedPayloadJson = dup.first['payload_json'] as String? ?? '';
+        var samePayload = false;
+        try {
+          final decoded = jsonDecode(storedPayloadJson);
+          if (decoded is Map) {
+            final storedHash = _payloadHash(
+              scope: dup.first['scope'] as String? ?? '',
+              kind: dup.first['kind'] as String? ?? '',
+              title: '',
+              bodyText: (decoded['text'] as String?) ?? '',
+            );
+            samePayload = storedHash == hash;
+          }
+        } catch (_) {}
+        _db.execute('COMMIT');
+        if (samePayload) {
+          return SaveLocalCardResult(outcome: SaveLocalCardOutcome.replayed, cardId: eventId);
+        }
+        return SaveLocalCardResult(
+          outcome: SaveLocalCardOutcome.conflict,
+          cardId: eventId,
+          reason: 'operation_payload_conflict',
+        );
+      }
+      appendRawEvent(
+        deviceId: deviceId,
+        eventId: eventId,
+        scope: scope,
+        kind: 'voice_note',
+        payload: {'text': text, 'source': source},
+        createdAtMs: ts,
+        localDistilled: false,
+      );
+      _db.execute(
+        '''INSERT INTO operation_ledger(op_key, device_id, scope, card_id, payload_hash, outcome, created_at_ms)
+           VALUES (?, ?, ?, ?, ?, 'applied', ?)''',
+        [opKey, deviceId, scope, eventId, hash, ts],
+      );
+      _db.execute('COMMIT');
+      return SaveLocalCardResult(outcome: SaveLocalCardOutcome.created, cardId: eventId);
+    } catch (_) {
+      _db.execute('ROLLBACK');
+      rethrow;
+    }
+  }
+
+  /// Atomically commits local distillation results in one transaction, re-verifying
+  /// identity, scope authorization, and still-pending `(device_id, event_id, scope)` rows
+  /// (never marking completion by old `seq` which may have been rebased).
+  int commitLocalDistillation({
+    required String deviceId,
+    required String scope,
+    required Iterable<String> allowedScopes,
+    required List<String> pendingEventIds,
+    required List<Map<String, Object?>> cards,
+    required List<Map<String, Object?>> lexicon,
+    required bool Function() isCurrent,
+    int? nowMs,
+  }) {
+    if (pendingEventIds.isEmpty) return 0;
+    final authorized = authorizedScopesForDevice(deviceId, allowedScopes: allowedScopes);
+    if (!authorized.contains(scope)) return 0;
+    final ts = nowMs ?? DateTime.now().millisecondsSinceEpoch;
+    var savedCards = 0;
+
+    _db.execute('BEGIN IMMEDIATE');
+    try {
+      if (!isCurrent()) {
+        _db.execute('ROLLBACK');
+        return 0;
+      }
+      final placeholders = List.filled(pendingEventIds.length, '?').join(', ');
+      final rows = _db.select(
+        '''SELECT event_id, payload_json FROM raw_events
+           WHERE device_id = ? AND scope = ? AND local_distilled = 0 AND event_id IN ($placeholders)''',
+        [deviceId, scope, ...pendingEventIds],
+      );
+      if (rows.isEmpty) {
+        _db.execute('COMMIT');
+        return 0;
+      }
+      final stillPending = <String, String>{
+        for (final r in rows) r['event_id']! as String: (r['payload_json'] as String?) ?? '',
+      };
+
+      bool evidenceValid(List<Map<String, Object?>> evList) {
+        if (evList.isEmpty) return false;
+        for (final ev in evList) {
+          final eventId = (ev['event_id'] as String?)?.trim() ?? '';
+          final quote = (ev['quote'] as String?)?.trim() ?? '';
+          if (eventId.isEmpty || quote.isEmpty) return false;
+          final payloadJson = stillPending[eventId];
+          if (payloadJson == null) return false;
+          if (!_payloadContainsVerbatimQuote(payloadJson, quote)) return false;
+        }
+        return true;
+      }
+
+      final coveredEvents = <String>{};
+      final validCards = <Map<String, Object?>>[];
+      for (final raw in cards) {
+        final cScope = (raw['scope'] as String?)?.trim() ?? '';
+        final title = (raw['title'] as String?)?.trim() ?? '';
+        final bodyText = (raw['body_text'] as String?)?.trim() ?? '';
+        if (cScope != scope || title.isEmpty || bodyText.isEmpty) continue;
+        final evRaw = (raw['evidence'] as List<Object?>? ?? const [])
+            .whereType<Map>()
+            .map((e) => Map<String, Object?>.from(e))
+            .toList();
+        if (!evidenceValid(evRaw)) continue;
+        for (final ev in evRaw) {
+          coveredEvents.add((ev['event_id']! as String).trim());
+        }
+        validCards.add({...raw, 'evidence': evRaw});
+      }
+
+      final validLex = <Map<String, Object?>>[];
+      for (final raw in lexicon) {
+        final lScope = (raw['scope'] as String?)?.trim() ?? '';
+        final term = (raw['term'] as String?)?.trim() ?? '';
+        final pinyin = (raw['pinyin_norm'] as String?)?.trim() ?? '';
+        if (lScope != scope || term.isEmpty || pinyin.isEmpty) continue;
+        final evRaw = (raw['evidence'] as List<Object?>? ?? const [])
+            .whereType<Map>()
+            .map((e) => Map<String, Object?>.from(e))
+            .toList();
+        if (!evidenceValid(evRaw)) continue;
+        for (final ev in evRaw) {
+          coveredEvents.add((ev['event_id']! as String).trim());
+        }
+        validLex.add(raw);
+      }
+
+      // If no valid evidence or not all still-pending events in this batch were covered,
+      // do NOT mark uncovered events as complete. If nothing valid at all, rollback.
+      if (validCards.isEmpty && validLex.isEmpty) {
+        _db.execute('ROLLBACK');
+        return 0;
+      }
+
+      for (final raw in validCards) {
+        final title = (raw['title']! as String).trim();
+        final bodyText = (raw['body_text']! as String).trim();
+        final kind = (raw['kind'] as String?)?.trim();
+        final keywords = (raw['keywords'] as List<Object?>? ?? const [])
+            .whereType<String>()
+            .map((s) => s.trim())
+            .where((s) => s.isNotEmpty)
+            .toList();
+        final effectiveKeywords = keywords.isNotEmpty ? keywords : extractNormalizedKeywords(title, bodyText);
+        final cardId = (raw['card_id'] as String?)?.trim().isNotEmpty == true
+            ? (raw['card_id']! as String).trim()
+            : 'local_${deviceId}_${ts}_${_randHex(6)}';
+        final cardMap = <String, Object?>{
+          'card_id': cardId,
+          'scope': scope,
+          'kind': (kind != null && kind.isNotEmpty) ? kind : 'fact',
+          'status': 'current',
+          'current_basis_seq': 0,
+          'title': title,
+          'body_text': bodyText,
+          'keywords_json': jsonEncode(effectiveKeywords),
+          'evidence_json': jsonEncode(raw['evidence']),
+          'pinned': (raw['pinned'] == true || raw['pinned'] == 1) ? 1 : 0,
+          'expires_at_ms': (raw['expires_at_ms'] as num?)?.toInt(),
+          'updated_at_ms': ts,
+        };
+        if (upsertMemoryCard(cardMap)) {
+          appendRawEvent(
+            deviceId: deviceId,
+            eventId: 'cardup_${cardId}_${ts}_${_randHex(4)}',
+            scope: scope,
+            kind: 'card_upsert',
+            payload: cardMap,
+            createdAtMs: ts,
+            localDistilled: true,
+          );
+          savedCards += 1;
+        }
+      }
+
+      for (final raw in validLex) {
+        final term = (raw['term']! as String).trim();
+        final pinyin = (raw['pinyin_norm']! as String).trim();
+        final category = (raw['category'] as String?)?.trim().isNotEmpty == true
+            ? (raw['category']! as String).trim()
+            : 'custom';
+        final wrongAliases = (raw['wrong_aliases'] as List<Object?>? ?? const []).whereType<String>().toList();
+        upsertLexiconEntry(
+          term: term,
+          pinyinNorm: pinyin,
+          scope: scope,
+          category: category,
+          wrongAliases: wrongAliases,
+          updatedAtMs: ts,
+        );
+        appendRawEvent(
+          deviceId: deviceId,
+          eventId: 'lexup_${ts}_${_randHex(6)}',
+          scope: scope,
+          kind: 'lexicon_upsert',
+          payload: {
+            'term': term,
+            'scope': scope,
+            'category': category,
+            'pinyin_norm': pinyin,
+            'wrong_aliases': wrongAliases,
+            'logit_boost': 2.0,
+            'updated_at_ms': ts,
+          },
+          createdAtMs: ts,
+          localDistilled: true,
+        );
+      }
+
+      if (coveredEvents.isNotEmpty) {
+        final coveredList = coveredEvents.toList();
+        final cPlaceholders = List.filled(coveredList.length, '?').join(', ');
+        _db.execute(
+          '''UPDATE raw_events
+             SET local_distilled = 1
+             WHERE device_id = ? AND scope = ? AND local_distilled = 0 AND event_id IN ($cPlaceholders)''',
+          [deviceId, scope, ...coveredList],
+        );
+      }
+
+      _db.execute('COMMIT');
+      return savedCards;
+    } catch (_) {
+      _db.execute('ROLLBACK');
+      rethrow;
+    }
+  }
+
+  static bool _payloadContainsVerbatimQuote(String payloadJson, String quote) {
+    if (payloadJson.contains(quote)) return true;
+    try {
+      final decoded = jsonDecode(payloadJson);
+      return _jsonContainsVerbatim(decoded, quote);
+    } catch (_) {
+      return false;
+    }
+  }
+
+  static bool _jsonContainsVerbatim(Object? value, String quote) {
+    if (value is String) return value.contains(quote);
+    if (value is Map) return value.values.any((v) => _jsonContainsVerbatim(v, quote));
+    if (value is List) return value.any((v) => _jsonContainsVerbatim(v, quote));
+    return false;
+  }
+
   /// Canonical scope authorization for a device actor (R3.3).
+  static Set<String> canonicalScopesForDevice(String deviceId) => switch (deviceId) {
+    'dev_husband' => const {'real:family', 'real:husband'},
+    'dev_wife' => const {'real:family', 'real:wife'},
+    '' => const <String>{},
+    _ => {'real:family', 'real:$deviceId'},
+  };
+
+  /// Intersects caller-provided [allowedScopes] with the device's canonical scopes.
   static Set<String> authorizedScopesForDevice(String deviceId, {Iterable<String>? allowedScopes}) {
-    if (allowedScopes != null) return allowedScopes.toSet();
-    return switch (deviceId) {
-      'dev_husband' => const {'real:family', 'real:husband'},
-      'dev_wife' => const {'real:family', 'real:wife'},
-      _ => {'real:family', 'real:$deviceId'},
-    };
+    final base = canonicalScopesForDevice(deviceId);
+    if (allowedScopes == null) return base;
+    return base.intersection(allowedScopes.toSet());
   }
 
   /// Archives a local card, removes it from FTS5, and appends a `card_delete` L0 event
@@ -659,29 +1110,50 @@ class FamilyKbStore {
     }
   }
 
-  List<Map<String, Object?>> listMemoryCards({List<String>? scopes, int limit = 100}) {
-    if (scopes != null && scopes.isEmpty) return const [];
-    final scopeClause = scopes == null
+  int countMemoryCards({String? deviceId, List<String>? scopes}) {
+    final effectiveScopes = deviceId != null
+        ? authorizedScopesForDevice(deviceId, allowedScopes: scopes).toList()
+        : scopes;
+    if (effectiveScopes != null && effectiveScopes.isEmpty) return 0;
+    final scopeClause = effectiveScopes == null
         ? ''
-        : ' AND scope IN (${List.filled(scopes.length, '?').join(', ')})';
+        : ' AND scope IN (${List.filled(effectiveScopes.length, '?').join(', ')})';
+    final rows = _db.select(
+      "SELECT COUNT(*) AS c FROM memory_cards WHERE status = 'current'$scopeClause",
+      [...?effectiveScopes],
+    );
+    return rows.first['c'] as int;
+  }
+
+  List<Map<String, Object?>> listMemoryCards({String? deviceId, List<String>? scopes, int limit = 100}) {
+    final effectiveScopes = deviceId != null
+        ? authorizedScopesForDevice(deviceId, allowedScopes: scopes).toList()
+        : scopes;
+    if (effectiveScopes != null && effectiveScopes.isEmpty) return const [];
+    final scopeClause = effectiveScopes == null
+        ? ''
+        : ' AND scope IN (${List.filled(effectiveScopes.length, '?').join(', ')})';
     final rows = _db.select(
       '''SELECT * FROM memory_cards
          WHERE status = 'current'$scopeClause
          ORDER BY pinned DESC, updated_at_ms DESC
          LIMIT ?''',
-      [...?scopes, limit],
+      [...?effectiveScopes, limit],
     );
     return [for (final r in rows) Map<String, Object?>.from(r)];
   }
 
-  List<Map<String, Object?>> listLexiconEntries({List<String>? scopes}) {
-    if (scopes != null && scopes.isEmpty) return const [];
-    final scopeClause = scopes == null
+  List<Map<String, Object?>> listLexiconEntries({String? deviceId, List<String>? scopes}) {
+    final effectiveScopes = deviceId != null
+        ? authorizedScopesForDevice(deviceId, allowedScopes: scopes).toList()
+        : scopes;
+    if (effectiveScopes != null && effectiveScopes.isEmpty) return const [];
+    final scopeClause = effectiveScopes == null
         ? ''
-        : ' WHERE scope IN (${List.filled(scopes.length, '?').join(', ')})';
+        : ' WHERE scope IN (${List.filled(effectiveScopes.length, '?').join(', ')})';
     final rows = _db.select(
       'SELECT * FROM lexicon_entries$scopeClause ORDER BY hit_count DESC, updated_at_ms DESC',
-      [...?scopes],
+      [...?effectiveScopes],
     );
     return [for (final r in rows) Map<String, Object?>.from(r)];
   }
@@ -691,17 +1163,21 @@ class FamilyKbStore {
 
   List<Map<String, Object?>> searchCardsFts(
     String query, {
+    String? deviceId,
     List<String>? scopes,
     int limit = 6,
     int? nowMs,
   }) {
     final trimmed = query.trim();
     if (trimmed.isEmpty) return const [];
-    if (scopes != null && scopes.isEmpty) return const [];
+    final effectiveScopes = deviceId != null
+        ? authorizedScopesForDevice(deviceId, allowedScopes: scopes).toList()
+        : scopes;
+    if (effectiveScopes != null && effectiveScopes.isEmpty) return const [];
     final ts = nowMs ?? DateTime.now().millisecondsSinceEpoch;
-    final scopeClause = scopes == null
+    final scopeClause = effectiveScopes == null
         ? ''
-        : ' AND c.scope IN (${List.filled(scopes.length, '?').join(', ')})';
+        : ' AND c.scope IN (${List.filled(effectiveScopes.length, '?').join(', ')})';
 
     final out = <Map<String, Object?>>[];
     final seen = <String>{};
@@ -718,7 +1194,7 @@ class FamilyKbStore {
              AND (c.expires_at_ms IS NULL OR c.expires_at_ms > ?)$scopeClause
            ORDER BY c.pinned DESC, c.updated_at_ms DESC
            LIMIT ?''',
-        [safeQuery, ts, ...?scopes, limit],
+        [safeQuery, ts, ...?effectiveScopes, limit],
       );
       for (final r in ftsRows) {
         final m = Map<String, Object?>.from(r);
@@ -749,7 +1225,7 @@ class FamilyKbStore {
             OR sub.keywords_json LIKE ? ESCAPE '\\'
          ORDER BY sub.pinned DESC, sub.updated_at_ms DESC
          LIMIT ?''',
-      [ts, ...?scopes, likePattern, likePattern, likePattern, limit],
+      [ts, ...?effectiveScopes, likePattern, likePattern, likePattern, limit],
     );
     for (final r in fallbackRows) {
       if (out.length >= limit) break;
@@ -1161,5 +1637,24 @@ CREATE TABLE IF NOT EXISTS operation_ledger (
     created_at_ms   INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_operation_ledger_card ON operation_ledger(card_id);
+
+CREATE TABLE IF NOT EXISTS local_chat_turns (
+    turn_id         TEXT PRIMARY KEY,
+    request_id      TEXT NOT NULL UNIQUE,
+    session_id      TEXT NOT NULL,
+    device_id       TEXT NOT NULL,
+    scope           TEXT NOT NULL,
+    read_scopes     TEXT NOT NULL,
+    cloud_use       TEXT NOT NULL DEFAULT 'none',
+    question        TEXT NOT NULL,
+    reply           TEXT NOT NULL DEFAULT '',
+    seq             INTEGER NOT NULL DEFAULT 0,
+    tool_state      TEXT NOT NULL DEFAULT 'none',
+    status          TEXT NOT NULL DEFAULT 'pending',
+    updated_at_ms   INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_local_chat_turns_open
+    ON local_chat_turns(device_id, scope)
+    WHERE status IN ('pending', 'interrupted');
 ''';
 }

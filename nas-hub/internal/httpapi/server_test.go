@@ -405,3 +405,199 @@ func TestFailClosedWhenAuthTokensEmpty(t *testing.T) {
 		t.Fatalf("expected 503 Fail-Closed when AuthTokens empty, got %d", res.StatusCode)
 	}
 }
+
+func TestHTTPAPISyncHubIDReceiptsAndConflicts(t *testing.T) {
+	dir := t.TempDir()
+	cfg := config.Default()
+	cfg.Server.AuthTokens = map[string]config.DeviceAuth{
+		"dev_husband": {Token: "tok-h", AllowedScopes: []string{"real:family", "real:husband"}},
+		"dev_wife":    {Token: "tok-w", AllowedScopes: []string{"real:family", "real:wife"}},
+	}
+	cfg.Storage.HotSSDDir = filepath.Join(dir, "hot")
+	cfg.Storage.ColdHDDDir = filepath.Join(dir, "cold")
+	cfg.Storage.ModelsStaticDir = filepath.Join(dir, "models")
+
+	store, err := storage.Open(cfg.HotDBPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	cas, err := storage.NewCASStore(cfg.CASDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	feed := syncfeed.NewService(store)
+	srv := httptest.NewServer(httpapi.NewServer(cfg, store, cas, feed).Handler())
+	defer srv.Close()
+
+	// 1. Initial handshake returns permanent hub_id.
+	hsReq, _ := http.NewRequest(http.MethodPost, srv.URL+"/family/v1/sync/handshake",
+		bytes.NewReader([]byte(`{"device_id":"dev_husband","local_head_seq":0}`)))
+	hsReq.Header.Set("Authorization", "Bearer tok-h")
+	hsRes, err := http.DefaultClient.Do(hsReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var hsBody syncfeed.HandshakeResponse
+	_ = json.NewDecoder(hsRes.Body).Decode(&hsBody)
+	hsRes.Body.Close()
+	if hsRes.StatusCode != http.StatusOK || len(hsBody.HubID) != 32 {
+		t.Fatalf("expected 200 with 32-char hub_id, got %d %+v", hsRes.StatusCode, hsBody)
+	}
+	hubID := hsBody.HubID
+
+	// 2. Push with matching expected_hub_id returns hub_id, confirmed_event_ids, acked_seq, accepted_count.
+	evPayload := `{"text":"买奶粉"}`
+	pushBodyBytes, _ := json.Marshal(syncfeed.PushRequest{
+		ExpectedHubID: hubID,
+		DeviceID:      "dev_husband",
+		Events: []syncfeed.RawEvent{{
+			DeviceID:    "dev_husband",
+			Seq:         1,
+			EventID:     "ev-http-1",
+			Scope:       "real:family",
+			Kind:        "voice_note",
+			PayloadJSON: evPayload,
+			CreatedAtMs: 1000,
+		}},
+	})
+	pushReq, _ := http.NewRequest(http.MethodPost, srv.URL+"/family/v1/sync/push", bytes.NewReader(pushBodyBytes))
+	pushReq.Header.Set("Authorization", "Bearer tok-h")
+	pushRes, err := http.DefaultClient.Do(pushReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var pushResp syncfeed.PushResponse
+	_ = json.NewDecoder(pushRes.Body).Decode(&pushResp)
+	pushRes.Body.Close()
+	if pushRes.StatusCode != http.StatusOK || pushResp.HubID != hubID || pushResp.AckedSeq != 1 || pushResp.AcceptedCount != 1 {
+		t.Fatalf("unexpected push resp: status=%d body=%+v", pushRes.StatusCode, pushResp)
+	}
+	if len(pushResp.ConfirmedEventIDs) != 1 || pushResp.ConfirmedEventIDs[0] != "ev-http-1" {
+		t.Fatalf("unexpected confirmed_event_ids: %+v", pushResp.ConfirmedEventIDs)
+	}
+
+	// 3. Handshake with receipt_checks returns positive seq for known and explicit 0 for unknown.
+	rcReqBytes, _ := json.Marshal(syncfeed.HandshakeRequest{
+		DeviceID:      "dev_husband",
+		ExpectedHubID: hubID,
+		ReceiptChecks: []syncfeed.ReceiptCheck{
+			{EventID: "ev-http-1", Scope: "real:family", Kind: "voice_note", PayloadSHA256: syncfeed.PayloadSHA256(evPayload)},
+			{EventID: "ev-http-missing", Scope: "real:family", Kind: "voice_note", PayloadSHA256: syncfeed.PayloadSHA256(`{}`)},
+		},
+	})
+	rcReq, _ := http.NewRequest(http.MethodPost, srv.URL+"/family/v1/sync/handshake", bytes.NewReader(rcReqBytes))
+	rcReq.Header.Set("Authorization", "Bearer tok-h")
+	rcRes, err := http.DefaultClient.Do(rcReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rawRC, _ := io.ReadAll(rcRes.Body)
+	rcRes.Body.Close()
+	if rcRes.StatusCode != http.StatusOK {
+		t.Fatalf("receipt check handshake failed: %d %s", rcRes.StatusCode, string(rawRC))
+	}
+	var rawMap map[string]any
+	_ = json.Unmarshal(rawRC, &rawMap)
+	receiptsMap, _ := rawMap["receipts"].(map[string]any)
+	if receiptsMap["ev-http-1"] != float64(1) {
+		t.Fatalf("expected ev-http-1 receipt=1, got %v", receiptsMap)
+	}
+	missingVal, hasMissing := receiptsMap["ev-http-missing"]
+	if !hasMissing || missingVal != float64(0) {
+		t.Fatalf("expected ev-http-missing explicitly 0 in JSON, got %s", string(rawRC))
+	}
+
+	// 4. Cross-scope receipt_check must return 403 Forbidden.
+	crossRCBytes, _ := json.Marshal(syncfeed.HandshakeRequest{
+		DeviceID:      "dev_husband",
+		ExpectedHubID: hubID,
+		ReceiptChecks: []syncfeed.ReceiptCheck{
+			{EventID: "ev-wife-secret", Scope: "real:wife", Kind: "voice_note", PayloadSHA256: syncfeed.PayloadSHA256(`{}`)},
+		},
+	})
+	crossRCReq, _ := http.NewRequest(http.MethodPost, srv.URL+"/family/v1/sync/handshake", bytes.NewReader(crossRCBytes))
+	crossRCReq.Header.Set("Authorization", "Bearer tok-h")
+	crossRCRes, err := http.DefaultClient.Do(crossRCReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	crossRCRes.Body.Close()
+	if crossRCRes.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 on cross-scope receipt_checks, got %d", crossRCRes.StatusCode)
+	}
+
+	// 5. Conflicting payload on same event_id returns 409 Conflict.
+	conflictBytes, _ := json.Marshal(syncfeed.PushRequest{
+		ExpectedHubID: hubID,
+		DeviceID:      "dev_husband",
+		Events: []syncfeed.RawEvent{{
+			DeviceID: "dev_husband", Seq: 1, EventID: "ev-http-1", Scope: "real:family", Kind: "voice_note",
+			PayloadJSON: `{"text":"篡改"}`, CreatedAtMs: 1000,
+		}},
+	})
+	conflictReq, _ := http.NewRequest(http.MethodPost, srv.URL+"/family/v1/sync/push", bytes.NewReader(conflictBytes))
+	conflictReq.Header.Set("Authorization", "Bearer tok-h")
+	conflictRes, err := http.DefaultClient.Do(conflictReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	conflictRes.Body.Close()
+	if conflictRes.StatusCode != http.StatusConflict {
+		t.Fatalf("expected 409 on conflicting event push, got %d", conflictRes.StatusCode)
+	}
+
+	// 6. Wrong expected_hub_id rejected with 409 on Handshake, Push, and Pull.
+	wrongHub := "00000000000000000000000000000000"
+	if wrongHub == hubID {
+		wrongHub = "ffffffffffffffffffffffffffffffff"
+	}
+	wrongHS, _ := http.NewRequest(http.MethodPost, srv.URL+"/family/v1/sync/handshake",
+		bytes.NewReader([]byte(fmt.Sprintf(`{"device_id":"dev_husband","expected_hub_id":%q}`, wrongHub))))
+	wrongHS.Header.Set("Authorization", "Bearer tok-h")
+	wrongHSRes, _ := http.DefaultClient.Do(wrongHS)
+	wrongHSRes.Body.Close()
+	if wrongHSRes.StatusCode != http.StatusConflict {
+		t.Fatalf("expected 409 on wrong hub handshake, got %d", wrongHSRes.StatusCode)
+	}
+
+	wrongPush, _ := http.NewRequest(http.MethodPost, srv.URL+"/family/v1/sync/push",
+		bytes.NewReader([]byte(fmt.Sprintf(`{"device_id":"dev_husband","expected_hub_id":%q,"events":[]}`, wrongHub))))
+	wrongPush.Header.Set("Authorization", "Bearer tok-h")
+	wrongPushRes, _ := http.DefaultClient.Do(wrongPush)
+	wrongPushRes.Body.Close()
+	if wrongPushRes.StatusCode != http.StatusConflict {
+		t.Fatalf("expected 409 on wrong hub push, got %d", wrongPushRes.StatusCode)
+	}
+
+	wrongPull, _ := http.NewRequest(http.MethodGet, srv.URL+"/family/v1/sync/pull?expected_hub_id="+wrongHub, nil)
+	wrongPull.Header.Set("Authorization", "Bearer tok-h")
+	wrongPullRes, _ := http.DefaultClient.Do(wrongPull)
+	wrongPullRes.Body.Close()
+	if wrongPullRes.StatusCode != http.StatusConflict {
+		t.Fatalf("expected 409 on wrong hub pull, got %d", wrongPullRes.StatusCode)
+	}
+
+	// 7. Pull with matching expected_hub_id returns 200 with hub_id.
+	okPull, _ := http.NewRequest(http.MethodGet, srv.URL+"/family/v1/sync/pull?expected_hub_id="+hubID, nil)
+	okPull.Header.Set("Authorization", "Bearer tok-h")
+	okPullRes, err := http.DefaultClient.Do(okPull)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var pullResp syncfeed.PullResponse
+	_ = json.NewDecoder(okPullRes.Body).Decode(&pullResp)
+	okPullRes.Body.Close()
+	if okPullRes.StatusCode != http.StatusOK || pullResp.HubID != hubID {
+		t.Fatalf("expected 200 with hub_id=%q on pull, got %d %+v", hubID, okPullRes.StatusCode, pullResp)
+	}
+
+	// 8. Negative since_rev rejected with 400.
+	negPull, _ := http.NewRequest(http.MethodGet, srv.URL+"/family/v1/sync/pull?since_rev=-5", nil)
+	negPull.Header.Set("Authorization", "Bearer tok-h")
+	negPullRes, _ := http.DefaultClient.Do(negPull)
+	negPullRes.Body.Close()
+	if negPullRes.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 on negative since_rev, got %d", negPullRes.StatusCode)
+	}
+}

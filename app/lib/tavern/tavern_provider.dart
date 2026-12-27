@@ -1,9 +1,7 @@
 // The app's one [Tavern]: the engine (packages/dsh_tavern) opened on
-// `<app support>/tavern`. It opens asynchronously, so the screens get a
-// [DeferredTavern] that queues calls until it is ready. It follows 酒馆设置's
-// channel and reads that channel's key (the app's DeepSeek key for the
-// built-in one) on every call; the engine never stores a key. Tests swap in
-// the preview stand-in (tavern_preview.dart).
+// `<app support>/tavern`. On standalone iOS, ONLY `tavern.deepSeekFlashOptIn == true`
+// selects cloud DeepSeek V4.1 Flash (`deepseek-flash`); otherwise local Gemma 4 E2B
+// is enforced with `isLocalGemma: true` and zero cloud auxiliary calls.
 
 import 'package:dsh_tavern/dsh_tavern.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -13,6 +11,7 @@ import '../family_kb/family_cloud_permissions.dart';
 import '../family_kb/family_providers.dart' show familyGemma4ModelReadyProvider;
 import '../mlx/mlx_channel.dart';
 import '../mlx/mlx_providers.dart';
+import '../runtime/runtime_state.dart';
 import '../state/settings_state.dart';
 import '../usage/usage_stats.dart';
 import 'deferred_tavern.dart';
@@ -23,17 +22,30 @@ import 'tavern_settings.dart';
 export '../mlx/mlx_providers.dart' show mlxStatusProvider;
 
 const tavernLocalGemma4Model = 'gemma4_e2b';
+const tavernDeepSeekFlashBaseUrl = 'https://api.deepseek.com/beta';
 
 /// Invalidated after a global regex library edit. Cached floors follow it
 /// without reading the editor's list of scripts and large replacement texts.
 final tavernDisplayRulesProvider = Provider<Object>((ref) => Object());
 
 final tavernProvider = Provider<Tavern>((ref) {
+  final keys = ref.read(tavernChannelKeysProvider);
+  TavernModelConfig currentRoute({MlxStatus? localMlx}) => tavernModelConfig(
+    ref.read(tavernSettingsProvider),
+    appKey: () => ref.read(settingsProvider).apiKey,
+    keys: keys,
+    localMlx: localMlx ?? ref.read(mlxStatusProvider).asData?.value,
+    localGemmaReady: ref.read(familyGemma4ModelReadyProvider),
+    allowCloudAuxiliary: ref.read(familyCloudPermissionsProvider).allowTavernAuxiliary,
+    standaloneIos: ref.read(standaloneIosProvider),
+  );
+
   final tavern = DeferredTavern(() async {
     final support = await getApplicationSupportDirectory();
     return TavernEngine.open(
       support,
       modelClient: TavernModelClient(
+        activeRoute: () => currentRoute(),
         onUsageSettled: (report, {required partial}) {
           if (!ref.mounted) return;
           final fields = report?.fields;
@@ -43,7 +55,6 @@ final tavernProvider = Provider<Tavern>((ref) {
             _ => null,
           };
           ref.read(usageStatsProvider.notifier).tokenUsage(UsageTokenSource.tavern, {
-            // Chat Completions prompt_tokens already includes cache hits.
             'inputTokens': read('prompt_tokens'),
             'outputTokens': read('completion_tokens'),
           }, partial: partial);
@@ -52,54 +63,50 @@ final tavernProvider = Provider<Tavern>((ref) {
     );
   }());
   ref.onDispose(tavern.close);
-  final keys = ref.read(tavernChannelKeysProvider);
-  void configure(TavernSettings settings, {MlxStatus? localMlx}) => tavern.configure(
-    tavernModelConfig(
-      settings,
-      appKey: () => ref.read(settingsProvider).apiKey,
-      keys: keys,
-      localMlx: localMlx ?? ref.read(mlxStatusProvider).asData?.value,
-      localGemmaReady: ref.read(familyGemma4ModelReadyProvider),
-      allowCloudAuxiliary: ref.read(familyCloudPermissionsProvider).allowTavernAuxiliary,
-    ),
-  );
-  configure(ref.read(tavernSettingsProvider));
-  ref.listen(tavernSettingsProvider, (_, next) => configure(next));
+  void configure({MlxStatus? localMlx}) => tavern.configure(currentRoute(localMlx: localMlx));
+  configure();
+  ref.listen(tavernSettingsProvider, (_, _) => configure());
+  ref.listen(standaloneIosProvider, (_, _) => configure());
   ref.listen(mlxStatusProvider, (_, next) {
-    if (next.hasValue) configure(ref.read(tavernSettingsProvider), localMlx: next.value);
+    if (next.hasValue) configure(localMlx: next.value);
   });
-  ref.listen(familyGemma4ModelReadyProvider, (_, _) => configure(ref.read(tavernSettingsProvider)));
+  ref.listen(familyGemma4ModelReadyProvider, (_, _) => configure());
   ref.listen(familyCloudPermissionsProvider.select((p) => p.allowTavernAuxiliary), (_, _) {
-    configure(ref.read(tavernSettingsProvider));
+    configure();
   });
   return tavern;
 });
 
-/// Shared predicate for the keyless local Gemma 4 E2B route: explicit opt-in,
-/// built-in channel, verified weights, wired loopback inference, the exclusive
-/// `gemma4_e2b` slot active, and neither safe-mode nor critical thermal.
-bool tavernLocalGemmaActive(
-  TavernSettings settings, {
+/// True when local Gemma 4 E2B is genuinely ready to serve requests on the loopback.
+bool tavernLocalGemmaReady({
   required MlxStatus? localMlx,
   required bool localGemmaReady,
 }) =>
-    settings.preferLocalGemma &&
-    settings.activeChannel == null &&
     localGemmaReady &&
     localMlx != null &&
     localMlx.inferenceWired &&
     localMlx.loopbackPort > 0 &&
+    localMlx.loopbackPort <= 65535 &&
+    localMlx.loopbackToken.trim().isNotEmpty &&
     localMlx.activeBrainSlot == tavernLocalGemma4Model &&
     localMlx.safeModeTripped != tavernLocalGemma4Model &&
     localMlx.thermalLevel != 'critical';
 
-/// What the engine talks to under [settings]: the channel in use, and the
-/// 辅助模型 when one is chosen. When [settings] opts into local Gemma 4 E2B and
-/// [localMlx] has that active slot, verified weights and no custom channel,
-/// main replies run on the loopback while auxiliary tasks offload to cloud
-/// `deepseek-flash` ONLY when online, explicitly authorized, and a key exists
-/// (otherwise `deferAuxiliary: true` explicitly skips helper calls so Gemma is
-/// never invoked twice per turn).
+/// Shared predicate for the keyless local Gemma 4 E2B route.
+bool tavernLocalGemmaActive(
+  TavernSettings settings, {
+  required MlxStatus? localMlx,
+  required bool localGemmaReady,
+  bool standaloneIos = false,
+}) {
+  if (standaloneIos) {
+    return !settings.deepSeekFlashOptIn && tavernLocalGemmaReady(localMlx: localMlx, localGemmaReady: localGemmaReady);
+  }
+  return settings.preferLocalGemma &&
+      settings.activeChannel == null &&
+      tavernLocalGemmaReady(localMlx: localMlx, localGemmaReady: localGemmaReady);
+}
+
 TavernModelConfig tavernModelConfig(
   TavernSettings settings, {
   required String Function() appKey,
@@ -107,9 +114,58 @@ TavernModelConfig tavernModelConfig(
   MlxStatus? localMlx,
   bool localGemmaReady = false,
   bool online = true,
-  bool allowCloudAuxiliary = true,
+  bool allowCloudAuxiliary = false,
+  bool standaloneIos = false,
 }) {
-  // DeepSeek's own (null) or an added channel.
+  if (standaloneIos) {
+    // On standalone iOS, ONLY explicit `deepSeekFlashOptIn == true` selects cloud Flash.
+    if (settings.deepSeekFlashOptIn) {
+      final canUseCloudAux = online && allowCloudAuxiliary && appKey().trim().isNotEmpty;
+      return TavernModelConfig(
+        apiKey: () async {
+          final key = appKey().trim();
+          return key.isEmpty ? null : key;
+        },
+        baseUrl: tavernDeepSeekFlashBaseUrl,
+        model: tavernModels.first, // 'deepseek-flash'
+        deepseek: true,
+        thinking: false,
+        headers: const {},
+        isLocalGemma: false,
+        allowCloudAuxiliary: canUseCloudAux,
+        deferAuxiliary: !canUseCloudAux,
+      );
+    }
+    // Otherwise ALWAYS local Gemma 4 E2B with zero cloud auxiliary calls.
+    final ready = tavernLocalGemmaReady(localMlx: localMlx, localGemmaReady: localGemmaReady);
+    if (ready && localMlx != null) {
+      return TavernModelConfig(
+        apiKey: () async => localMlx.loopbackToken,
+        baseUrl: '${localMlx.loopbackBaseUrl}/v1',
+        model: tavernLocalGemma4Model,
+        deepseek: false,
+        thinking: false,
+        headers: const {},
+        isLocalGemma: true,
+        allowCloudAuxiliary: false,
+        deferAuxiliary: true,
+      );
+    }
+    // Waiting / pending local Gemma: credential lookup fails cleanly; never routes to port 0 or cloud.
+    return TavernModelConfig(
+      apiKey: () async => null,
+      baseUrl: 'http://127.0.0.1:0/v1',
+      model: tavernLocalGemma4Model,
+      deepseek: false,
+      thinking: false,
+      headers: const {},
+      isLocalGemma: true,
+      allowCloudAuxiliary: false,
+      deferAuxiliary: true,
+    );
+  }
+
+  // Non-standalone platforms preserve existing multi-channel behavior.
   TavernModelConfig config(
     TavernChannel? channel,
     String model, {
@@ -129,7 +185,6 @@ TavernModelConfig tavernModelConfig(
   );
 
   if (localMlx != null && tavernLocalGemmaActive(settings, localMlx: localMlx, localGemmaReady: localGemmaReady)) {
-    final canUseCloudAux = online && allowCloudAuxiliary && appKey().trim().isNotEmpty;
     return TavernModelConfig(
       apiKey: () async => localMlx.loopbackToken,
       baseUrl: '${localMlx.loopbackBaseUrl}/v1',
@@ -137,8 +192,9 @@ TavernModelConfig tavernModelConfig(
       deepseek: false,
       thinking: false,
       headers: const {},
-      auxiliary: canUseCloudAux ? config(null, tavernModels.first) : null,
-      deferAuxiliary: !canUseCloudAux,
+      isLocalGemma: true,
+      allowCloudAuxiliary: false,
+      deferAuxiliary: true,
     );
   }
 
@@ -147,7 +203,6 @@ TavernModelConfig tavernModelConfig(
     settings.activeChannel,
     settings.activeModel,
     thinking: settings.thinking,
-    // 辅助模型: thinking off, as the engine's own choice has it.
     auxiliary: switch (settings.auxiliary) {
       tavernAuxiliaryDeepSeek => config(null, tavernModels.first),
       _ when helper != null => config(helper, helper.model),
@@ -156,46 +211,38 @@ TavernModelConfig tavernModelConfig(
   );
 }
 
-/// The app's host for card scripts, one per tavern: what the engine delivers
-/// to a canvas page's script context goes to that page.
 final tavernScriptPagesProvider = Provider<TavernScriptPages>((ref) {
   ref.watch(tavernProvider);
   return TavernScriptPages(offline: () => ref.read(tavernSettingsProvider).islandOffline);
 });
 
-/// Every character, as the library lists them.
 final tavernCharactersProvider = StreamProvider<List<TavernCharacter>>(
   (ref) => ref.watch(tavernProvider).watchCharacters(),
 );
 
-/// One character in full. The list carries only what a card in the grid
-/// shows; greetings, the definition and the creator's notes come from here,
-/// read again whenever the list changes (an edit, a re-import).
 final tavernCharacterDetailProvider = FutureProvider.autoDispose.family<TavernCharacter?, String>((ref, id) {
   ref.watch(tavernCharactersProvider);
   return ref.watch(tavernProvider).character(id);
 });
 
-/// Chats, newest first; one character's when the argument is its id.
 final tavernChatsProvider = StreamProvider.family<List<TavernChatSummary>, String?>(
   (ref, characterId) => ref.watch(tavernProvider).watchChats(characterId: characterId),
 );
 
-/// Saved personas (人设).
 final tavernPersonasProvider = StreamProvider<List<TavernPersona>>((ref) => ref.watch(tavernProvider).watchPersonas());
 
-/// Who you are in a chat (null: outside any chat, just the default). Read
-/// again whenever the personas notify, which default and binding changes do.
 final tavernPersonaSelectionProvider = FutureProvider.family<PersonaSelection, String?>((ref, chatId) {
   ref.watch(tavernPersonasProvider);
   return ref.watch(tavernProvider).personaSelection(chatId: chatId);
 });
 
-/// No reply can be asked for until a key is in: only DeepSeek's own channel
-/// needs the app's key; an added one brings its own (or needs none), and a
-/// wired local Gemma 4 E2B route runs keyless/offline.
 final tavernNeedsKeyProvider = Provider<bool>((ref) {
   final settings = ref.watch(tavernSettingsProvider);
+  final standaloneIos = ref.watch(standaloneIosProvider);
+  if (standaloneIos) {
+    if (!settings.deepSeekFlashOptIn) return false;
+    return !ref.watch(settingsProvider.select((s) => s.hasApiKey));
+  }
   if (settings.activeChannel != null) return false;
   if (tavernLocalGemmaActive(
     settings,

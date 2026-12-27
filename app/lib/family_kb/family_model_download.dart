@@ -91,7 +91,13 @@ final modelSourceResolverProvider = Provider<ModelSourceResolver>((ref) {
   return resolver;
 });
 
-enum FamilyModelDownloadStatus { idle, downloading, done, failed }
+/// Injectable [ModelDownloader] (override in tests).
+final modelDownloaderProvider = Provider<ModelDownloader>((ref) => ModelDownloader());
+
+enum FamilyModelDownloadStatus { idle, downloading, paused, done, failed }
+
+/// Controlled error category — never exposes raw exception strings or private URLs to UI.
+enum FamilyModelDownloadErrorKind { storage, source }
 
 class FamilyModelDownload {
   const FamilyModelDownload({
@@ -100,6 +106,7 @@ class FamilyModelDownload {
     this.receivedBytes = 0,
     this.totalBytes = 0,
     this.sourceLabel,
+    this.errorKind,
     this.error,
   });
 
@@ -108,6 +115,7 @@ class FamilyModelDownload {
   final int receivedBytes;
   final int totalBytes;
   final String? sourceLabel;
+  final FamilyModelDownloadErrorKind? errorKind;
   final String? error;
 
   double? get fraction => totalBytes <= 0 ? null : (receivedBytes / totalBytes).clamp(0.0, 1.0);
@@ -121,7 +129,9 @@ final familyModelDownloadProvider =
 );
 
 class FamilyModelDownloadController extends Notifier<Map<String, FamilyModelDownload>> {
-  final ModelDownloader _downloader = ModelDownloader();
+  final Set<String> _inFlight = <String>{};
+  final Set<String> _pauseRequested = <String>{};
+  final Map<String, int> _taskEpochs = <String, int>{};
 
   @override
   Map<String, FamilyModelDownload> build() => const {};
@@ -135,6 +145,7 @@ class FamilyModelDownloadController extends Notifier<Map<String, FamilyModelDown
     int receivedBytes = 0,
     int totalBytes = 0,
     String? sourceLabel,
+    FamilyModelDownloadErrorKind? errorKind,
     String? error,
   }) {
     if (!ref.mounted) return;
@@ -146,23 +157,64 @@ class FamilyModelDownloadController extends Notifier<Map<String, FamilyModelDown
         receivedBytes: receivedBytes,
         totalBytes: totalBytes,
         sourceLabel: sourceLabel,
+        errorKind: errorKind,
         error: error,
       ),
     };
   }
 
+  /// Requests pausing an active download, preserving downloaded bytes on disk for resume.
+  void pause(String modelId) {
+    if (state[modelId]?.status != FamilyModelDownloadStatus.downloading) return;
+    _pauseRequested.add(modelId);
+    final cur = state[modelId]!;
+    _set(
+      modelId,
+      status: FamilyModelDownloadStatus.paused,
+      receivedBytes: cur.receivedBytes,
+      totalBytes: cur.totalBytes,
+      sourceLabel: cur.sourceLabel,
+    );
+  }
+
+  /// Auto-resumes ONLY when returning to foreground on Wi-Fi/Ethernet and the same
+  /// task is currently paused. Never auto-resumes over cellular or starts concurrent tasks.
+  Future<void> resumeOnForeground(String modelId, {required bool isWifiOrEthernet}) async {
+    if (!isWifiOrEthernet) return;
+    if (_inFlight.contains(modelId)) return;
+    if (state[modelId]?.status != FamilyModelDownloadStatus.paused) return;
+    await download(modelId);
+  }
+
   Future<void> download(String modelId) async {
-    if (state[modelId]?.status == FamilyModelDownloadStatus.downloading) return;
+    if (_inFlight.contains(modelId) || state[modelId]?.status == FamilyModelDownloadStatus.downloading) {
+      return;
+    }
     final root = ref.read(familyStorageRootProvider);
     if (root == null) {
-      _set(modelId, status: FamilyModelDownloadStatus.failed, error: '存储目录不可用');
+      _set(
+        modelId,
+        status: FamilyModelDownloadStatus.failed,
+        errorKind: FamilyModelDownloadErrorKind.storage,
+        error: '存储目录不可用，请检查设备空间后重试。',
+      );
       return;
     }
     final segments = modelId.split('/').where((s) => s.isNotEmpty).toList();
     if (segments.isEmpty || segments.any((s) => s == '.' || s == '..')) {
-      _set(modelId, status: FamilyModelDownloadStatus.failed, error: '模型 ID 无效');
+      _set(
+        modelId,
+        status: FamilyModelDownloadStatus.failed,
+        errorKind: FamilyModelDownloadErrorKind.source,
+        error: '模型标识无效。',
+      );
       return;
     }
+
+    _inFlight.add(modelId);
+    _pauseRequested.remove(modelId);
+    final taskEpoch = (_taskEpochs[modelId] ?? 0) + 1;
+    _taskEpochs[modelId] = taskEpoch;
 
     final preference = ref.read(modelRegistryPreferenceProvider);
     final nasCfg = ref.read(nasEndpointConfigProvider);
@@ -170,8 +222,21 @@ class FamilyModelDownloadController extends Notifier<Map<String, FamilyModelDown
     final preferChinese = AppLanguageController.initial == AppLanguage.zh ||
         (AppLanguageController.initial == AppLanguage.system &&
             PlatformDispatcher.instance.locale.languageCode == 'zh');
+    final downloader = ref.read(modelDownloaderProvider);
 
-    _set(modelId, status: FamilyModelDownloadStatus.downloading);
+    final prev = state[modelId];
+    _set(
+      modelId,
+      status: FamilyModelDownloadStatus.downloading,
+      receivedBytes: prev?.receivedBytes ?? 0,
+      totalBytes: prev?.totalBytes ?? 0,
+      sourceLabel: prev?.sourceLabel,
+    );
+
+    var latestReceived = prev?.receivedBytes ?? 0;
+    var latestTotal = prev?.totalBytes ?? 0;
+    String? latestSource = prev?.sourceLabel;
+
     try {
       final resolved = await ref.read(modelSourceResolverProvider).resolve(
             modelId: modelId,
@@ -182,6 +247,20 @@ class FamilyModelDownloadController extends Notifier<Map<String, FamilyModelDown
             nasBearerToken: nasCfg.bearerToken,
             hfBearerToken: hfToken,
           );
+      latestSource = resolved.sourceLabel;
+
+      // Re-verify pinned Gemma artifact before downloading.
+      final filesToFetch = modelId == mlxGemma4E2bModelId
+          ? filterPinnedGemmaFiles(resolved.files)
+          : resolved.files;
+      if (filesToFetch.isEmpty) {
+        throw StateError('source_artifact_mismatch');
+      }
+      if (modelId == mlxGemma4E2bModelId &&
+          resolved.revision != null &&
+          resolved.revision != kPinnedGemma4E2bArtifact.revision) {
+        throw StateError('source_revision_mismatch');
+      }
 
       final modelDir = mlxModelDirectory(root, modelId);
       await modelDir.create(recursive: true);
@@ -190,23 +269,27 @@ class FamilyModelDownloadController extends Notifier<Map<String, FamilyModelDown
       if (await completeFile.exists()) await completeFile.delete();
       await sentinel.writeAsString(modelId, flush: true);
 
-      final totalBytes = resolved.files.fold<int>(0, (sum, entry) => sum + entry.sizeBytes);
+      final totalBytes = filesToFetch.fold<int>(0, (sum, entry) => sum + entry.sizeBytes);
+      latestTotal = totalBytes;
       var completedBytes = 0;
 
       final manifestEntries = <Map<String, Object?>>[];
-      for (final file in resolved.files) {
+      for (final file in filesToFetch) {
         final relSegments = file.relativePath.split('/');
         final target = File([modelDir.path, ...relSegments].join(Platform.pathSeparator));
         var lastEmit = 0;
-        final saved = await _downloader.downloadVerified(
+        final saved = await downloader.downloadVerified(
           url: file.downloadUrl,
           targetFile: target,
           expectedSha256: file.expectedSha256,
           expectedBytes: file.sizeBytes > 0 ? file.sizeBytes : null,
           bearerToken: file.bearerToken,
+          shouldContinue: () =>
+              ref.mounted && !_pauseRequested.contains(modelId) && _taskEpochs[modelId] == taskEpoch,
           onProgress: (received, _) {
             final now = DateTime.now().millisecondsSinceEpoch;
             final overall = completedBytes + received;
+            latestReceived = overall;
             if (lastEmit != 0 && now - lastEmit < 150 && overall < totalBytes) return;
             lastEmit = now;
             _set(
@@ -225,6 +308,7 @@ class FamilyModelDownloadController extends Notifier<Map<String, FamilyModelDown
           if (file.expectedSha256 != null) 'sha256': file.expectedSha256,
         });
         completedBytes += file.sizeBytes > 0 ? file.sizeBytes : actualSize;
+        latestReceived = completedBytes;
         _set(
           modelId,
           status: FamilyModelDownloadStatus.downloading,
@@ -234,16 +318,18 @@ class FamilyModelDownloadController extends Notifier<Map<String, FamilyModelDown
         );
       }
 
+      final manifestPayload = <String, Object?>{
+        'version': mlxCompleteManifestVersion,
+        'model_id': modelId,
+        if (modelId == mlxGemma4E2bModelId)
+          'revision': kPinnedGemma4E2bArtifact.revision
+        else if (resolved.revision != null)
+          'revision': resolved.revision,
+        'source': resolved.sourceLabel,
+        'files': manifestEntries,
+      };
       final tmpComplete = File('${completeFile.path}.tmp');
-      await tmpComplete.writeAsString(
-        jsonEncode({
-          'version': mlxCompleteManifestVersion,
-          'model_id': modelId,
-          'source': resolved.sourceLabel,
-          'files': manifestEntries,
-        }),
-        flush: true,
-      );
+      await tmpComplete.writeAsString(jsonEncode(manifestPayload), flush: true);
       await tmpComplete.rename(completeFile.path);
       if (await sentinel.exists()) await sentinel.delete();
 
@@ -259,23 +345,68 @@ class FamilyModelDownloadController extends Notifier<Map<String, FamilyModelDown
         ref.read(mlxSlotArbiterProvider.notifier).clearFailureForModel(modelId);
         unawaited(ref.read(mlxSlotArbiterProvider.notifier).reconcile());
       } catch (_) {}
-    } catch (error) {
-      _set(modelId, status: FamilyModelDownloadStatus.failed, error: '$error');
+    } on ResumableDownloadException catch (e) {
+      latestReceived = e.receivedBytes;
+      if (e.expectedBytes > 0) latestTotal = e.expectedBytes;
+      _set(
+        modelId,
+        status: FamilyModelDownloadStatus.paused,
+        receivedBytes: latestReceived,
+        totalBytes: latestTotal,
+        sourceLabel: latestSource,
+      );
       _invalidateModelReady(modelId);
+    } on FileSystemException {
+      _set(
+        modelId,
+        status: FamilyModelDownloadStatus.failed,
+        receivedBytes: latestReceived,
+        totalBytes: latestTotal,
+        sourceLabel: latestSource,
+        errorKind: FamilyModelDownloadErrorKind.storage,
+        error: '写入本地存储失败，请检查剩余空间后重试。',
+      );
+      _invalidateModelReady(modelId);
+    } catch (error) {
+      final isStorage = error is StateError && error.message.startsWith('storage_');
+      final isNetworkInterrupt = error is SocketException || error is TimeoutException;
+      if (isNetworkInterrupt) {
+        _set(
+          modelId,
+          status: FamilyModelDownloadStatus.paused,
+          receivedBytes: latestReceived,
+          totalBytes: latestTotal,
+          sourceLabel: latestSource,
+          errorKind: FamilyModelDownloadErrorKind.source,
+          error: '网络中断，已保留进度，可点击继续下载。',
+        );
+      } else {
+        _set(
+          modelId,
+          status: FamilyModelDownloadStatus.failed,
+          receivedBytes: latestReceived,
+          totalBytes: latestTotal,
+          sourceLabel: latestSource,
+          errorKind: isStorage ? FamilyModelDownloadErrorKind.storage : FamilyModelDownloadErrorKind.source,
+          error: isStorage
+              ? '本地存储校验失败，请检查剩余空间后重试。'
+              : '模型来源或文件校验未通过，请稍后重试或切换镜像源。',
+        );
+      }
+      _invalidateModelReady(modelId);
+    } finally {
+      _inFlight.remove(modelId);
     }
   }
 
-  /// Evicts any active MLX brain slot backed by [modelId] FIRST so mmap-ed
-  /// `.safetensors` buffers are released before unlinking files on disk.
+  /// Evicts any active brain slot backed by [modelId] FIRST before deleting files on disk.
   Future<void> deleteLocalModel(String modelId) async {
-    if (state[modelId]?.status == FamilyModelDownloadStatus.downloading) return;
+    if (_inFlight.contains(modelId) || state[modelId]?.status == FamilyModelDownloadStatus.downloading) {
+      return;
+    }
     final root = ref.read(familyStorageRootProvider);
     if (root == null) return;
-    final targetSlot = modelId == familyQwen35ModelId
-        ? 'qwen35_4b'
-        : modelId == familyGemma4ModelId
-            ? 'gemma4_e2b'
-            : null;
+    final targetSlot = modelId == familyGemma4ModelId ? mlxGemma4E2bSlot : null;
     if (targetSlot != null) {
       try {
         final status = await MlxChannel.getStatus();
@@ -300,11 +431,11 @@ class FamilyModelDownloadController extends Notifier<Map<String, FamilyModelDown
 
   void _invalidateModelReady(String modelId) {
     if (!ref.mounted) return;
-    if (modelId == familyQwen35ModelId) {
-      ref.invalidate(familyQwen35ModelReadyProvider);
-    }
     if (modelId == familyGemma4ModelId) {
       ref.invalidate(familyGemma4ModelReadyProvider);
+    }
+    if (modelId == familyQwen35ModelId) {
+      ref.invalidate(familyQwen35ModelReadyProvider);
     }
   }
 }

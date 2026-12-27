@@ -315,7 +315,9 @@ final class _AssemblyRun {
     this.historyPrefix = const [],
     this.onPromptManager,
   }) : settings = input.preset.executionSettings {
-    cacheFriendlyTrimming = input.cacheFriendlyTrimming ?? (settings['cacheFriendlyTrimming'] != false);
+    cacheFriendlyTrimming = input.preset.localGemma
+        ? false
+        : (input.cacheFriendlyTrimming ?? (settings['cacheFriendlyTrimming'] != false));
     final window = cacheFriendlyTrimming ? input.historyWindow : null;
     if (window != null) {
       // Bodies are deliberately unnecessary here: unread prefix nodes still
@@ -1338,6 +1340,8 @@ final class _AssemblyRun {
       }
     }
     final pool = history.reversed.toList();
+    final hasRealHistory = input.preset.localGemma && pool.any((prompt) => !prompt.injected);
+    var admittedRealHistory = false;
     for (var i = 0; i < pool.length; i++) {
       final prompt = pool[i];
       if (prompt.injected && historyWindow?.excludedInjections.contains(injectionKey(prompt)) == true) {
@@ -1369,6 +1373,11 @@ final class _AssemblyRun {
           drop(group);
           continue;
         }
+        // Local Gemma must never silently drop the latest real message (e.g. an
+        // oversized new user turn) and answer the previous turn instead.
+        if (hasRealHistory && !admittedRealHistory) {
+          throw PromptBudgetExceeded(segment.id, segment.tokens, remaining);
+        }
         for (final dropped in pool.skip(i)) {
           // An injected depth piece can be the first miss while its older
           // tail still contains eligible history. That is also a history
@@ -1392,6 +1401,7 @@ final class _AssemblyRun {
       if (meaningful(segment)) {
         spend(segment);
         reverseOutput.add(segment);
+        if (!prompt.injected) admittedRealHistory = true;
       }
     }
     commitReserved(newChat);

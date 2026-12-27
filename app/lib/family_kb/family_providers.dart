@@ -41,7 +41,43 @@ class FamilyDevicePresetStatusController extends Notifier<FamilyPresetLoadStatus
   }
 }
 
-/// Active device role preset (defaults to husband standard; wife switches to [FamilyDevicePreset.wifeSimple]).
+/// Identity token that produces a brand-new object on every identity transition
+/// (including A -> B -> A) so in-flight requests from an earlier identity cannot
+/// complete against a later one.
+class FamilyIdentity {
+  FamilyIdentity({
+    required this.preset,
+    required this.status,
+    required this.generation,
+  });
+
+  final FamilyDevicePreset preset;
+  final FamilyPresetLoadStatus status;
+  final int generation;
+
+  bool get confirmed => status == FamilyPresetLoadStatus.ready && preset.deviceId.isNotEmpty;
+  String get deviceId => preset.deviceId;
+  List<String> get scopes => preset.scopes;
+}
+
+final familyIdentityProvider = NotifierProvider<FamilyIdentityController, FamilyIdentity>(
+  FamilyIdentityController.new,
+);
+
+class FamilyIdentityController extends Notifier<FamilyIdentity> {
+  int _generation = 0;
+
+  @override
+  FamilyIdentity build() {
+    final preset = ref.watch(familyDevicePresetProvider);
+    final status = ref.watch(familyDevicePresetStatusProvider);
+    _generation += 1;
+    return FamilyIdentity(preset: preset, status: status, generation: _generation);
+  }
+}
+
+/// Active device role preset. Starts as empty-permissions [FamilyDevicePreset.unconfirmed]
+/// until persisted `family_device_preset` is verified.
 final familyDevicePresetProvider = NotifierProvider<FamilyDevicePresetController, FamilyDevicePreset>(
   FamilyDevicePresetController.new,
 );
@@ -57,7 +93,7 @@ class FamilyDevicePresetController extends Notifier<FamilyDevicePreset> {
   FamilyDevicePreset build() {
     _mutationEpoch = 0;
     _loaded = _load();
-    return FamilyDevicePreset.husbandStandard;
+    return FamilyDevicePreset.unconfirmed;
   }
 
   Future<void> _load() async {
@@ -65,14 +101,25 @@ class FamilyDevicePresetController extends Notifier<FamilyDevicePreset> {
     try {
       final prefs = await SharedPreferences.getInstance();
       if (!ref.mounted || _mutationEpoch != loadEpoch) return;
-      final id = prefs.getString(prefsKey);
-      final next = id == FamilyDevicePreset.wifeSimple.deviceId
-          ? FamilyDevicePreset.wifeSimple
-          : FamilyDevicePreset.husbandStandard;
-      if (next.deviceId != state.deviceId) state = next;
+      if (!prefs.containsKey(prefsKey)) {
+        // Only a genuinely missing key on first install defaults to standard member.
+        state = FamilyDevicePreset.husbandStandard;
+        ref.read(familyDevicePresetStatusProvider.notifier).setStatus(FamilyPresetLoadStatus.ready);
+        return;
+      }
+      final raw = prefs.get(prefsKey);
+      final parsed = FamilyDevicePreset.fromDeviceId(raw);
+      if (parsed == null) {
+        // Unknown ID or wrong type: keep empty-permissions placeholder and require manual recovery.
+        state = FamilyDevicePreset.unconfirmed;
+        ref.read(familyDevicePresetStatusProvider.notifier).setStatus(FamilyPresetLoadStatus.failed);
+        return;
+      }
+      state = parsed;
       ref.read(familyDevicePresetStatusProvider.notifier).setStatus(FamilyPresetLoadStatus.ready);
     } catch (_) {
       if (!ref.mounted || _mutationEpoch != loadEpoch) return;
+      state = FamilyDevicePreset.unconfirmed;
       ref.read(familyDevicePresetStatusProvider.notifier).setStatus(FamilyPresetLoadStatus.failed);
     }
   }
@@ -80,7 +127,10 @@ class FamilyDevicePresetController extends Notifier<FamilyDevicePreset> {
   Future<void> select(FamilyDevicePreset preset) async {
     _mutationEpoch += 1;
     state = preset;
-    ref.read(familyDevicePresetStatusProvider.notifier).setStatus(FamilyPresetLoadStatus.ready);
+    ref.read(familyDevicePresetStatusProvider.notifier).setStatus(
+      preset.deviceId.isEmpty ? FamilyPresetLoadStatus.failed : FamilyPresetLoadStatus.ready,
+    );
+    if (preset.deviceId.isEmpty) return;
     try {
       final prefs = await SharedPreferences.getInstance();
       await prefs.setString(prefsKey, preset.deviceId);
@@ -243,6 +293,10 @@ class NasEndpointConfigController extends Notifier<NasEndpointConfig> {
 
 final endpointResolverProvider = Provider<EndpointResolver>((ref) {
   final cfg = ref.watch(nasEndpointConfigProvider);
+  final identity = ref.watch(familyIdentityProvider);
+  if (!identity.confirmed || !isNasPaired(cfg)) {
+    return EndpointResolver(discover: () async => null);
+  }
   return EndpointResolver(
     staticLanUri: cfg.lanUri,
     tailscaleUri: cfg.tailscaleUri,
@@ -251,16 +305,17 @@ final endpointResolverProvider = Provider<EndpointResolver>((ref) {
 });
 
 final familySyncClientProvider = Provider<FamilySyncClient>((ref) {
-  final preset = ref.watch(familyDevicePresetProvider);
+  final identity = ref.watch(familyIdentityProvider);
   final cfg = ref.watch(nasEndpointConfigProvider);
   final store = ref.watch(familyKbStoreProvider);
   final resolver = ref.watch(endpointResolverProvider);
   final client = FamilySyncClient(
     store: store,
     resolver: resolver,
-    deviceId: preset.deviceId,
+    deviceId: identity.deviceId,
     bearerToken: cfg.bearerToken,
-    scopes: preset.scopes,
+    scopes: identity.scopes,
+    isCurrent: () => ref.mounted && identical(ref.read(familyIdentityProvider), identity),
   );
   ref.onDispose(client.close);
   return client;
@@ -330,6 +385,8 @@ class FamilySyncController extends Notifier<FamilySyncState> {
     await ref.read(nasEndpointConfigProvider.notifier).ready;
     await ref.read(familyDevicePresetProvider.notifier).ready;
     if (!ref.mounted) return;
+    final identity = ref.read(familyIdentityProvider);
+    if (!identity.confirmed) return;
     if (!isNasPaired(ref.read(nasEndpointConfigProvider))) {
       try {
         await ref.read(localKbDistillerProvider).distillPendingLocally();
@@ -359,9 +416,12 @@ class FamilySyncController extends Notifier<FamilySyncState> {
     await ref.read(nasEndpointConfigProvider.notifier).ready;
     await ref.read(familyDevicePresetProvider.notifier).ready;
     if (!ref.mounted) return null;
+    final identity = ref.read(familyIdentityProvider);
+    if (!identity.confirmed) return null;
     if (!isNasPaired(ref.read(nasEndpointConfigProvider))) {
       return null;
     }
+    final client = ref.read(familySyncClientProvider);
     state = FamilySyncState(
       syncing: true,
       report: state.report,
@@ -369,8 +429,17 @@ class FamilySyncController extends Notifier<FamilySyncState> {
       lastSyncedAt: state.lastSyncedAt,
     );
     try {
-      final report = await ref.read(familySyncClientProvider).syncNow();
-      if (!ref.mounted) return report;
+      final report = await client.syncNow();
+      if (!ref.mounted || !identical(ref.read(familyIdentityProvider), identity)) {
+        if (ref.mounted) {
+          state = FamilySyncState(
+            report: state.report,
+            lastAttemptAt: state.lastAttemptAt,
+            lastSyncedAt: state.lastSyncedAt,
+          );
+        }
+        return null;
+      }
       if (report != null) {
         ref.read(familyOutboxProvider.notifier).refresh();
         _maintainMediaCache();
@@ -474,16 +543,17 @@ final familyGemma4ModelReadyProvider = Provider<bool>((ref) {
   return hasVerifiedMlxModel(ref.watch(familyStorageRootProvider), mlxGemma4E2bModelId);
 });
 
-/// On-device `CompanionMind` only when the local loopback gateway is up, the
-/// Qwen3.5-4B slot is active, and its model files are verified on disk; null
-/// otherwise so the companion falls back to the configured cloud mind.
+/// On-device `CompanionMind` ONLY when the local loopback gateway is up, the
+/// `gemma4_e2b` slot is active, thermal is not critical, safeMode is not tripped
+/// for Gemma, and the pinned Gemma 4 E2B artifact is verified on disk.
 final familyLocalMindProvider = Provider<CompanionMind?>((ref) {
   final status = ref.watch(familyMlxStatusProvider).asData?.value;
   if (status == null || !status.inferenceWired) return null;
-  if (status.loopbackPort <= 0 || status.loopbackToken.isEmpty) return null;
-  if (status.activeBrainSlot != 'qwen35_4b') return null;
-  if (!ref.watch(familyQwen35ModelReadyProvider)) return null;
-  return CompanionMind.onDeviceQwen35(
+  if (status.loopbackPort <= 0 || status.loopbackPort > 65535 || status.loopbackToken.isEmpty) return null;
+  if (status.activeBrainSlot != mlxGemma4E2bSlot) return null;
+  if (status.safeModeTripped == mlxGemma4E2bSlot || status.thermalLevel == 'critical') return null;
+  if (!ref.watch(familyGemma4ModelReadyProvider)) return null;
+  return CompanionMind.onDeviceGemma4(
     loopbackPort: status.loopbackPort,
     loopbackToken: status.loopbackToken,
   );

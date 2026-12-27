@@ -64,6 +64,7 @@ class _ConnectPageState extends ConsumerState<ConnectPage> {
     _lifecycle = AppLifecycleListener(onResume: _onResume);
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted) return;
+      if (ref.read(standaloneIosProvider)) return;
       // A runtime still unpacking (or whose unpack failed) has no engine to start.
       final runtime = _runtime;
       if (runtime == SetupRuntime.unpacking || runtime == SetupRuntime.failed) return;
@@ -171,6 +172,28 @@ class _ConnectPageState extends ConsumerState<ConnectPage> {
 
   @override
   Widget build(BuildContext context) {
+    final standaloneIos = ref.watch(standaloneIosProvider);
+    if (standaloneIos) {
+      final Widget standalonePage = _keyEntry
+          ? ApiKeyPage(
+              key: const ValueKey('standalone-key'),
+              onDone: widget.onDone,
+              onBack: () => setState(() => _keyEntry = false),
+            )
+          : _StandaloneIosConnect(
+              key: const ValueKey('standalone-choose'),
+              onApiKey: () => setState(() => _keyEntry = true),
+              onOpenPlatform: () => openAccountLink(context, ref, 'https://platform.deepseek.com'),
+              onSkip: _skip,
+            );
+      return PopScope<void>(
+        canPop: !_keyEntry,
+        onPopInvokedWithResult: (didPop, _) {
+          if (!didPop && _keyEntry) setState(() => _keyEntry = false);
+        },
+        child: OnboardingSwitcher(forward: _keyEntry, child: standalonePage),
+      );
+    }
     ref.listen(accountProvider.select((s) => s.signedIn), (prev, signedIn) {
       if (signedIn && prev == false) _onSignedIn();
     });
@@ -368,6 +391,62 @@ class _AwaitRuntime extends ConsumerWidget {
         const Spacer(flex: 3),
         const SizedBox(height: 24),
         OutlinedButton(onPressed: onCancel, child: Text(l10n.commonCancel)),
+      ],
+    );
+  }
+}
+
+class _StandaloneIosConnect extends StatelessWidget {
+  const _StandaloneIosConnect({
+    super.key,
+    required this.onApiKey,
+    required this.onOpenPlatform,
+    required this.onSkip,
+  });
+
+  final VoidCallback onApiKey;
+  final VoidCallback onOpenPlatform;
+  final VoidCallback onSkip;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    return OnboardingScaffold(
+      showRuntime: false,
+      children: [
+        const Spacer(),
+        const OnboardingHeader(
+          icon: AppIcons.apiKey,
+          title: '连接 DeepSeek（可选）',
+          message: '无 Key 也可直接使用本机记录、身份管理与本地 Gemma 4 E2B。如需单次云端委派、实时天气或酒馆云端模型，可在此录入 API Key。',
+        ),
+        const SizedBox(height: 16),
+        Text(
+          '提示：网页登录 DeepSeek 开放平台不等于应用已登录；请复制 API Key 后在应用内录入。',
+          textAlign: TextAlign.center,
+          style: theme.textTheme.bodySmall?.copyWith(color: scheme.onSurfaceVariant),
+        ),
+        const Spacer(flex: 2),
+        const SizedBox(height: 24),
+        FilledButton(
+          key: const ValueKey('standalone-enter-api-key'),
+          onPressed: onApiKey,
+          child: const Text('录入 DeepSeek API Key'),
+        ),
+        const SizedBox(height: 10),
+        OutlinedButton(
+          key: const ValueKey('standalone-platform-link'),
+          onPressed: onOpenPlatform,
+          child: const Text('前往 DeepSeek 开放平台'),
+        ),
+        const SizedBox(height: 6),
+        TextButton(
+          key: const ValueKey('standalone-skip-key'),
+          onPressed: onSkip,
+          style: TextButton.styleFrom(foregroundColor: scheme.onSurfaceVariant),
+          child: const Text('稍后设置'),
+        ),
       ],
     );
   }
